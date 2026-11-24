@@ -26,7 +26,7 @@ namespace process_pipeline.Commands
     /// </summary>
     public class CompareSegment : CadCommandBase
     {
-        [CommandMethod("CompareSegment", CommandFlags.Modal | CommandFlags.NoUndoMarker)]
+        [CommandMethod("CHKPREV", CommandFlags.Modal | CommandFlags.NoUndoMarker)]
         public override void Execute()
         {
             if (Doc == null) return;
@@ -36,7 +36,7 @@ namespace process_pipeline.Commands
                 showDialogOnBlocking: !ConfigManager.IsHeadlessOrSuppressedUi);
             if (planPreCheck.HasBlockingIssues)
             {
-                Doc.Editor?.WriteMessage("\n[线段覆盖核查] 当前图纸未检测到有效规划管线数据，已中止核查。\n");
+                Doc.Editor?.WriteMessage("\n[上版管线核查] 当前图纸未检测到有效规划管线数据，已中止核查。\n");
                 return;
             }
 
@@ -49,13 +49,13 @@ namespace process_pipeline.Commands
                     out _,
                     allowInteractiveDialog: true))
             {
-                Doc.Editor?.WriteMessage("\n[线段覆盖核查] 未指定有效的上版数据 DWG，操作已取消。\n");
+                Doc.Editor?.WriteMessage("\n[上版管线核查] 未指定有效的上版数据 DWG，操作已取消。\n");
                 return;
             }
 
             var geometryFactory = NetTopologySuite.NtsGeometryServices.Instance.CreateGeometryFactory();
             var service = new CompareSegmentService(Doc.Database, Doc.Editor, geometryFactory);
-            service.Run("线段覆盖核查", bOnlyUpdate: false);
+            service.Run(CompareSegmentService.DefaultRuleName, bOnlyUpdate: false);
         }
     }
 
@@ -196,7 +196,7 @@ namespace process_pipeline.Commands
     public class CompareSegmentService : CadBase<Dictionary<ObjectId, CheckIssueItem>>, ICheckRule
     {
         public const string DefaultRuleId = "CompareSegment";
-        public const string DefaultRuleName = "线段覆盖核查";
+        public const string DefaultRuleName = "上版管线核查";
 
         public const double DefaultDiameterToleranceMm = 1.0;
 

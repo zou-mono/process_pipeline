@@ -30,7 +30,7 @@ namespace process_pipeline.Commands
     /// </summary>
     public class FlowArrowCommands : CadCommandBase // 继承Core层的基础类，复用上下文
     {
-        [CommandMethod("MATCHARROW", CommandFlags.Modal | CommandFlags.NoUndoMarker)]
+        [CommandMethod("CHKFLOW", CommandFlags.Modal | CommandFlags.NoUndoMarker)]
         public override void Execute()
         {
             if (Doc == null) return;

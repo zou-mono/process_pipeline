@@ -372,7 +372,7 @@ namespace Cad.Plugin
                     {
                         IssueId = $"MaintainPipe:{hAUndo}:0",
                         RuleId = "MaintainPipe",
-                        RuleName = "动态维护核查",
+                        RuleName = "业务规则核查",
                         TargetObjectId = CadMaintenanceExecutor.TryResolveObjectIdByHandle(hostDbA, hAUndo),
                         TargetHandle = hAUndo,
                         LayerName = "3-污水管-规划扩建",
@@ -578,8 +578,12 @@ namespace Cad.Plugin
 
                             var mainVm = new process_pipeline.Forms.MainCheckWindowViewModel();
                             var maintOption = mainVm.AvailableSingleRules.FirstOrDefault(r => r.RuleId == "MaintainPipe");
-                            AssertTrue(maintOption != null && maintOption.CommandName == "MAINTAINPIPE",
-                                "[规则注册] CheckPipelineCoordinator 已注册 '动态维护核查 (MAINTAINPIPE)' 单项核查选项");
+                            AssertTrue(
+                                maintOption != null &&
+                                maintOption.CommandName == "CHKRULE" &&
+                                maintOption.DisplayName == "业务规则核查 (CHKRULE)" &&
+                                !maintOption.IncludeInFullCheck,
+                                "[规则注册] CheckPipelineCoordinator 已注册 '业务规则核查 (CHKRULE)' 单项核查选项并与 CHKALL 解耦");
 
                             mainVm.SelectedSingleRule = maintOption;
                             var checkItems = mainVm.ExecuteRunSingleCheck(vmDbA, null, showPalette: false);

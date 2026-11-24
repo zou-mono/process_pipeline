@@ -121,7 +121,7 @@ namespace process_pipeline.Core.PreCheck
             {
                 IssueId = $"{ruleId}:{handle}:{subIndex}",
                 RuleId = ruleId,
-                RuleName = "规划数据自检",
+                RuleName = "图层颜色核查",
                 TargetObjectId = TargetObjectId,
                 TargetHandle = handle,
                 LayerName = LayerName,

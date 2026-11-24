@@ -427,18 +427,18 @@ namespace Cad.Plugin
                             singleRuleIssues != null && checkPlanCountInSingleRun == 7 && singleRuleIssues.Count > 7,
                             $"[ucMainCheckWindow 工具栏] 执行 [单项核查 - 规划数据自检] 成功合入 {checkPlanCountInSingleRun} 条自检记录并保留原会话共 {singleRuleIssues?.Count ?? 0} 条记录");
 
-                        // 测试 [一键全量核查]：顺序执行全部 5 项规则并汇总展示
+                        // 测试 [一键全量核查]：顺序执行全部 5 项纯质检规则并汇总展示（与 CHKRULE 业务规则合图阶段解耦）
                         var fullSummary = mainVm.ExecuteRunFullCheck(planDb, null, showPalette: false);
                         Logger.Info(
                             $"  [一键全量核查汇总] 执行规则数={fullSummary.ExecutedRuleIds.Count} ({string.Join(", ", fullSummary.ExecutedRuleIds)}), " +
                             $"总问题条目数={fullSummary.AllMergedIssues.Count}, 面板表格行数={mainVm.Rows.Count}, 耗时={fullSummary.ElapsedMilliseconds}ms");
 
                         AssertTrue(
-                            fullSummary.ExecutedRuleIds.Count == 6 &&
-                            session.ActiveRules.Count == 6 &&
+                            fullSummary.ExecutedRuleIds.Count == 5 &&
+                            session.ActiveRules.Count == 5 &&
                             mainVm.Rows.Count == fullSummary.AllMergedIssues.Count &&
                             mainVm.Rows.Count > 1000,
-                            $"[ucMainCheckWindow 工具栏] 执行 [一键全量核查] 成功串联全部 6 项核查规则并汇聚 {mainVm.Rows.Count} 条记录至主核查面板");
+                            $"[ucMainCheckWindow 工具栏] 执行 [一键全量核查] 成功串联全部 5 项纯质检规则并汇聚 {mainVm.Rows.Count} 条记录至主核查面板");
 
                         int fullRowCountBeforeCheckPlan = mainVm.Rows.Count;
                         var planCheckCmdSvc = new PlanDataCheckService(planDb, null) { SuppressBlockingDialog = true };
@@ -448,8 +448,8 @@ namespace Cad.Plugin
                         mainVm.ActivateRuleInView(planCheckCmdSvc.RuleId);
                         AssertTrue(
                             mainVm.Rows.Count == fullRowCountBeforeCheckPlan &&
-                            string.Equals(mainVm.SelectedTreeNode?.RuleNameFilter, "规划数据自检", StringComparison.OrdinalIgnoreCase),
-                            $"[多规则并存保护] 全量核查后再单独执行 CHECKPLAN，全表 {mainVm.Rows.Count} 条多折线段与缺失段记录 100% 完整保留，且导航树自动聚焦 [{mainVm.SelectedTreeNode?.Name}]");
+                            string.Equals(mainVm.SelectedTreeNode?.RuleNameFilter, PlanDataCheckService.DefaultRuleName, StringComparison.OrdinalIgnoreCase),
+                            $"[多规则并存保护] 全量核查后再单独执行 CHKLAYER，全表 {mainVm.Rows.Count} 条多折线段与缺失段记录 100% 完整保留，且导航树自动聚焦 [{mainVm.SelectedTreeNode?.Name}]");
 
                         // 9.4 验证多规则并存时单管线增量重算隔离（Case 5：修复管线 139 颜色合规后 CheckPlan:139:0 自动归档为 Resolved，同时不覆盖 139 的 CompareSegment 记录、不伪造 FlowArrow:139:0）
                         ObjectId pipe139Id = ObjectId.Null;

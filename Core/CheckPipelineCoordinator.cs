@@ -25,6 +25,7 @@ namespace process_pipeline.Core
         public string CommandName { get; set; } = string.Empty;
         public bool RequiresPreviousData { get; set; }
         public bool RequiresSurveyData { get; set; }
+        public bool IncludeInFullCheck { get; set; } = true;
 
         public override string ToString() => DisplayName;
     }
@@ -64,50 +65,56 @@ namespace process_pipeline.Core
             new CheckRuleOptionItem
             {
                 RuleId = PlanDataCheckService.DefaultRuleId,
-                DisplayName = "规划数据自检 (CHECKPLAN)",
-                CommandName = "CHECKPLAN",
+                DisplayName = "图层颜色核查 (CHKLAYER)",
+                CommandName = "CHKLAYER",
                 RequiresPreviousData = false,
-                RequiresSurveyData = false
+                RequiresSurveyData = false,
+                IncludeInFullCheck = true
             },
             new CheckRuleOptionItem
             {
                 RuleId = MatchGroupService.DefaultRuleId,
-                DisplayName = "图属匹配核查 (MATCHGROUP)",
-                CommandName = "MATCHGROUP",
+                DisplayName = "图属标注核查 (CHKATTR)",
+                CommandName = "CHKATTR",
                 RequiresPreviousData = false,
-                RequiresSurveyData = false
+                RequiresSurveyData = false,
+                IncludeInFullCheck = true
             },
             new CheckRuleOptionItem
             {
                 RuleId = FlowArrowRuleId,
-                DisplayName = "流向箭头核查 (MATCHARROW)",
-                CommandName = "MATCHARROW",
+                DisplayName = "流向箭头核查 (CHKFLOW)",
+                CommandName = "CHKFLOW",
                 RequiresPreviousData = false,
-                RequiresSurveyData = false
+                RequiresSurveyData = false,
+                IncludeInFullCheck = true
             },
             new CheckRuleOptionItem
             {
                 RuleId = MatchPipeService.DefaultRuleId,
-                DisplayName = "管段匹配核查 (MATCHPIPE)",
-                CommandName = "MATCHPIPE",
+                DisplayName = "勘测管径核查 (CHKSURV)",
+                CommandName = "CHKSURV",
                 RequiresPreviousData = false,
-                RequiresSurveyData = true
+                RequiresSurveyData = true,
+                IncludeInFullCheck = true
             },
             new CheckRuleOptionItem
             {
                 RuleId = CompareSegmentService.DefaultRuleId,
-                DisplayName = "线段覆盖核查 (COMPARESEGMENT)",
-                CommandName = "COMPARESEGMENT",
+                DisplayName = "上版管线核查 (CHKPREV)",
+                CommandName = "CHKPREV",
                 RequiresPreviousData = true,
-                RequiresSurveyData = false
+                RequiresSurveyData = false,
+                IncludeInFullCheck = true
             },
             new CheckRuleOptionItem
             {
                 RuleId = MaintainPipeService.DefaultRuleId,
-                DisplayName = "动态维护核查 (MAINTAINPIPE)",
-                CommandName = "MAINTAINPIPE",
+                DisplayName = "业务规则核查 (CHKRULE)",
+                CommandName = "CHKRULE",
                 RequiresPreviousData = true,
-                RequiresSurveyData = true
+                RequiresSurveyData = true,
+                IncludeInFullCheck = false
             }
         };
 
@@ -485,17 +492,18 @@ namespace process_pipeline.Core
             summary.PreviousDataSource = ctx.PreviousDataSource;
             summary.SurveyDataSource = ctx.SurveyDataSource;
 
-            // 2. 依次调度各核查规则并合并至当前文档会话（子规则启用 suppressBlockingDialog = true，避免批量中途重复弹窗）
+            // 2. 依次调度各纯质检核查规则并合并至当前文档会话（子规则启用 suppressBlockingDialog = true，避免批量中途重复弹窗）
+            var fullCheckOptions = _ruleOptions.Where(o => o.IncludeInFullCheck).ToList();
             using (ProgressContext ownedProgress = progress == null
                 ? ProgressContext.StartScope("正在执行一键全量核查")
                 : null)
             {
                 ProgressContext activeProgress = progress ?? ownedProgress;
-                int totalRuleCount = _ruleOptions.Count;
+                int totalRuleCount = fullCheckOptions.Count;
 
                 for (int ruleIdx = 0; ruleIdx < totalRuleCount; ruleIdx++)
                 {
-                    CheckRuleOptionItem opt = _ruleOptions[ruleIdx];
+                    CheckRuleOptionItem opt = fullCheckOptions[ruleIdx];
                     if (activeProgress != null && activeProgress.IsCancelled)
                     {
                         ed?.WriteMessage("\n*** [一键全量核查] 已由用户中途取消 ***\n");

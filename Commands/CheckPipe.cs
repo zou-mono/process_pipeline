@@ -16,7 +16,7 @@ namespace process_pipeline.Commands
 {
     public class CheckPipeCommands : CadCommandBase
     {
-        [CommandMethod("CHECKPIPE", CommandFlags.Modal | CommandFlags.NoUndoMarker)]
+        [CommandMethod("CHKALL", CommandFlags.Modal | CommandFlags.NoUndoMarker)]
         public override void Execute()
         {
             if (Doc == null) return;

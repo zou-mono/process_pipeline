@@ -1952,7 +1952,7 @@ namespace process_pipeline.Forms
 
             if (string.Equals(ruleIdOrName, PlanDataCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(ruleIdOrName, PlanDataCheckService.DefaultRuleName, StringComparison.OrdinalIgnoreCase))
-                return "规划数据自检";
+                return PlanDataCheckService.DefaultRuleName;
             if (string.Equals(ruleIdOrName, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
                 return MatchGroupService.DefaultRuleName;
             if (string.Equals(ruleIdOrName, CheckPipelineCoordinator.FlowArrowRuleId, StringComparison.OrdinalIgnoreCase))

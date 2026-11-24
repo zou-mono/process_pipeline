@@ -25,7 +25,7 @@ namespace process_pipeline.Commands
     /// </summary>
     public class MatchGroupCommands : CadCommandBase
     {
-        [CommandMethod("MATCHGROUP", CommandFlags.Modal | CommandFlags.NoUndoMarker)]
+        [CommandMethod("CHKATTR", CommandFlags.Modal | CommandFlags.NoUndoMarker)]
         public override void Execute()
         {
             if (Doc == null) return;
@@ -47,7 +47,7 @@ namespace process_pipeline.Commands
     public class MatchGroupService : CadBase<Dictionary<ObjectId, CheckIssueItem>>, ICheckRule
     {
         public const string DefaultRuleId = "MatchGroup";
-        public const string DefaultRuleName = "图属匹配核查";
+        public const string DefaultRuleName = "图属标注核查";
 
         private readonly AcadDb.Database _db;
         private readonly Editor _ed;

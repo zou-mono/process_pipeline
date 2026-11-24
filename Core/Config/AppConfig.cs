@@ -80,15 +80,15 @@ namespace process_pipeline.Core.Config
     /// </summary>
     public class TaskNameSettings
     {
-        public string FlowArrow { get; set; } = "管线与箭头匹配分析";
-        public string ReversePolyline { get; set; } = "反转多段线";
-        public string CheckPipe { get; set; } = "管线综合核查";
-        public string CheckPlan { get; set; } = "规划数据自身合规核查";
-        public string MatchGroup { get; set; } = "图属与Group绑定核查";
-        public string MatchPipe { get; set; } = "规划与勘测管线匹配核查";
-        public string CompareSegment { get; set; } = "规划与上版线段覆盖核查";
-        public string MaintainPipe { get; set; } = "动态维护核查";
-        public string SelectByHandle { get; set; } = "根据句柄值选择实体";
+        public string FlowArrow { get; set; } = "流向箭头核查";
+        public string ReversePolyline { get; set; } = "反转管线方向";
+        public string CheckPipe { get; set; } = "一键全量核查";
+        public string CheckPlan { get; set; } = "图层颜色核查";
+        public string MatchGroup { get; set; } = "图属标注核查";
+        public string MatchPipe { get; set; } = "勘测管径核查";
+        public string CompareSegment { get; set; } = "上版管线核查";
+        public string MaintainPipe { get; set; } = "业务规则核查";
+        public string SelectByHandle { get; set; } = "句柄定位选择";
     }
 
     /// <summary>

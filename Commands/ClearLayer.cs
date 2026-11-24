@@ -1,4 +1,4 @@
-﻿
+
 using Autodesk.AutoCAD.Runtime;
 using process_pipeline.Core;
 using System;
@@ -15,11 +15,11 @@ namespace process_pipeline.Commands
 {
     public class ClearLayerCommands : CadCommandBase
     {
-        [CommandMethod("ClearLayer", CommandFlags.Session | CommandFlags.Redraw)]
+        [CommandMethod("PTCLR", CommandFlags.Session | CommandFlags.Redraw)]
         public override void Execute()
         {
             var service = new ClearLayerService(Doc.Database, Doc.Editor);
-            service.Run("清空图层所有图形要素");
+            service.Run("清空图层图元");
         }
     }
 

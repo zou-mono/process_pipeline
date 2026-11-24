@@ -233,15 +233,15 @@ namespace process_pipeline.Models
                 case "FlowArrow":
                     return "流向箭头核查";
                 case "MatchGroup":
-                    return "图属匹配核查";
+                    return "图属标注核查";
                 case "CheckPlan":
-                    return "规划数据自检";
+                    return "图层颜色核查";
                 case "MatchPipe":
-                    return "管段匹配核查";
+                    return "勘测管径核查";
                 case "CompareSegment":
-                    return "线段覆盖核查";
+                    return "上版管线核查";
                 case "MaintainPipe":
-                    return "动态维护核查";
+                    return "业务规则核查";
                 default:
                     return !string.IsNullOrWhiteSpace(RuleId) ? RuleId : "常规管线核查";
             }

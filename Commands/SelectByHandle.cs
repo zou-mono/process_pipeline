@@ -17,7 +17,7 @@ namespace process_pipeline.Commands
 {
     public class SelectByHandleCommands : CadCommandBase
     {
-        [CommandMethod("SelByHandle", CommandFlags.Modal | CommandFlags.NoUndoMarker)]
+        [CommandMethod("PTHANDLE", CommandFlags.Modal | CommandFlags.NoUndoMarker)]
         public override void Execute()
         {
             var service = new SelectByHandleService(Doc.Database, Doc.Editor);

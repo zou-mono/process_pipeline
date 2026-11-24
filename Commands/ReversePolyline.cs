@@ -19,7 +19,7 @@ namespace process_pipeline.Commands
 {
     public class ReversePolylineCommands : CadCommandBase
     {
-        [CommandMethod("RevPL", CommandFlags.UsePickSet | CommandFlags.Redraw)]
+        [CommandMethod("PTFLIP", CommandFlags.UsePickSet | CommandFlags.Redraw)]
         public override void Execute()
         {
             var service = new ReversePolylineService(Doc.Database, Doc.Editor);

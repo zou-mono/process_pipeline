@@ -33,7 +33,7 @@ namespace process_pipeline.Core.PreCheck
     public class PlanDataCheckService : CadBase<Dictionary<ObjectId, CheckIssueItem>>, ICheckRule
     {
         public const string DefaultRuleId = "CheckPlan";
-        public const string DefaultRuleName = "规划数据合规核查";
+        public const string DefaultRuleName = "图层颜色核查";
 
         /// <summary>
         /// 判定退化零长度管线的长度阈值（米）。

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
@@ -12,10 +12,9 @@ using Autodesk.AutoCAD.Runtime;           // 命令特性（关键）
 
 namespace process_pipeline
 {
-    // 必须添加 [CommandClass] 特性，CAD才能识别命令类
-    public class helloworldCommands
+    // 早期工程连通性样板类（已取消对外命令注册，Stage 9 Commit 9.1）
+    internal class helloworldCommands
     {
-        [CommandMethod("HELLOWORLD")]
         public void helloworld() { 
              // 1. 获取当前CAD文档和命令行编辑器
             Document doc = Application.DocumentManager.MdiActiveDocument;

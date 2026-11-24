@@ -132,7 +132,7 @@ namespace process_pipeline.Core.Maintenance
     public class RouteCandidateMatcher
     {
         public const string DefaultRuleId = "MaintainPipe";
-        public const string DefaultRuleName = "动态维护核查";
+        public const string DefaultRuleName = "业务规则核查";
 
         private readonly MaintenanceRuleSettings _settings;
         private readonly MaintenanceRuleEngine _ruleEngine;

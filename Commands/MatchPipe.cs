@@ -27,7 +27,7 @@ namespace process_pipeline.Commands
     /// </summary>
     public class MatchPipe : CadCommandBase
     {
-        [CommandMethod("MatchPipe", CommandFlags.Modal | CommandFlags.NoUndoMarker)]
+        [CommandMethod("CHKSURV", CommandFlags.Modal | CommandFlags.NoUndoMarker)]
         public override void Execute()
         {
             if (Doc == null) return;
@@ -37,7 +37,7 @@ namespace process_pipeline.Commands
                 showDialogOnBlocking: !ConfigManager.IsHeadlessOrSuppressedUi);
             if (planPreCheck.HasBlockingIssues)
             {
-                Doc.Editor?.WriteMessage("\n[管段匹配核查] 当前图纸未检测到有效规划管线数据，已中止核查。\n");
+                Doc.Editor?.WriteMessage("\n[勘测管径核查] 当前图纸未检测到有效规划管线数据，已中止核查。\n");
                 return;
             }
 
@@ -50,12 +50,12 @@ namespace process_pipeline.Commands
                     out _,
                     allowInteractiveDialog: true))
             {
-                Doc.Editor?.WriteMessage("\n[管段匹配核查] 未指定有效的勘测数据 DWG，操作已取消。\n");
+                Doc.Editor?.WriteMessage("\n[勘测管径核查] 未指定有效的勘测数据 DWG，操作已取消。\n");
                 return;
             }
 
             var service = new MatchPipeService(Doc.Database, Doc.Editor);
-            service.Run("管段匹配核查", bOnlyUpdate: false);
+            service.Run(MatchPipeService.DefaultRuleName, bOnlyUpdate: false);
         }
     }
 
@@ -135,7 +135,7 @@ namespace process_pipeline.Commands
     public class MatchPipeService : CadBase<Dictionary<ObjectId, CheckIssueItem>>, ICheckRule
     {
         public const string DefaultRuleId = "MatchPipe";
-        public const string DefaultRuleName = "管段匹配核查";
+        public const string DefaultRuleName = "勘测管径核查";
 
         /// <summary>
         /// 管径数值一致性比对容差（毫米，默认 1.0mm）。

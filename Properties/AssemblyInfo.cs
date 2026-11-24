@@ -36,7 +36,6 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyVersion("1.0.0.0")]
 [assembly: AssemblyFileVersion("1.0.0.0")]
 
-[assembly: CommandClass(typeof(process_pipeline.helloworldCommands))]
 [assembly: CommandClass(typeof(process_pipeline.Commands.FlowArrowCommands))]
 [assembly: CommandClass(typeof(process_pipeline.Commands.SelectByHandleCommands))]
 [assembly: CommandClass(typeof(process_pipeline.Commands.ReversePolylineCommands))]
@@ -46,3 +45,4 @@ using System.Runtime.InteropServices;
 [assembly: CommandClass(typeof(process_pipeline.Commands.CheckPlanDataCommands))]
 [assembly: CommandClass(typeof(process_pipeline.Commands.MatchPipe))]
 [assembly: CommandClass(typeof(process_pipeline.Commands.CompareSegment))]
+[assembly: CommandClass(typeof(process_pipeline.Commands.MaintainPipe))]

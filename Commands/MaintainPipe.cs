@@ -17,12 +17,12 @@ using AcadDb = Autodesk.AutoCAD.DatabaseServices;
 namespace process_pipeline.Commands
 {
     /// <summary>
-    /// 市政管线“一张图”年度动态维护正式命令入口（Stage 8 Commit 8.10）。
+    /// 市政管线“一张图”年度动态维护业务规则核查正式命令入口（Stage 8 Commit 8.10, Stage 9 Commit 9.1 统一命名为 CHKRULE）。
     /// 自动探测并挂载上版数据 B.dwg 与勘测数据 C.dwg 覆盖型外部参照，执行 CASE-01 ~ CASE-09 规则推导并打开主面板。
     /// </summary>
     public class MaintainPipe : CadCommandBase
     {
-        [CommandMethod("MaintainPipe", CommandFlags.Modal | CommandFlags.NoUndoMarker)]
+        [CommandMethod("CHKRULE", CommandFlags.Modal | CommandFlags.NoUndoMarker)]
         public override void Execute()
         {
             if (Doc == null) return;
@@ -32,7 +32,7 @@ namespace process_pipeline.Commands
                 showDialogOnBlocking: !ConfigManager.IsHeadlessOrSuppressedUi);
             if (planPreCheck.HasBlockingIssues)
             {
-                Doc.Editor?.WriteMessage("\n[动态维护核查] 当前图纸未检测到有效规划管线数据，已中止核查。\n");
+                Doc.Editor?.WriteMessage("\n[业务规则核查] 当前图纸未检测到有效规划管线数据，已中止核查。\n");
                 return;
             }
 
@@ -45,12 +45,12 @@ namespace process_pipeline.Commands
                     out _,
                     allowInteractiveDialog: true))
             {
-                Doc.Editor?.WriteMessage("\n[动态维护核查] 上版数据或勘测数据源未就绪，操作已取消。\n");
+                Doc.Editor?.WriteMessage("\n[业务规则核查] 上版数据或勘测数据源未就绪，操作已取消。\n");
                 return;
             }
 
             var service = new MaintainPipeService(Doc.Database, Doc.Editor);
-            service.Run("动态维护核查", bOnlyUpdate: false);
+            service.Run(MaintainPipeService.DefaultRuleName, bOnlyUpdate: false);
         }
     }
 

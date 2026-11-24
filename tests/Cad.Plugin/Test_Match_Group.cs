@@ -945,11 +945,11 @@ namespace Cad.Plugin
                             }
 
                             AssertTrue(
-                                workbookXmlContent.Contains("name=\"图属匹配核查\"") &&
+                                workbookXmlContent.Contains("name=\"图属标注核查\"") &&
                                 workbookXmlContent.Contains("name=\"流向箭头核查\"") &&
                                 sheet1XmlContent.Contains("管线与配对属性块尚未建立 CAD Group 编组") &&
                                 sheet2XmlContent.Contains("流向与箭头相反"),
-                                "Excel (.xlsx) 工作簿按左侧树根节点准确划分为【图属匹配核查】与【流向箭头核查】两个 Sheet 且 UTF-8 中文内容完整无乱码");
+                                "Excel (.xlsx) 工作簿按左侧树根节点准确划分为【图属标注核查】与【流向箭头核查】两个 Sheet 且 UTF-8 中文内容完整无乱码");
 
                             string tempCsvPath = Path.Combine(tempDir, "核查报表测试.csv");
                             bool csvExported = realVm.ExecuteExportReport(tempCsvPath);
@@ -963,7 +963,7 @@ namespace Cad.Plugin
                                 csvExported &&
                                 hasUtf8Bom &&
                                 csvText.Contains("序号,核查类型,编号,核查状态,所属图层,位置坐标,问题描述 / 备注,推荐解决方案") &&
-                                csvText.Contains("图属匹配核查") &&
+                                csvText.Contains("图属标注核查") &&
                                 csvText.Contains("流向箭头核查") &&
                                 csvText.Contains("流向与箭头相反"),
                                 $"CSV (.csv) 报表包含标准 UTF-8 BOM (EF BB BF) 且中文内容完整无乱码 (Bytes={csvBytes.Length})");
