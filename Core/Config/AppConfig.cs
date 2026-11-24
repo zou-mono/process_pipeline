@@ -171,18 +171,6 @@ namespace process_pipeline.Core.Config
         };
 
         /// <summary>
-        /// 规划图纸中若残留的上版数据图层，在预核查时需列入待核查异常项交由人工处理。
-        /// </summary>
-        public List<string> LegacyWarningLayers { get; set; } = new List<string>
-        {
-            "0污水-已核实需新增",
-            "0污水-属性",
-            "0污水-待补测现状管",
-            "0污水-规划新建",
-            "0污水-规划改建"
-        };
-
-        /// <summary>
         /// 汇总获取所有标准规划管线图层集合（忽略大小写）。
         /// </summary>
         public HashSet<string> GetAllPipeLayers()

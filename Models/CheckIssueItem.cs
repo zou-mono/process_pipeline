@@ -304,9 +304,6 @@ namespace process_pipeline.Models
                 if (desc.Contains("颜色与图层不一致"))
                     return "双击行可定位到该管段，需人工核查和编辑（将管线移至匹配图层或将颜色改为随层 ByLayer）";
 
-                if (desc.Contains("残留旧版图层"))
-                    return "双击行可定位到该图元，需人工核查和编辑（确认是否迁移至标准规划图层或直接清理）";
-
                 return "双击行可定位到该图元，需人工核查和编辑（按规划图层与颜色规范修正属性）";
             }
 

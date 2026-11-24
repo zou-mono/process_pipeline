@@ -17,7 +17,7 @@ using AcadDb = Autodesk.AutoCAD.DatabaseServices;
 namespace process_pipeline.Core.PreCheck
 {
     /// <summary>
-    /// 规划数据自身合规核查与属性预组装服务（Stage 4 Commit 4.1 & 4.2）。
+    /// 规划数据自身合规核查与属性预组装服务（Stage 4 Commit 4.1 & 4.2, Stage 8 Commit 8.1）。
     /// 
     /// 核心职责：
     /// 1. 颜色优先 + 图层名双重一致性核查：
@@ -25,12 +25,10 @@ namespace process_pipeline.Core.PreCheck
     ///    - 当图元有效颜色与所属图层标准颜色不一致（如 3-污水管-现状 中的 4 条绿色 ACI=3 管线：Handle 139, 213, 241, 242）时，生成待核查问题项；
     /// 2. 退化几何核查：
     ///    - 自动识别规划图层中长度为 0（或近似为 0）的退化闭合线/零长度线（如 Handle=184）；
-    /// 3. 残留旧图层核查：
-    ///    - 扫描规划图纸中残留的上版图层图元（如 0污水-已核实需新增 的多段线 10D, 10F, 1A3 与 0污水-属性 的 ws 属性块 4EA, 517, 52C）；
-    /// 4. 富化属性写入上下文：
+    /// 3. 富化属性写入上下文：
     ///    - 将所有有效规划管线的分类结果（CATEGORY_ID / GHZT）及提取出的 CadPolyline 同步写入 <see cref="PipeDatasetContext"/>；
-    /// 5. 实现 <see cref="ICheckRule"/> 接口：
-    ///    - 支持在主核查面板中展示，并在用户修改管线颜色、切换图层或删除残留/退化图元后毫秒级增量刷新状态。
+    /// 4. 实现 <see cref="ICheckRule"/> 接口：
+    ///    - 支持在主核查面板中展示，并在用户修改管线颜色、切换图层或删除退化图元后毫秒级增量刷新状态。
     /// </summary>
     public class PlanDataCheckService : CadBase<Dictionary<ObjectId, CheckIssueItem>>, ICheckRule
     {
@@ -41,11 +39,6 @@ namespace process_pipeline.Core.PreCheck
         /// 判定退化零长度管线的长度阈值（米）。
         /// </summary>
         public const double DefaultDegenerateLengthTolerance = 1e-3;
-
-        /// <summary>
-        /// 判定残留旧图层与完整合图模式的实体数量分界阈值（默认 50；小于等于该值视为残留脏数据报错）。
-        /// </summary>
-        public const int DefaultLegacyResidualMaxThreshold = 50;
 
         private readonly AcadDb.Database _db;
         private readonly Editor _ed;
@@ -64,11 +57,6 @@ namespace process_pipeline.Core.PreCheck
         /// 退化几何长度判定容差（米，默认 0.001m）。
         /// </summary>
         public double DegenerateLengthTolerance { get; set; } = DefaultDegenerateLengthTolerance;
-
-        /// <summary>
-        /// 是否核查规划图纸中残留的上版数据图层（0污水-*）。
-        /// </summary>
-        public bool CheckLegacyResidualLayers { get; set; } = true;
 
         /// <summary>
         /// 在批量全量核查调度时，是否静默子规则自带的模态阻断弹窗（由顶层 CheckPipelineCoordinator 统一汇总弹窗，Stage 6 Commit 6.4）。
@@ -128,14 +116,14 @@ namespace process_pipeline.Core.PreCheck
 
             LastReport = report;
 
-            if (report.TotalScannedPlanCurves == 0 && report.LegacyResidualItems.Count == 0 && _ed != null)
+            if (report.TotalScannedPlanCurves == 0 && _ed != null)
             {
                 if (!SuppressBlockingDialog && !ConfigManager.IsHeadlessOrSuppressedUi)
                 {
                     var planLayers = (Settings ?? CadConfig.PlanningData)?.GetAllPipeLayers() ?? new HashSet<string>();
                     CadDialogService.ShowMessage(
                         "[Title]当前文档未找到可核查的规划管线数据。\n\n" +
-                        "[Hint]CHECKPLAN 命令针对当前激活文档核查规划管线颜色/图层一致性、退化几何与残留图层：\n" +
+                        "[Hint]CHECKPLAN 命令针对当前激活文档核查规划管线颜色/图层一致性与退化几何：\n" +
                         $"1.Entity类型必须是Line或者Polyline;\n" +
                         $"2.规划管线图层名称：{string.Join("、", planLayers)}.",
                         type: MessageBoxType.Warning);
@@ -171,7 +159,7 @@ namespace process_pipeline.Core.PreCheck
             session?.RegisterActiveRule(this);
             if (result == null || result.Count == 0)
             {
-                Ed?.WriteMessage($"\n[{RuleName}] 检查通过：当前文档共 {LastReport?.NormalCompliantPipeCount ?? 0} 条规划管线全部符合颜色与图层标准规范，无退化或残留旧图层异常。\n");
+                Ed?.WriteMessage($"\n[{RuleName}] 检查通过：当前文档共 {LastReport?.NormalCompliantPipeCount ?? 0} 条规划管线全部符合颜色与图层标准规范，无退化几何异常。\n");
                 if (session != null)
                 {
                     session.MergeRuleIssues(RuleId, new Dictionary<ObjectId, CheckIssueItem>(), isIncremental: false);
@@ -185,9 +173,8 @@ namespace process_pipeline.Core.PreCheck
 
             int colorMismatchCount = LastReport?.ColorLayerMismatchItems.Count ?? 0;
             int degenerateCount = LastReport?.DegenerateGeometryItems.Count ?? 0;
-            int legacyCount = LastReport?.LegacyResidualItems.Count ?? 0;
             Ed?.WriteMessage(
-                $"\n[{RuleName}] 核查完成：共检出 {result.Count} 项待核查问题（颜色与图层冲突：{colorMismatchCount} 项，退化零长度几何：{degenerateCount} 项，残留旧图层图元：{legacyCount} 项）。\n");
+                $"\n[{RuleName}] 核查完成：共检出 {result.Count} 项待核查问题（颜色与图层冲突：{colorMismatchCount} 项，退化零长度几何：{degenerateCount} 项）。\n");
 
             var mergedAll = session != null
                 ? session.MergeRuleIssues(RuleId, result, isIncremental: false)
@@ -256,18 +243,6 @@ namespace process_pipeline.Core.PreCheck
                 }
             }
 
-            var legacyLayerSet = new HashSet<string>(
-                (cfg.LegacyWarningLayers ?? new List<string>()).Where(l => !string.IsNullOrWhiteSpace(l)).Select(l => l.Trim()),
-                StringComparer.OrdinalIgnoreCase);
-
-            // 从规划图层集合中排除已在当前配置中显式作为规划层的图层
-            foreach (string planLayer in layerToRule.Keys)
-            {
-                legacyLayerSet.Remove(planLayer);
-            }
-
-            var potentialLegacyEntities = new List<(ObjectId Id, string Handle, string Layer, string DxfName, string BlockName, short EffectiveAci, Point3d Location)>();
-
             using (OpenCloseTransaction tr = _db.TransactionManager.StartOpenCloseTransaction())
             {
                 // 预先读取 LayerTable 中各图层的默认颜色（用于解析 ByLayer=256 的实体实际颜色）
@@ -318,9 +293,8 @@ namespace process_pipeline.Core.PreCheck
 
                             string layerName = ent.Layer.Trim();
                             string handle = objId.Handle.ToString();
-                            string dxfName = objId.ObjectClass?.DxfName ?? ent.GetRXClass()?.DxfName ?? string.Empty;
 
-                            // 分支 A：位于规划管线标准图层上的图元
+                            // 仅扫描位于规划管线标准图层上的曲线图元（0污水-* 等动态维护成果图层属于合法业务图层，不作为异常报错）
                             if (layerToRule.TryGetValue(layerName, out PlanPipeCategoryRule layerRule))
                             {
                                 Curve curve = ent as Curve;
@@ -426,50 +400,11 @@ namespace process_pipeline.Core.PreCheck
 
                                 report.EnrichedPipes[objId] = enriched;
                             }
-                            // 分支 B：位于残留旧版图层（0污水-*）上的图元
-                            else if (CheckLegacyResidualLayers && legacyLayerSet.Contains(layerName))
-                            {
-                                short effectiveAci = ResolveEffectiveColor(ent, layerColorMap, out _);
-                                Point3d basePt = GetEntityRepresentativePoint(ent);
-                                string blockName = (ent as BlockReference)?.Name ?? string.Empty;
-
-                                potentialLegacyEntities.Add((objId, handle, layerName, dxfName, blockName, effectiveAci, basePt));
-                            }
                         }
                     }
                 }
 
                 tr.Commit();
-            }
-
-            // 处理残留旧图层图元（当数量不超过合图阈值时，全部列为残留旧图层问题项）
-            if (CheckLegacyResidualLayers &&
-                potentialLegacyEntities.Count > 0 &&
-                potentialLegacyEntities.Count <= DefaultLegacyResidualMaxThreshold)
-            {
-                foreach (var legacy in potentialLegacyEntities)
-                {
-                    string entityKindText = !string.IsNullOrWhiteSpace(legacy.BlockName)
-                        ? $"属性块参照({legacy.BlockName})"
-                        : $"曲线图元({legacy.DxfName})";
-
-                    var legacyItem = new PreCheckItem
-                    {
-                        Code = "PLAN_LEGACY_RESIDUAL",
-                        Severity = PreCheckSeverity.Reviewable,
-                        PlanIssueKind = PlanIssueKind.LegacyResidualEntity,
-                        Title = "残留旧图层图元",
-                        Description = $"规划图纸中残留旧版图层 [{legacy.Layer}] 的{entityKindText} (Handle={legacy.Handle}, ACI={legacy.EffectiveAci})。",
-                        TargetObjectId = legacy.Id,
-                        TargetHandle = legacy.Handle,
-                        LayerName = legacy.Layer,
-                        EffectiveColorAci = legacy.EffectiveAci,
-                        Location = legacy.Location
-                    };
-
-                    report.LegacyResidualItems.Add(legacyItem);
-                    AddToIssueMapWithHistory(report.IssueMap, legacyItem, existingSameRuleIssues);
-                }
             }
 
             LastReport = report;
@@ -478,7 +413,7 @@ namespace process_pipeline.Core.PreCheck
 
         /// <summary>
         /// 增量重算（ICheckRule.CheckIncremental）：
-        /// 当用户在 CAD 中修改了问题图元的颜色（如将绿色改为蓝色）、移动到正确图层或删除了残留/退化图元后，
+        /// 当用户在 CAD 中修改了问题图元的颜色（如将绿色改为蓝色）、移动到正确图层或删除了退化图元后，
         /// 自动重新评估并将已合规的记录状态更新为 Resolved。
         /// </summary>
         public Dictionary<ObjectId, CheckIssueItem> CheckIncremental(
@@ -529,7 +464,7 @@ namespace process_pipeline.Core.PreCheck
                 if (oldId.IsNull || !oldId.IsValid || oldId.IsErased)
                 {
                     oldItem.Status = IssueReviewStatus.Resolved;
-                    oldItem.Description = "已修复：退化或残留图元已删除";
+                    oldItem.Description = "已修复：退化图元已删除";
                     oldItem.Remark = "图元已删除（已归档）";
                     oldItem.PossibleMatches?.Clear();
                     continue;
@@ -538,7 +473,7 @@ namespace process_pipeline.Core.PreCheck
                 if (!currentAbnormalIds.Contains(oldId))
                 {
                     oldItem.Status = IssueReviewStatus.Resolved;
-                    oldItem.Description = "已修复：规划管线颜色/图层或残留退化几何已合规";
+                    oldItem.Description = "已修复：规划管线颜色与图层已合规";
                     oldItem.Remark = "颜色与图层已合规（已修复）";
                     oldItem.PossibleMatches?.Clear();
                 }
@@ -566,16 +501,7 @@ namespace process_pipeline.Core.PreCheck
                 return false;
 
             string layer = ent.Layer.Trim();
-            if (cfg.GetAllPipeLayers().Contains(layer))
-                return true;
-
-            if (cfg.LegacyWarningLayers != null &&
-                cfg.LegacyWarningLayers.Any(l => string.Equals(l?.Trim(), layer, StringComparison.OrdinalIgnoreCase)))
-            {
-                return true;
-            }
-
-            return false;
+            return cfg.GetAllPipeLayers().Contains(layer);
         }
 
         /// <summary>

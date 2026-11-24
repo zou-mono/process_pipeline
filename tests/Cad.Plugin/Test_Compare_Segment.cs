@@ -135,7 +135,15 @@ namespace Cad.Plugin
                             $"全部 {report.HomologousPairs.Count} 组同源配对管线均完整继承上版 19 项标准属性 (QSBG..SHAPE_TYPE)");
 
                         AssertTrue(report.ConsistentHomologousPairs.Count > 0 && report.AttributeMismatchPairs.Count > 0,
-                            $"准确区分同源属性一致管线 ({report.ConsistentHomologousPairs.Count} 组) 与同源属性差异管线 ({report.AttributeMismatchPairs.Count} 组)");
+                            $"准确区分同源管径一致管线 ({report.ConsistentHomologousPairs.Count} 组) 与同源管径差异管线 ({report.AttributeMismatchPairs.Count} 组)");
+
+                        // Stage 8 Commit 8.1：验证仅比较管径 WIDTH，所有同源差异项 100% 均为管径差异且不含坡度 PD 报错
+                        bool allMismatchesAreDiameterOnly = report.AttributeMismatchPairs.All(m =>
+                            !m.IsDiameterConsistent &&
+                            m.AttributeDifferences.Count == 1 &&
+                            m.AttributeDifferences.All(d => d.Contains("管径WIDTH") && !d.Contains("坡度PD")));
+                        AssertTrue(allMismatchesAreDiameterOnly,
+                            $"严格执行‘只比较管径 WIDTH’规范：全部 {report.AttributeMismatchPairs.Count} 组同源属性差异项均为纯管径差异，不含坡度 PD 报错");
 
                         AssertTrue(
                             report.PreviousMissingSegmentIssues.Count > 0 &&
@@ -170,12 +178,11 @@ namespace Cad.Plugin
                         ObjectId planTextId = FindObjectIdByHandle(planDb, planInfo.MatchedTextHandle);
 
                         // ---------------------------------------------------------------------
-                        // 3.1 方向 A：修改【规划数据】的管径文字标注，使其与上版 ws 块一致
+                        // 3.1 方向 A：修改【规划数据】的管径文字标注使其管径与上版一致，但故意附带巨大坡度差异 (-i99.9)
+                        //             验证“只比较管径 WIDTH、坡度差异绝不报错”且问题自动归档为 Resolved
                         // ---------------------------------------------------------------------
                         string origPlanText = string.Empty;
-                        string alignedPlanText = testMismatch.PreviousSlope.HasValue && testMismatch.PlanSlope.HasValue
-                            ? $"d{testMismatch.PreviousDiameter.Value:0}-i{testMismatch.PreviousSlope.Value:0.##}"
-                            : $"d{testMismatch.PreviousDiameter.Value:0}";
+                        string alignedPlanText = $"d{testMismatch.PreviousDiameter.Value:0}-i99.9";
 
                         using (Transaction tr = planDb.TransactionManager.StartTransaction())
                         {
@@ -410,13 +417,15 @@ namespace Cad.Plugin
                         AssertTrue(dialogLaunchCount == 1,
                             "[ucMainCheckWindow 工具栏] 点击 [数据源] 按钮正常触发 DataSourceSettingsViewModel 配置流程");
 
-                        // 测试 [单项核查]：选择 PlanDataCheck 单项执行
+                        // 测试 [单项核查]：选择 PlanDataCheck 单项执行（会话保留已有 CompareSegment 记录，新增合入的 CheckPlan 记录精确为 7 条：4 颜色冲突 + 3 退化零长度线）
                         mainVm.SelectedSingleRule = mainVm.AvailableSingleRules.FirstOrDefault(r =>
                             string.Equals(r.RuleId, PlanDataCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase));
                         var singleRuleIssues = mainVm.ExecuteRunSingleCheck(planDb, null, showPalette: false);
+                        int checkPlanCountInSingleRun = singleRuleIssues?.Count(i =>
+                            i != null && string.Equals(i.RuleId, PlanDataCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase)) ?? 0;
                         AssertTrue(
-                            singleRuleIssues != null && singleRuleIssues.Count >= 11,
-                            $"[ucMainCheckWindow 工具栏] 执行 [单项核查 - 规划数据自检] 成功返回 {singleRuleIssues?.Count ?? 0} 条记录");
+                            singleRuleIssues != null && checkPlanCountInSingleRun == 7 && singleRuleIssues.Count > 7,
+                            $"[ucMainCheckWindow 工具栏] 执行 [单项核查 - 规划数据自检] 成功合入 {checkPlanCountInSingleRun} 条自检记录并保留原会话共 {singleRuleIssues?.Count ?? 0} 条记录");
 
                         // 测试 [一键全量核查]：顺序执行全部 5 项规则并汇总展示
                         var fullSummary = mainVm.ExecuteRunFullCheck(planDb, null, showPalette: false);

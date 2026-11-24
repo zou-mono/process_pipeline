@@ -255,34 +255,18 @@ namespace Cad.Plugin
                            degHandles.Any(h => string.Equals(h, "184", StringComparison.OrdinalIgnoreCase)),
                     $"准确检出 3-污水管-现状 图层中全部 3 条长度为 0 的退化线 (含闭合退化线 Handle=184，实际=[{string.Join(", ", degHandles)}])");
 
-                // 3.3 验证残留旧版图层图元：0污水-已核实需新增 (10D, 10F, 1A3) 与 0污水-属性 (4EA, 517, 52C)
-                var legacyLineHandles = report.LegacyResidualItems
-                    .Where(i => i.LayerName == "0污水-已核实需新增")
-                    .Select(i => i.TargetHandle)
-                    .OrderBy(h => h, StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-                var legacyBlockHandles = report.LegacyResidualItems
-                    .Where(i => i.LayerName == "0污水-属性")
-                    .Select(i => i.TargetHandle)
-                    .OrderBy(h => h, StringComparer.OrdinalIgnoreCase)
-                    .ToList();
+                // 3.3 验证 0污水-* 动态维护业务图层图元（如 10D, 10F, 1A3 与 ws 属性块 4EA, 517, 52C）不再被误报为残留异常（Stage 8 Commit 8.1）
+                var dynamicMaintenanceHandles = new HashSet<string>(
+                    new[] { "10D", "10F", "1A3", "4EA", "517", "52C" },
+                    StringComparer.OrdinalIgnoreCase);
+                bool anyMaintReported = report.IssueMap.Values.Any(i =>
+                    i != null && dynamicMaintenanceHandles.Contains(i.TargetHandle));
 
-                Logger.Info(
-                    $"  [残留旧版图层异常] 共检出 {report.LegacyResidualItems.Count} 条：" +
-                    $"0污水-已核实需新增=[{string.Join(", ", legacyLineHandles)}], " +
-                    $"0污水-属性=[{string.Join(", ", legacyBlockHandles)}]");
+                AssertTrue(!anyMaintReported,
+                    "0污水-* 动态维护图层图元 (10D, 10F, 1A3, 4EA, 517, 52C) 属于合法业务图层，不再误报为残留图层异常");
 
-                var expectedLegacyLines = new HashSet<string>(new[] { "10D", "10F", "1A3" }, StringComparer.OrdinalIgnoreCase);
-                var expectedLegacyBlocks = new HashSet<string>(new[] { "4EA", "517", "52C" }, StringComparer.OrdinalIgnoreCase);
-
-                AssertTrue(legacyLineHandles.Count == 3 && legacyLineHandles.All(h => expectedLegacyLines.Contains(h)),
-                    $"准确检出残留旧图层 [0污水-已核实需新增] 的 3 条多段线: 10D, 10F, 1A3 (实际=[{string.Join(", ", legacyLineHandles)}])");
-
-                AssertTrue(legacyBlockHandles.Count == 3 && legacyBlockHandles.All(h => expectedLegacyBlocks.Contains(h)),
-                    $"准确检出残留旧图层 [0污水-属性] 的 3 个 ws 属性块: 4EA, 517, 52C (实际=[{string.Join(", ", legacyBlockHandles)}])");
-
-                AssertTrue(report.IssueMap.Count == 13,
-                    $"规划数据自检共生成 13 条待核查 CheckIssueItem (4条颜色冲突 + 3条零长度退化线 + 6条残留图层, 实际={report.IssueMap.Count})");
+                AssertTrue(report.IssueMap.Count == 7,
+                    $"规划数据自检共生成 7 条待核查 CheckIssueItem (4条颜色冲突 + 3条零长度退化线, 实际={report.IssueMap.Count})");
 
                 // 3.4 验证 PipeDatasetContext 富化属性写入
                 int enrichedWithCategory = datasetContext.PlanPipesById.Values.Count(p =>
@@ -329,7 +313,7 @@ namespace Cad.Plugin
                            enriched139.HasColorLayerMismatch,
                     "当管线位于现状层但颜色为红色(ACI=1)时，严格按“颜色优先级高于图层名”归类为[规划新建管]并保留颜色图层冲突提示");
 
-                // 4.2 在内存中修复全部 13 处异常（4条绿线改回蓝色 ACI=5，擦除 3 条退化线与 6 个残留旧图层图元），验证 CheckIncremental 增量归档
+                // 4.2 在内存中修复全部 7 处异常（4条绿线改回蓝色 ACI=5，擦除 3 条退化线），验证 CheckIncremental 增量归档
                 using (Transaction tr = editDb.TransactionManager.StartTransaction())
                 {
                     foreach (PreCheckItem mismatch in planCheckSvc.LastReport.ColorLayerMismatchItems)
@@ -347,12 +331,6 @@ namespace Cad.Plugin
                         ent?.Erase(true);
                     }
 
-                    foreach (PreCheckItem legacy in planCheckSvc.LastReport.LegacyResidualItems)
-                    {
-                        Entity ent = tr.GetObject(legacy.TargetObjectId, OpenMode.ForWrite) as Entity;
-                        ent?.Erase(true);
-                    }
-
                     tr.Commit();
                 }
 
@@ -362,10 +340,10 @@ namespace Cad.Plugin
 
                 int resolvedCount = afterIncremental.Values.Count(i => i.Status == IssueReviewStatus.Resolved);
                 int remainingPending = afterIncremental.Values.Count(i => i.Status != IssueReviewStatus.Resolved);
-                Logger.Info($"  [增量重算验证] 修复全部 13 处异常后，CheckIncremental 结果：已修复(Resolved)={resolvedCount}, 剩余未修复={remainingPending}");
+                Logger.Info($"  [增量重算验证] 修复全部 7 处异常后，CheckIncremental 结果：已修复(Resolved)={resolvedCount}, 剩余未修复={remainingPending}");
 
-                AssertTrue(resolvedCount == 13 && remainingPending == 0,
-                    $"PlanDataCheckService.CheckIncremental 在颜色修正与残留清理后自动将全部 13 条问题状态更新为 Resolved (实际={resolvedCount}/13)");
+                AssertTrue(resolvedCount == 7 && remainingPending == 0,
+                    $"PlanDataCheckService.CheckIncremental 在颜色修正与退化线清理后自动将全部 7 条问题状态更新为 Resolved (实际={resolvedCount}/7)");
             }
 
             // =========================================================================

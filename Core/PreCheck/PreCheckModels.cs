@@ -50,12 +50,7 @@ namespace process_pipeline.Core.PreCheck
         /// <summary>
         /// 退化几何图元（如长度为 0 的退化闭合多段线 Handle=184，或有效顶点数不足 2）。
         /// </summary>
-        DegenerateGeometry = 2,
-
-        /// <summary>
-        /// 规划图纸中残留的旧版图层图元（如 0污水-已核实需新增 的多段线、0污水-属性 的 ws 属性块）。
-        /// </summary>
-        LegacyResidualEntity = 3
+        DegenerateGeometry = 2
     }
 
     /// <summary>
@@ -64,7 +59,7 @@ namespace process_pipeline.Core.PreCheck
     public class PreCheckItem
     {
         /// <summary>
-        /// 预核查规则编码（如 LAYER_MISSING / ENTITY_EMPTY / EXTENT_MISMATCH / PLAN_COLOR_LAYER_MISMATCH / PLAN_DEGENERATE_GEOMETRY / PLAN_LEGACY_RESIDUAL）。
+        /// 预核查规则编码（如 LAYER_MISSING / ENTITY_EMPTY / EXTENT_MISMATCH / PLAN_COLOR_LAYER_MISMATCH / PLAN_DEGENERATE_GEOMETRY）。
         /// </summary>
         public string Code { get; set; } = string.Empty;
 
@@ -313,13 +308,12 @@ namespace process_pipeline.Core.PreCheck
     }
 
     /// <summary>
-    /// 规划数据自身合规核查完整报告（Stage 4 Commit 4.1）。
+    /// 规划数据自身合规核查完整报告（Stage 4 Commit 4.1 & Stage 8 Commit 8.1）。
     /// 
     /// 涵盖：
     /// 1. 颜色优先 + 图层名双重校验结果（正常分类统计 + 颜色/图层不一致异常项，如 4 条绿色管线 139, 213, 241, 242）；
     /// 2. 退化几何核查结果（如长度为 0 的退化闭合线 Handle=184）；
-    /// 3. 残留旧版图层图元核查结果（如 0污水-已核实需新增 的 3 条多段线 10D, 10F, 1A3 与 0污水-属性 的 3 个 ws 块 4EA, 517, 52C）；
-    /// 4. 富化后的规划管线属性集合（EnrichedPipes）及可直接推送至主核查面板的 CheckIssueItem 字典（IssueMap）。
+    /// 3. 富化后的规划管线属性集合（EnrichedPipes）及可直接推送至主核查面板的 CheckIssueItem 字典（IssueMap）。
     /// </summary>
     public class PlanDataCheckReport
     {
@@ -367,17 +361,11 @@ namespace process_pipeline.Core.PreCheck
         public List<PreCheckItem> DegenerateGeometryItems { get; } = new List<PreCheckItem>();
 
         /// <summary>
-        /// 残留旧版图层（0污水-*）图元的待核查问题项列表（例如 0污水-已核实需新增 的 10D, 10F, 1A3 与 0污水-属性 的 4EA, 517, 52C）。
-        /// </summary>
-        public List<PreCheckItem> LegacyResidualItems { get; } = new List<PreCheckItem>();
-
-        /// <summary>
-        /// 汇总所有待核查预核查项（ColorLayerMismatch + DegenerateGeometry + LegacyResidual）。
+        /// 汇总所有待核查预核查项（ColorLayerMismatch + DegenerateGeometry）。
         /// </summary>
         public IReadOnlyList<PreCheckItem> AllReviewableItems =>
             ColorLayerMismatchItems
                 .Concat(DegenerateGeometryItems)
-                .Concat(LegacyResidualItems)
                 .ToList();
 
         /// <summary>

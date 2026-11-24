@@ -95,12 +95,11 @@ namespace process_pipeline.Commands
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
-        /// 规划图面属性与上版 ws 块属性存在差异的字段明细（如 WIDTH、PD）。
+        /// 规划图面属性与上版 ws 块属性存在差异的字段明细（业务规则：仅比较管径 WIDTH，其余字段仅作展示与复制继承）。
         /// </summary>
         public List<string> AttributeDifferences { get; set; } = new List<string>();
 
         public bool IsDiameterConsistent { get; set; } = true;
-        public bool IsSlopeConsistent { get; set; } = true;
         public Point3d RepresentativeLocation { get; set; }
         public MatchItem HelperLine { get; set; }
     }
@@ -137,13 +136,13 @@ namespace process_pipeline.Commands
             new List<HomologousPipeComparisonItem>();
 
         /// <summary>
-        /// 同源管线中属性完全一致的记录。
+        /// 同源管线中管径（WIDTH）一致的记录。
         /// </summary>
         public List<HomologousPipeComparisonItem> ConsistentHomologousPairs { get; set; } =
             new List<HomologousPipeComparisonItem>();
 
         /// <summary>
-        /// 同源管线中规划属性（WIDTH / PD）与上版 ws 块属性不一致的记录。
+        /// 同源管线中规划管径（WIDTH）与上版 ws 块管径不一致的记录。
         /// </summary>
         public List<HomologousPipeComparisonItem> AttributeMismatchPairs { get; set; } =
             new List<HomologousPipeComparisonItem>();
@@ -161,7 +160,7 @@ namespace process_pipeline.Commands
             new List<CheckIssueItem>();
 
         /// <summary>
-        /// 同源管线属性（管径 WIDTH / 坡度 PD）不一致问题项列表。
+        /// 同源管线管径（WIDTH）不一致问题项列表。
         /// </summary>
         public List<CheckIssueItem> AttributeMismatchIssues { get; set; } =
             new List<CheckIssueItem>();
@@ -200,7 +199,6 @@ namespace process_pipeline.Commands
         public const string DefaultRuleName = "线段覆盖核查";
 
         public const double DefaultDiameterToleranceMm = 1.0;
-        public const double DefaultSlopeTolerance = 0.05;
 
         /// <summary>
         /// 上版数据 ws 属性块全部 19 项标准属性字段（16 项核心字段 + 3 项扩展字段）。
@@ -406,11 +404,11 @@ namespace process_pipeline.Commands
                     HomologousPipeComparisonItem matchedHomologous = latestReport.HomologousPairs.FirstOrDefault(h =>
                         string.Equals(h.PlanHandle, oldIssue.TargetHandle, StringComparison.OrdinalIgnoreCase));
 
-                    if (matchedHomologous != null && matchedHomologous.IsDiameterConsistent && matchedHomologous.IsSlopeConsistent)
+                    if (matchedHomologous != null && matchedHomologous.IsDiameterConsistent)
                     {
                         oldIssue.Diameter = matchedHomologous.PlanDiameter ?? matchedHomologous.PreviousDiameter ?? oldIssue.Diameter;
                         oldIssue.Description =
-                            $"同源管线 [{matchedHomologous.PlanHandle}] <-> 上版 [{matchedHomologous.PreviousHandle}] 属性已核对一致 (DN{oldIssue.Diameter:0})";
+                            $"同源管线 [{matchedHomologous.PlanHandle}] <-> 上版 [{matchedHomologous.PreviousHandle}] 管径已核对一致 (DN{oldIssue.Diameter:0})";
                         oldIssue.Remark = $"{oldIssue.Description}（已修复）";
                     }
                     else
@@ -656,7 +654,7 @@ namespace process_pipeline.Commands
             Ed?.WriteMessage(
                 $"\n[{RuleName}] 核查完成：规划管线 {LastReport.TotalPlanPolylines} 条（{LastReport.TotalPlanSegments} 折线段） vs " +
                 $"上版管线 {LastReport.TotalPreviousPolylines} 条（{LastReport.TotalPreviousSegments} 折线段）；" +
-                $"同源管线配对 {LastReport.HomologousPairs.Count} 组（属性一致={LastReport.ConsistentHomologousPairs.Count}，属性不符={LastReport.AttributeMismatchPairs.Count}），" +
+                $"同源管线配对 {LastReport.HomologousPairs.Count} 组（管径一致={LastReport.ConsistentHomologousPairs.Count}，管径不符={LastReport.AttributeMismatchPairs.Count}），" +
                 $"规划新增折线段 {LastReport.PlanUncoveredSegmentIssues.Count} 处，上版缺失折线段 {LastReport.PreviousMissingSegmentIssues.Count} 处。\n");
 
             if (session != null && session.IssuesById.Count > 0)
@@ -869,9 +867,9 @@ namespace process_pipeline.Commands
                     string prevGhzt = prevPoly.GetAttributeString("GHZT") ?? string.Empty;
 
                     bool isDiamConsistent = true;
-                    bool isSlopeConsistent = true;
                     var diffs = new List<string>();
 
+                    // 业务规则（Commit 8.1）：仅比较管径 WIDTH，不以坡度 PD、标高、流向、长度等差异生成“属性不一致”结论
                     if (planWidth.HasValue && prevWidth.HasValue)
                     {
                         bool exactMatch = Math.Abs(planWidth.Value - prevWidth.Value) <= DefaultDiameterToleranceMm;
@@ -882,15 +880,6 @@ namespace process_pipeline.Commands
                         {
                             isDiamConsistent = false;
                             diffs.Add($"管径WIDTH(规划DN{planWidth.Value:0} vs 上版DN{prevWidth.Value:0})");
-                        }
-                    }
-
-                    if (planSlope.HasValue && prevSlope.HasValue)
-                    {
-                        if (Math.Abs(planSlope.Value - prevSlope.Value) > DefaultSlopeTolerance)
-                        {
-                            isSlopeConsistent = false;
-                            diffs.Add($"坡度PD(规划i={planSlope.Value:0.##} vs 上版PD={prevSlope.Value:0.##})");
                         }
                     }
 
@@ -931,7 +920,6 @@ namespace process_pipeline.Commands
                         Inherited19Attributes = inherited19,
                         AttributeDifferences = diffs,
                         IsDiameterConsistent = isDiamConsistent,
-                        IsSlopeConsistent = isSlopeConsistent,
                         RepresentativeLocation = repLoc,
                         HelperLine = helperLine
                     };
