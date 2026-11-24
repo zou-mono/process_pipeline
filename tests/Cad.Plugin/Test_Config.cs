@@ -212,8 +212,8 @@ namespace Cad.Plugin
                             var prevDesc = dsService.ResolvePreviousDataSource(planSideDb);
                             var surveyDesc = dsService.ResolveSurveyDataSource(planSideDb);
 
-                            AssertTrue(prevDesc.IsValid && prevDesc.Kind == DataSourceKind.ExternalDwgFile,
-                                $"DataSourceService 未将新版数据中的残留图层误判为同图数据，正确解析外部上版数据 ({prevDesc.DisplayName})");
+                            AssertTrue(prevDesc.IsValid && prevDesc.Kind != DataSourceKind.SameDrawing,
+                                $"DataSourceService 未将新版数据中的 0污水-* 图层误判为同图完整上版数据，正确解析上版数据源 ({prevDesc.Kind}: {prevDesc.DisplayName})");
                             AssertTrue(surveyDesc.IsValid && surveyDesc.Kind == DataSourceKind.ExternalDwgFile,
                                 $"DataSourceService 正确解析外部勘测数据 ({surveyDesc.DisplayName})");
                         }

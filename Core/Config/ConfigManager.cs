@@ -303,6 +303,25 @@ namespace process_pipeline.Core.Config
             if (config.Algorithms.PipeMerge == null) config.Algorithms.PipeMerge = new PipeMergeSettings();
             if (config.Algorithms.PipeCompare == null) config.Algorithms.PipeCompare = new PipeCompareSettings();
             if (config.DataSources == null) config.DataSources = new DataSourceMemorySettings();
+            if (config.Maintenance == null) config.Maintenance = new MaintenanceRuleSettings();
+            if (config.Maintenance.GhztValues == null) config.Maintenance.GhztValues = new GhztValueMapping();
+            if (config.Maintenance.SjlyCodes == null) config.Maintenance.SjlyCodes = new SjlyCodeMapping();
+            if (config.Maintenance.Specialties == null || config.Maintenance.Specialties.Count == 0)
+            {
+                config.Maintenance.Specialties = MaintenanceRuleSettings.CreateDefaultSpecialties();
+            }
+            if (string.IsNullOrWhiteSpace(config.Maintenance.ActiveSpecialtyCode))
+            {
+                config.Maintenance.ActiveSpecialtyCode = "ws";
+            }
+            if (config.Maintenance.DiameterToleranceMm <= 0)
+            {
+                config.Maintenance.DiameterToleranceMm = 1.0;
+            }
+            if (config.Maintenance.LengthConservationToleranceMeters <= 0)
+            {
+                config.Maintenance.LengthConservationToleranceMeters = 0.5;
+            }
 
             var pipeLayers = config.PlanningData.GetAllPipeLayers();
             if (pipeLayers.Count == 0)
@@ -455,7 +474,12 @@ namespace process_pipeline.Core.Config
 
             // 7. DataSources
             sb.AppendLine("  // 跨文档核查数据源智能嗅探与历史路径记忆配置");
-            sb.AppendLine("  \"DataSources\": " + IndentJson(cfg.DataSources, 2));
+            sb.AppendLine("  \"DataSources\": " + IndentJson(cfg.DataSources, 2) + ",");
+            sb.AppendLine();
+
+            // 8. Maintenance
+            sb.AppendLine("  // 【动态维护规则】多专业 0{专业}-* 图层映射、属性块名称、GHZT 中文状态与 SJLY 数字代码配置");
+            sb.AppendLine("  \"Maintenance\": " + IndentJson(cfg.Maintenance, 2));
 
             sb.AppendLine("}");
             return sb.ToString();

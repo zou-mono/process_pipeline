@@ -58,6 +58,11 @@ namespace process_pipeline.Core
         public static DataSourceMemorySettings DataSources => ConfigManager.Current.DataSources;
 
         /// <summary>
+        /// 市政管线“一张图”年度动态维护多专业图层与规则配置（Stage 8 Commit 8.2）。
+        /// </summary>
+        public static MaintenanceRuleSettings Maintenance => ConfigManager.Current.Maintenance;
+
+        /// <summary>
         /// 规划数据所有管线图层集合（向下兼容属性）。
         /// </summary>
         public static HashSet<string> PipeLayers => _pipeLayers;

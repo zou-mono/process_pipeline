@@ -46,6 +46,11 @@ namespace process_pipeline.Core.Config
         public DataSourceMemorySettings DataSources { get; set; } = new DataSourceMemorySettings();
 
         /// <summary>
+        /// 市政管线“一张图”年度动态维护业务规则与多专业图层/字段模板配置（Stage 8 Commit 8.2）。
+        /// </summary>
+        public MaintenanceRuleSettings Maintenance { get; set; } = new MaintenanceRuleSettings();
+
+        /// <summary>
         /// 创建一份完整的标准默认配置实例。
         /// </summary>
         public static AppConfig CreateDefault()
@@ -82,6 +87,7 @@ namespace process_pipeline.Core.Config
         public string MatchGroup { get; set; } = "图属与Group绑定核查";
         public string MatchPipe { get; set; } = "规划与勘测管线匹配核查";
         public string CompareSegment { get; set; } = "规划与上版线段覆盖核查";
+        public string MaintainPipe { get; set; } = "动态维护核查";
         public string SelectByHandle { get; set; } = "根据句柄值选择实体";
     }
 
@@ -440,5 +446,208 @@ namespace process_pipeline.Core.Config
         /// 上一次绑定的【勘测数据】外部 DWG 文件完整路径（自动持久化记忆）。
         /// </summary>
         public string LastSurveyDataDwgPath { get; set; } = string.Empty;
+    }
+
+    /// <summary>
+    /// 市政管线“一张图”年度动态维护多专业图层、属性块与状态字典配置（Stage 8 Commit 8.2）。
+    /// 摆脱单一专业硬编码，支持按专业代码（ws/gs/ys/zss/dl/tx/rq/gl）解析 0{专业}-* 图层与属性块模板。
+    /// </summary>
+    public class MaintenanceRuleSettings
+    {
+        /// <summary>
+        /// 当前激活的管线专业代码（默认 "ws" 污水）。
+        /// </summary>
+        public string ActiveSpecialtyCode { get; set; } = "ws";
+
+        /// <summary>
+        /// 管径数值一致性比较容差（毫米，默认 1.0mm）。
+        /// </summary>
+        public double DiameterToleranceMm { get; set; } = 1.0;
+
+        /// <summary>
+        /// 成果验收时四类 A 结果图层总长度与输入 A 原始总长度守恒核验容差（米，默认 0.5m，对应 E007 / T17）。
+        /// </summary>
+        public double LengthConservationToleranceMeters { get; set; } = 0.5;
+
+        /// <summary>
+        /// 挂载上版 B / 勘测 C 覆盖型外部参照（Overlay Xref）时的默认显示褪色度百分比（0~90，默认 50）。
+        /// </summary>
+        public int OverlayXrefFadePercent { get; set; } = 50;
+
+        /// <summary>
+        /// GHZT（规划状态）写入 ws 属性块的标准中文值映射（与上版现状成果模板一致）。
+        /// </summary>
+        public GhztValueMapping GhztValues { get; set; } = new GhztValueMapping();
+
+        /// <summary>
+        /// SJLY（维护操作临时代码）写入 ws 属性块的数字字符映射（1=无调整，2=有调整，3=需新增）。
+        /// </summary>
+        public SjlyCodeMapping SjlyCodes { get; set; } = new SjlyCodeMapping();
+
+        /// <summary>
+        /// 八大市政管线专业的图层与属性块名称配置列表。
+        /// </summary>
+        public List<SpecialtyMaintenanceProfile> Specialties { get; set; } = CreateDefaultSpecialties();
+
+        /// <summary>
+        /// 根据专业代码（或当前激活专业代码）获取对应的专业配置档案；若未显式配置则按模板动态回退生成。
+        /// </summary>
+        public SpecialtyMaintenanceProfile GetSpecialtyProfile(string specialtyCode = null)
+        {
+            string code = !string.IsNullOrWhiteSpace(specialtyCode)
+                ? specialtyCode.Trim()
+                : (!string.IsNullOrWhiteSpace(ActiveSpecialtyCode) ? ActiveSpecialtyCode.Trim() : "ws");
+
+            if (Specialties != null)
+            {
+                SpecialtyMaintenanceProfile matched = Specialties.FirstOrDefault(s =>
+                    s != null && string.Equals(s.SpecialtyCode?.Trim(), code, StringComparison.OrdinalIgnoreCase));
+                if (matched != null)
+                    return matched;
+            }
+
+            return SpecialtyMaintenanceProfile.FromTemplate(code, code, code.ToLowerInvariant());
+        }
+
+        public static List<SpecialtyMaintenanceProfile> CreateDefaultSpecialties()
+        {
+            return new List<SpecialtyMaintenanceProfile>
+            {
+                SpecialtyMaintenanceProfile.FromTemplate("ws", "污水", "ws"),
+                SpecialtyMaintenanceProfile.FromTemplate("gs", "给水", "gs"),
+                SpecialtyMaintenanceProfile.FromTemplate("ys", "雨水", "ys"),
+                SpecialtyMaintenanceProfile.FromTemplate("zss", "再生水", "zss"),
+                SpecialtyMaintenanceProfile.FromTemplate("dl", "电力", "dl"),
+                SpecialtyMaintenanceProfile.FromTemplate("tx", "通信", "tx"),
+                SpecialtyMaintenanceProfile.FromTemplate("rq", "燃气", "rq"),
+                SpecialtyMaintenanceProfile.FromTemplate("gl", "综合管廊", "gl")
+            };
+        }
+    }
+
+    /// <summary>
+    /// 单个市政管线专业的物理图层与属性块映射配置。
+    /// </summary>
+    public class SpecialtyMaintenanceProfile
+    {
+        /// <summary>
+        /// 专业英文简码（如 ws / gs / ys / zss / dl / tx / rq / gl）。
+        /// </summary>
+        public string SpecialtyCode { get; set; } = "ws";
+
+        /// <summary>
+        /// 专业中文名称（如 "污水"，用于拼装 "0{专业}-*" 标准图层）。
+        /// </summary>
+        public string SpecialtyName { get; set; } = "污水";
+
+        /// <summary>
+        /// 该专业对应的 CAD 属性块定义名称（如 "ws"）。
+        /// </summary>
+        public string AttributeBlockName { get; set; } = "ws";
+
+        /// <summary>
+        /// 属性块所在物理图层（如 "0污水-属性"）。
+        /// </summary>
+        public string AttributeLayer { get; set; } = "0污水-属性";
+
+        /// <summary>
+        /// A 类核查结果图层 1：无调整（如 "0污水-已核实无调整"）。
+        /// </summary>
+        public string ResultNoChangeLayer { get; set; } = "0污水-已核实无调整";
+
+        /// <summary>
+        /// A 类核查结果图层 2：有调整（如 "0污水-已核实有调整"）。
+        /// </summary>
+        public string ResultAdjustedLayer { get; set; } = "0污水-已核实有调整";
+
+        /// <summary>
+        /// A 类核查结果图层 3：需新增（如 "0污水-已核实需新增"）。
+        /// </summary>
+        public string ResultNewlyAddedLayer { get; set; } = "0污水-已核实需新增";
+
+        /// <summary>
+        /// A 类核查结果图层 4：规划已实施（如 "0污水-规划已实施"）。
+        /// </summary>
+        public string ResultImplementedLayer { get; set; } = "0污水-规划已实施";
+
+        /// <summary>
+        /// B 类待补测目标图层（映射既有实际图层名，如 "0污水-待补测现状管"）。
+        /// </summary>
+        public string PreviousPendingSurveyLayer { get; set; } = "0污水-待补测现状管";
+
+        /// <summary>
+        /// B 类删除标记图层（如 "0污水-已入库管线删除"，禁止物理删除图元）。
+        /// </summary>
+        public string PreviousDeletedMarkLayer { get; set; } = "0污水-已入库管线删除";
+
+        /// <summary>
+        /// B 类上版已入库管线常规图形图层列表。
+        /// </summary>
+        public List<string> PreviousPipeLayers { get; set; } = new List<string>
+        {
+            "0污水-待补测现状管",
+            "0污水-规划新建",
+            "0污水-规划改建",
+            "0污水-已核实需新增"
+        };
+
+        /// <summary>
+        /// 获取全部四类 A 核查结果图层名称集合（用于成果全量归属与长度守恒核验）。
+        /// </summary>
+        public IReadOnlyList<string> GetAllPlanResultLayers()
+        {
+            return new[]
+            {
+                ResultNoChangeLayer,
+                ResultAdjustedLayer,
+                ResultNewlyAddedLayer,
+                ResultImplementedLayer
+            }.Where(x => !string.IsNullOrWhiteSpace(x)).Select(x => x.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        public static SpecialtyMaintenanceProfile FromTemplate(string code, string chineseName, string blockName)
+        {
+            string prefix = $"0{chineseName}-";
+            return new SpecialtyMaintenanceProfile
+            {
+                SpecialtyCode = code,
+                SpecialtyName = chineseName,
+                AttributeBlockName = blockName,
+                AttributeLayer = prefix + "属性",
+                ResultNoChangeLayer = prefix + "已核实无调整",
+                ResultAdjustedLayer = prefix + "已核实有调整",
+                ResultNewlyAddedLayer = prefix + "已核实需新增",
+                ResultImplementedLayer = prefix + "规划已实施",
+                PreviousPendingSurveyLayer = prefix + "待补测现状管",
+                PreviousDeletedMarkLayer = prefix + "已入库管线删除",
+                PreviousPipeLayers = new List<string>
+                {
+                    prefix + "待补测现状管",
+                    prefix + "规划新建",
+                    prefix + "规划改建",
+                    prefix + "已核实需新增"
+                }
+            };
+        }
+    }
+
+    /// <summary>
+    /// GHZT（规划状态）标准中文写入值配置（与上版数据 ws 属性块保持一致）。
+    /// </summary>
+    public class GhztValueMapping
+    {
+        public string PlanNew { get; set; } = "规划新建";
+        public string PlanExpand { get; set; } = "规划改建";
+        public string PendingExisting { get; set; } = "待补测现状管";
+    }
+
+    /// <summary>
+    /// SJLY（维护操作代码）写入 ws 属性块的标准数字字符配置（不写中文）。
+    /// </summary>
+    public class SjlyCodeMapping
+    {
+        public string NoChange { get; set; } = "1";
+        public string Adjusted { get; set; } = "2";
+        public string NewlyAdded { get; set; } = "3";
     }
 }
