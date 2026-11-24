@@ -12,6 +12,7 @@ using process_pipeline.Core.Maintenance;
 using process_pipeline.Core.Maintenance.Domain;
 using process_pipeline.Core.Maintenance.Rules;
 using process_pipeline.Geometry;
+using process_pipeline.Models;
 
 namespace Cad.Plugin
 {
@@ -306,6 +307,124 @@ namespace Cad.Plugin
                     AssertTrue(
                         initialBytesC.SequenceEqual(afterBytesC),
                         "[T18 只读红线核验] 全流程执行后勘测数据 Sandbox_C.dwg 字节流 100% 零改动");
+
+                    // =========================================================================
+                    // Commit 8.8 专项验证：T15 幂等保护、乐观锁篡改拦截(E006)、T14 中途失败双库原子回滚、双库同步 Undo/Redo
+                    // =========================================================================
+                    Logger.Info("--- 验证 [Commit 8.8]：T15 幂等保护、乐观锁 E006、T14 异常原子回滚与双库同步 Undo/Redo ---");
+
+                    // 1. T15 幂等保护：对已执行的 ctx05 再次触发执行，必须安全跳过且不产生第 2 个重复 ws 属性块
+                    int groupCountBeforeRepeat = CountGroupsInDb(hostDbA);
+                    var repeat05 = executor.ExecuteCandidate(hostDbA, ctx05, engine.Evaluate(ctx05).PrimaryRecommendation, sandboxB, roleRegistry: roleRegistry);
+                    int groupCountAfterRepeat = CountGroupsInDb(hostDbA);
+                    AssertTrue(
+                        repeat05.Succeeded &&
+                        repeat05.SkippedAsAlreadyExecuted &&
+                        groupCountAfterRepeat == groupCountBeforeRepeat,
+                        "[T15 幂等防重] 重复触发同一 ReviewId 时安全跳过，严禁重复创建第 2 个 ws 属性块或 Group");
+
+                    // 2. 构造新测试对 A_UNDO(规划改建700) + B_UNDO(1000) + C(700) -> CASE-08，验证 T14 模拟异常回滚与完整 Undo/Redo
+                    string hAUndo = CreatePlanPolyline(hostDbA, 0, 800, 100, 800, "3-污水管-规划扩建");
+                    (string PipeH, string BlockH) pairBUndo = default;
+                    xrefMgr.ExecuteWithUnloadedXref(hostDbA, sandboxB, sideDbB =>
+                    {
+                        pairBUndo = CreatePipeWithWsBlock(sideDbB, linkAdapter, wsProfile, 0, 800, "0污水-规划新建", "1000", "规划新建", "上版规划");
+                    });
+
+                    var ctxUndo = MakeExecContext(hAUndo, PlanPipeCategory.PlanExpand, "700", pairBUndo, "1000", sandboxB, handleC, "700");
+                    ctxUndo.PlanA.LayerName = "3-污水管-规划扩建";
+                    RuleEvaluationResult evalUndo = engine.Evaluate(ctxUndo);
+
+                    // 2.1 T14 模拟主图写阶段中途抛异常：B.dwg 已完成修改后 A.dwg 注入异常，验证 A.dwg 与磁盘 B.dwg 100% 同步回滚！
+                    executor.SimulatedPlanWriteFaultInjector = h => new InvalidOperationException("模拟主图写阶段故障");
+                    MaintenanceExecutionReceipt failedMidReceipt;
+                    try
+                    {
+                        failedMidReceipt = executor.ExecuteCandidate(hostDbA, ctxUndo, evalUndo.PrimaryRecommendation, sandboxB, roleRegistry: roleRegistry);
+                    }
+                    finally
+                    {
+                        executor.SimulatedPlanWriteFaultInjector = null;
+                    }
+
+                    string layerAAfterFault = ReadEntityLayer(hostDbA, hAUndo);
+                    string layerBAfterFault = ReadExternalEntityLayer(sandboxB, pairBUndo.PipeH);
+                    string layerBBlkAfterFault = ReadExternalEntityLayer(sandboxB, pairBUndo.BlockH);
+                    AssertTrue(
+                        !failedMidReceipt.Succeeded &&
+                        failedMidReceipt.ErrorCode == "E006" &&
+                        layerAAfterFault == "3-污水管-规划扩建" &&
+                        layerBAfterFault == "0污水-规划新建" &&
+                        layerBBlkAfterFault == "0污水-属性",
+                        "[T14 / E006 跨库原子回滚] 模拟执行中途异常时输出 E006，A.dwg 与磁盘 B.dwg 100% 同步回滚无半成品残留");
+
+                    // 2.2 乐观锁篡改检测：若快照记录图层与实际不符，前置拦截返回 E006
+                    var staleCtx = MakeExecContext(hAUndo, PlanPipeCategory.PlanExpand, "700", pairBUndo, "1000", sandboxB, handleC, "700");
+                    staleCtx.PlanA.LayerName = "3-污水管-现状"; // 与实际图层 "3-污水管-规划扩建" 不一致
+                    var staleReceipt = executor.ExecuteCandidate(hostDbA, staleCtx, evalUndo.PrimaryRecommendation, sandboxB, roleRegistry: roleRegistry);
+                    AssertTrue(
+                        !staleReceipt.Succeeded && staleReceipt.ErrorCode == "E006",
+                        "[乐观锁 E006] 核查后实体状态发生外部漂移时前置拦截返回 E006");
+
+                    // 2.3 双库同步 Undo / Redo 往返闭环验证（通过 HybridUndoRedoManager + ExecuteMaintenanceCaseOperation）
+                    var undoMgr = new HybridUndoRedoManager();
+                    var issueUndo = new CheckIssueItem
+                    {
+                        IssueId = $"MaintainPipe:{hAUndo}:0",
+                        RuleId = "MaintainPipe",
+                        RuleName = "动态维护核查",
+                        TargetObjectId = CadMaintenanceExecutor.TryResolveObjectIdByHandle(hostDbA, hAUndo),
+                        TargetHandle = hAUndo,
+                        LayerName = "3-污水管-规划扩建",
+                        Status = IssueReviewStatus.ToRecheck,
+                        Description = evalUndo.ObjectiveDescription,
+                        Remark = evalUndo.ObjectiveDescription,
+                        Solution = evalUndo.HelpSolution,
+                        RulePayload = new MaintenanceIssuePayload
+                        {
+                            ReviewId = ctxUndo.ReviewId,
+                            SpecialtyCode = "ws",
+                            PreviousDwgPath = sandboxB,
+                            SurveyDwgPath = sandboxC,
+                            MatchContext = ctxUndo,
+                            Evaluation = evalUndo
+                        }
+                    };
+
+                    var maintOp = new ExecuteMaintenanceCaseOperation(
+                        hostDbA,
+                        new[] { issueUndo },
+                        executor,
+                        roleRegistry: roleRegistry);
+
+                    // 正向执行
+                    undoMgr.ExecuteOperation(maintOp);
+                    bool afterExecOk =
+                        issueUndo.Status == IssueReviewStatus.Resolved &&
+                        ReadEntityLayer(hostDbA, hAUndo) == "0污水-已核实需新增" &&
+                        ReadExternalEntityLayer(sandboxB, pairBUndo.PipeH) == "0污水-已入库管线删除" &&
+                        ReadExternalEntityLayer(sandboxB, pairBUndo.BlockH) == "0污水-已入库管线删除";
+
+                    // Ctrl+Z 撤销：A.dwg 回到原图层且擦除新块/Group，B.dwg 恢复至 0污水-规划新建 与 0污水-属性，面板行恢复为 ToRecheck
+                    undoMgr.Undo();
+                    bool afterUndoOk =
+                        issueUndo.Status == IssueReviewStatus.ToRecheck &&
+                        ReadEntityLayer(hostDbA, hAUndo) == "3-污水管-规划扩建" &&
+                        ReadExternalEntityLayer(sandboxB, pairBUndo.PipeH) == "0污水-规划新建" &&
+                        ReadExternalEntityLayer(sandboxB, pairBUndo.BlockH) == "0污水-属性" &&
+                        !executor.IsReviewExecuted(ctxUndo.ReviewId);
+
+                    // Ctrl+Y 重做：双库再次同步进入完成态
+                    undoMgr.Redo();
+                    bool afterRedoOk =
+                        issueUndo.Status == IssueReviewStatus.Resolved &&
+                        ReadEntityLayer(hostDbA, hAUndo) == "0污水-已核实需新增" &&
+                        ReadExternalEntityLayer(sandboxB, pairBUndo.PipeH) == "0污水-已入库管线删除" &&
+                        executor.IsReviewExecuted(ctxUndo.ReviewId);
+
+                    AssertTrue(
+                        afterExecOk && afterUndoOk && afterRedoOk,
+                        "[双库同步 Undo/Redo] Execute -> Undo(Ctrl+Z) -> Redo(Ctrl+Y) 跨 A.dwg、磁盘 B.dwg 与四态面板 100% 可逆往返");
                 }
             }
             finally
@@ -406,7 +525,9 @@ namespace Cad.Plugin
                 PipeId = $"A_{handleA}",
                 Role = PipeSourceRole.PlanA,
                 Handle = handleA,
-                LayerName = catA == PlanPipeCategory.Existing ? "3-污水管-现状" : "3-污水管-规划新建",
+                LayerName = catA == PlanPipeCategory.Existing
+                    ? "3-污水管-现状"
+                    : (catA == PlanPipeCategory.PlanExpand ? "3-污水管-规划扩建" : "3-污水管-规划新建"),
                 PlanCategory = catA,
                 Diameter = DiameterNormalizer.Normalize(widthA),
                 GeometryLengthMeters = 100.0
@@ -466,6 +587,31 @@ namespace Cad.Plugin
             using (OpenCloseTransaction tr = db.TransactionManager.StartOpenCloseTransaction())
             {
                 return ((Entity)tr.GetObject(oid, OpenMode.ForRead)).Layer;
+            }
+        }
+
+        private static string ReadExternalEntityLayer(string dwgPath, string hexHandle)
+        {
+            using (var db = new Database(false, true))
+            {
+                db.ReadDwgFile(dwgPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                db.CloseInput(true);
+                return ReadEntityLayer(db, hexHandle);
+            }
+        }
+
+        private static int CountGroupsInDb(Database db)
+        {
+            using (OpenCloseTransaction tr = db.TransactionManager.StartOpenCloseTransaction())
+            {
+                DBDictionary gd = (DBDictionary)tr.GetObject(db.GroupDictionaryId, OpenMode.ForRead);
+                int c = 0;
+                foreach (DBDictionaryEntry entry in gd)
+                {
+                    if (!entry.Value.IsErased && tr.GetObject(entry.Value, OpenMode.ForRead) is Group g && !g.IsErased)
+                        c++;
+                }
+                return c;
             }
         }
 

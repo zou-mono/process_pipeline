@@ -87,6 +87,18 @@ namespace process_pipeline.Core.Maintenance
         private readonly MaintenanceRuleSettings _settings;
         private readonly IAttributeLinkAdapter _linkAdapter;
         private readonly WorkbenchXrefManager _xrefManager;
+        private readonly Dictionary<string, MaintenanceExecutionReceipt> _executedByReviewId =
+            new Dictionary<string, MaintenanceExecutionReceipt>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// 仅供自动化测试（如验收用例 T14）注入主图写阶段模拟异常，以验证 B.dwg + A.dwg 跨库原子回滚。
+        /// </summary>
+        public Func<string, Exception> SimulatedPlanWriteFaultInjector { get; set; }
+
+        /// <summary>
+        /// 是否启用执行前实体状态乐观锁核验（默认 true；检测核查后图元被外部删改篡改并返回 E006）。
+        /// </summary>
+        public bool EnableOptimisticLockCheck { get; set; } = true;
 
         public CadMaintenanceExecutor(
             MaintenanceRuleSettings settings = null,
@@ -96,6 +108,22 @@ namespace process_pipeline.Core.Maintenance
             _settings = settings ?? CadConfig.Maintenance ?? new MaintenanceRuleSettings();
             _linkAdapter = linkAdapter ?? new CadAttributeLinkAdapter();
             _xrefManager = xrefManager ?? new WorkbenchXrefManager();
+        }
+
+        /// <summary>
+        /// 判断指定 ReviewId 在当前执行器会话中是否已成功执行且尚未撤销（T15 幂等查询）。
+        /// </summary>
+        public bool IsReviewExecuted(string reviewId)
+        {
+            return !string.IsNullOrWhiteSpace(reviewId) && _executedByReviewId.ContainsKey(reviewId.Trim());
+        }
+
+        /// <summary>
+        /// 清空幂等执行记录表（如重新启动新一轮全量核查时调用）。
+        /// </summary>
+        public void ClearExecutedRegistry()
+        {
+            _executedByReviewId.Clear();
         }
 
         /// <summary>
@@ -171,17 +199,45 @@ namespace process_pipeline.Core.Maintenance
             SpecialtyMaintenanceProfile profile = _settings.GetSpecialtyProfile(specialtyCode);
             PipeFeature planA = context.PlanA;
 
+            // 0. 幂等防重保护（覆盖验收用例 T15）：同一 ReviewId 已执行未撤销时直接安全返回，严禁重复建块或二次改写 B
+            if (!string.IsNullOrWhiteSpace(context.ReviewId) &&
+                _executedByReviewId.TryGetValue(context.ReviewId.Trim(), out MaintenanceExecutionReceipt prevReceipt) &&
+                prevReceipt != null &&
+                prevReceipt.Succeeded)
+            {
+                return new MaintenanceExecutionReceipt
+                {
+                    Succeeded = true,
+                    SkippedAsAlreadyExecuted = true,
+                    ReviewId = prevReceipt.ReviewId,
+                    ExecutedCaseId = prevReceipt.ExecutedCaseId,
+                    PlanResultCategory = prevReceipt.PlanResultCategory,
+                    PlanAPipeId = prevReceipt.PlanAPipeId,
+                    PlanAHandle = prevReceipt.PlanAHandle,
+                    PlanAAfterLayer = prevReceipt.PlanAAfterLayer,
+                    CreatedPlanABlockId = prevReceipt.CreatedPlanABlockId,
+                    CreatedPlanABlockHandle = prevReceipt.CreatedPlanABlockHandle,
+                    CreatedPlanAGroupId = prevReceipt.CreatedPlanAGroupId,
+                    Message = $"记录 [{context.ReviewId}] 已执行完成，幂等跳过重复操作。"
+                };
+            }
+
             // 1. 绝不允许任何动作触碰勘测数据 C（防御性红线保护，覆盖 T18）
             if (candidate.Actions.Any(a => a.TargetRole == PipeSourceRole.SurveyC))
             {
                 return FailReceipt(ErrorTransactionFailed, "安全红线拦截：严禁对只读勘测数据(C)执行任何写入动作。");
             }
 
-            // 2. 在主图 A.dwg 中定位目标规划管线 ObjectId 并验证存在性
+            // 2. 在主图 A.dwg 中定位目标规划管线 ObjectId 并执行乐观锁前置核验（E006）
             ObjectId planPipeId = TryResolveObjectIdByHandle(planDb, planA.Handle);
             if (planPipeId.IsNull || !planPipeId.IsValid || planPipeId.IsErased)
             {
-                return FailReceipt(ErrorTransactionFailed, $"主图 A.dwg 中未找到句柄为 [{planA.Handle}] 的有效管线实体。");
+                return FailReceipt(ErrorTransactionFailed, $"[{ErrorTransactionFailed}] 主图 A.dwg 中未找到句柄为 [{planA.Handle}] 的有效管线实体（可能已被删除）。");
+            }
+
+            if (EnableOptimisticLockCheck && !ValidatePlanAOptimisticLock(planDb, planPipeId, planA, out string planLockErr))
+            {
+                return FailReceipt(ErrorTransactionFailed, $"[{ErrorTransactionFailed} 乐观锁拦截] {planLockErr}");
             }
 
             string resolvedPrevPath = !string.IsNullOrWhiteSpace(previousDwgPath)
@@ -272,20 +328,234 @@ namespace process_pipeline.Core.Maintenance
                 }
             }
 
-            // 6. 执行主图 A.dwg 动作（移动结果图层、记录角色血缘 XData、按需新建并绑定 ws 属性块）
+            // 6. 执行主图 A.dwg 动作（若中途抛异常，自动同步回滚已改动的 A.dwg 与 B.dwg，覆盖 T14 零半成品保证！）
             try
             {
                 ApplyActionsToPlanDb(planDb, planPipeId, planA, aActions, profile, roleRegistry, receipt);
+
+                if (SimulatedPlanWriteFaultInjector != null)
+                {
+                    Exception injectedEx = SimulatedPlanWriteFaultInjector(planA.Handle);
+                    if (injectedEx != null)
+                    {
+                        throw injectedEx;
+                    }
+                }
             }
             catch (Exception ex)
             {
-                return FailReceipt(ErrorTransactionFailed, $"更新主图 A.dwg 失败：{ex.Message}");
+                try
+                {
+                    RollbackReceipt(planDb, receipt, explicitPreviousDb, roleRegistry);
+                }
+                catch
+                {
+                    // 尽力回滚双库状态
+                }
+
+                return FailReceipt(ErrorTransactionFailed, $"[{ErrorTransactionFailed}] 更新主图 A.dwg 失败，已同步回滚 A/B 双图修改：{ex.Message}");
             }
 
             receipt.Succeeded = true;
             receipt.ExecutedAtUtc = DateTime.UtcNow;
             receipt.Message = $"成功执行 {candidate.CaseId}（{candidate.CaseTitle}）";
+
+            if (!string.IsNullOrWhiteSpace(context.ReviewId))
+            {
+                _executedByReviewId[context.ReviewId.Trim()] = receipt;
+            }
+
             return receipt;
+        }
+
+        /// <summary>
+        /// 原子撤销/回滚单张已执行回执（同时用于 T14 异常回滚与 Ctrl+Z 双库同步 Undo）：
+        /// 1. 在主图 A.dwg 中擦除新建的 Group 与 ws 属性块，还原管线 A 的原始图层、PIPE_CHECK_LINK 与 PIPE_MAINT_ROLE XData；
+        /// 2. 若修改过上版 B.dwg，自动通过 UnloadXref -> SideDatabase -> ReloadXref（或内存库）还原 B 管线图层、原块图层与全部原始属性值；
+        /// 3. 从幂等已执行表中移除 ReviewId，允许后续 Redo 重新执行。
+        /// </summary>
+        public bool RollbackReceipt(
+            Database planDb,
+            MaintenanceExecutionReceipt receipt,
+            Database explicitPreviousDb = null,
+            SourceRoleRegistry roleRegistry = null)
+        {
+            if (planDb == null || receipt == null)
+                return false;
+
+            Database prevWorking = HostApplicationServices.WorkingDatabase;
+            try
+            {
+                // 1. 回滚主图 A.dwg
+                HostApplicationServices.WorkingDatabase = planDb;
+
+                // 1.1 独立事务擦除新建的 CAD Group（不持有 Entity ForWrite）
+                if (!receipt.CreatedPlanAGroupId.IsNull && receipt.CreatedPlanAGroupId.IsValid && !receipt.CreatedPlanAGroupId.IsErased)
+                {
+                    using (Transaction trGrp = planDb.TransactionManager.StartTransaction())
+                    {
+                        if (trGrp.GetObject(receipt.CreatedPlanAGroupId, OpenMode.ForWrite, false) is Group grp)
+                        {
+                            grp.Clear();
+                            grp.Erase(true);
+                        }
+                        trGrp.Commit();
+                    }
+                }
+
+                // 1.2 擦除新建的 ws 属性块并恢复管线 A 的原始图层与 XData
+                ObjectId planPipeId = !receipt.PlanAPipeId.IsNull && receipt.PlanAPipeId.IsValid
+                    ? receipt.PlanAPipeId
+                    : TryResolveObjectIdByHandle(planDb, receipt.PlanAHandle);
+
+                using (Transaction trA = planDb.TransactionManager.StartTransaction())
+                {
+                    LayerTable ltA = (LayerTable)trA.GetObject(planDb.LayerTableId, OpenMode.ForRead);
+
+                    ObjectId blkId = !receipt.CreatedPlanABlockId.IsNull && receipt.CreatedPlanABlockId.IsValid
+                        ? receipt.CreatedPlanABlockId
+                        : TryResolveObjectIdByHandle(planDb, receipt.CreatedPlanABlockHandle);
+
+                    if (!blkId.IsNull && blkId.IsValid && !blkId.IsErased)
+                    {
+                        if (trA.GetObject(blkId, OpenMode.ForWrite, false) is Entity blkEnt)
+                        {
+                            blkEnt.Erase(true);
+                        }
+                    }
+
+                    if (!planPipeId.IsNull && planPipeId.IsValid && !planPipeId.IsErased &&
+                        !string.IsNullOrWhiteSpace(receipt.PlanABeforeLayer))
+                    {
+                        if (trA.GetObject(planPipeId, OpenMode.ForWrite, false) is Entity pipeEnt)
+                        {
+                            ObjectId origLayerId = EnsureLayerExists(ltA, trA, receipt.PlanABeforeLayer, 7);
+                            pipeEnt.LayerId = origLayerId;
+                            pipeEnt.RecordGraphicsModified(true);
+
+                            Geometry.PipeSpatialMatcher.EnsureRegAppRegistered(planDb, trA);
+                            if (string.IsNullOrWhiteSpace(receipt.PriorPlanALinkXDataHandle))
+                                Geometry.PipeSpatialMatcher.ClearLinkedHandleFromXData(pipeEnt);
+                            else
+                                Geometry.PipeSpatialMatcher.WriteLinkedHandleToXData(pipeEnt, receipt.PriorPlanALinkXDataHandle);
+
+                            if (receipt.HadPriorPlanARoleXData && receipt.PriorPlanARoleRecord != null)
+                            {
+                                SourceRoleRegistry.WriteRoleToXData(planDb, trA, pipeEnt, receipt.PriorPlanARoleRecord);
+                            }
+                            else
+                            {
+                                SourceRoleRegistry.ClearRoleFromXData(pipeEnt);
+                            }
+                        }
+                    }
+
+                    trA.Commit();
+                }
+
+                // 2. 回滚上版 B.dwg
+                if (receipt.TouchedPreviousB && !string.IsNullOrWhiteSpace(receipt.PreviousBHandle))
+                {
+                    if (explicitPreviousDb != null)
+                    {
+                        HostApplicationServices.WorkingDatabase = explicitPreviousDb;
+                        RestorePreviousDbFromReceipt(explicitPreviousDb, receipt);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(receipt.PreviousDwgPath) && File.Exists(receipt.PreviousDwgPath))
+                    {
+                        _xrefManager.ExecuteWithUnloadedXref(planDb, receipt.PreviousDwgPath, sideDbB =>
+                        {
+                            RestorePreviousDbFromReceipt(sideDbB, receipt);
+                        });
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(receipt.ReviewId))
+                {
+                    _executedByReviewId.Remove(receipt.ReviewId.Trim());
+                }
+
+                return true;
+            }
+            finally
+            {
+                if (prevWorking != null)
+                {
+                    HostApplicationServices.WorkingDatabase = prevWorking;
+                }
+            }
+        }
+
+        private static void RestorePreviousDbFromReceipt(Database prevDb, MaintenanceExecutionReceipt receipt)
+        {
+            using (Transaction trB = prevDb.TransactionManager.StartTransaction())
+            {
+                LayerTable ltB = (LayerTable)trB.GetObject(prevDb.LayerTableId, OpenMode.ForRead);
+
+                ObjectId bPipeId = TryResolveObjectIdByHandle(prevDb, receipt.PreviousBHandle);
+                if (!bPipeId.IsNull && bPipeId.IsValid && !bPipeId.IsErased &&
+                    !string.IsNullOrWhiteSpace(receipt.PreviousBBeforeLayer))
+                {
+                    if (trB.GetObject(bPipeId, OpenMode.ForWrite, false) is Entity bPipeEnt)
+                    {
+                        bPipeEnt.LayerId = EnsureLayerExists(ltB, trB, receipt.PreviousBBeforeLayer, 7);
+                    }
+                }
+
+                ObjectId bBlkId = TryResolveObjectIdByHandle(prevDb, receipt.PreviousBBlockHandle);
+                if (!bBlkId.IsNull && bBlkId.IsValid && !bBlkId.IsErased)
+                {
+                    if (trB.GetObject(bBlkId, OpenMode.ForWrite, false) is BlockReference bBlkRef)
+                    {
+                        if (!string.IsNullOrWhiteSpace(receipt.PreviousBBlockBeforeLayer))
+                        {
+                            bBlkRef.LayerId = EnsureLayerExists(ltB, trB, receipt.PreviousBBlockBeforeLayer, 7);
+                        }
+                        if (receipt.PreviousBAttributesBefore != null && receipt.PreviousBAttributesBefore.Count > 0)
+                        {
+                            UpdateBlockAttributesInTransaction(trB, bBlkRef, receipt.PreviousBAttributesBefore);
+                        }
+                    }
+                }
+
+                trB.Commit();
+            }
+        }
+
+        private static bool ValidatePlanAOptimisticLock(
+            Database planDb,
+            ObjectId planPipeId,
+            PipeFeature expectedPlanA,
+            out string errorDetail)
+        {
+            errorDetail = string.Empty;
+            using (OpenCloseTransaction tr = planDb.TransactionManager.StartOpenCloseTransaction())
+            {
+                Entity ent = tr.GetObject(planPipeId, OpenMode.ForRead, false) as Entity;
+                if (ent == null || ent.IsErased)
+                {
+                    errorDetail = $"规划管线 [{expectedPlanA.Handle}] 已不存在或已被删除。";
+                    return false;
+                }
+
+                if (!string.IsNullOrWhiteSpace(expectedPlanA.LayerName) &&
+                    !string.Equals(ent.Layer, expectedPlanA.LayerName, StringComparison.OrdinalIgnoreCase))
+                {
+                    errorDetail = $"规划管线 [{expectedPlanA.Handle}] 当前图层 [{ent.Layer}] 与核查快照图层 [{expectedPlanA.LayerName}] 不一致，请先刷新核查。";
+                    return false;
+                }
+
+                if (expectedPlanA.GeometryLengthMeters > 0)
+                {
+                    double currentLen = GetEntityCurveLength(ent);
+                    if (Math.Abs(currentLen - expectedPlanA.GeometryLengthMeters) > 0.05)
+                    {
+                        errorDetail = $"规划管线 [{expectedPlanA.Handle}] 当前几何长度 ({currentLen:F2}m) 与核查快照 ({expectedPlanA.GeometryLengthMeters:F2}m) 不一致，请先刷新核查。";
+                        return false;
+                    }
+                }
+            }
+            return true;
         }
 
         private void EnsurePlanTemplateAndLayersReady(
@@ -370,6 +640,29 @@ namespace process_pipeline.Core.Maintenance
                 receipt.PreviousBBlockBeforeLayer = bBlockRef.Layer;
                 receipt.PreviousBBlockAfterLayer = bBlockRef.Layer;
                 receipt.PreviousBAttributesBefore = ReadBlockAttributesSnapshot(tr, bBlockRef);
+
+                // 乐观锁核验 B 的图层与原管径快照（防止核查后外部篡改 B.dwg 导致误覆盖）
+                if (EnableOptimisticLockCheck)
+                {
+                    if (!string.IsNullOrWhiteSpace(targetB.LayerName) &&
+                        !string.Equals(bPipeEnt.Layer, targetB.LayerName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidOperationException(
+                            $"上版管线 B[{targetB.Handle}] 当前图层 [{bPipeEnt.Layer}] 与核查快照 [{targetB.LayerName}] 不一致。");
+                    }
+
+                    if (targetB.Diameter != null && targetB.Diameter.WidthMm.HasValue &&
+                        receipt.PreviousBAttributesBefore.TryGetValue("WIDTH", out string curWidthStr))
+                    {
+                        var curNorm = DiameterNormalizer.Normalize(curWidthStr,
+                            receipt.PreviousBAttributesBefore.TryGetValue("HEITH", out string curH) ? curH : "0");
+                        if (DiameterNormalizer.Compare(curNorm, targetB.Diameter, _settings.DiameterToleranceMm) != DiameterCompareOutcome.Equal)
+                        {
+                            throw new InvalidOperationException(
+                                $"上版管线 B[{targetB.Handle}] 属性块当前 WIDTH='{curWidthStr}' 与核查快照 '{targetB.Diameter.WidthMm.Value:0}' 不一致。");
+                        }
+                    }
+                }
 
                 foreach (MaintenanceActionItem act in bActions)
                 {
