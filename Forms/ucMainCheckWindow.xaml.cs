@@ -3334,6 +3334,43 @@ namespace process_pipeline.Forms
             return sheets;
         }
 
+        private IReadOnlyList<GenericTabularSheetData> BuildMaintenanceExtraExportSheets()
+        {
+            var maintIssues = Rows
+                .Where(r => r?.SourceIssue != null &&
+                            string.Equals(r.SourceIssue.RuleId, process_pipeline.Core.Maintenance.RouteCandidateMatcher.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
+                .Select(r => r.SourceIssue)
+                .ToList();
+
+            var db = _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            var session = db != null ? DocumentSessionManager.GetOrCreateSession(db) : null;
+
+            if (maintIssues.Count == 0 && (session?.MaintenanceAuditLogger == null || session.MaintenanceAuditLogger.Records.Count == 0))
+            {
+                return Array.Empty<GenericTabularSheetData>();
+            }
+
+            var extras = new List<GenericTabularSheetData>();
+            if (db != null && session != null && session.InitialPlanLengthsByHandle.Count > 0)
+            {
+                var checker = new process_pipeline.Core.Maintenance.MaintenanceQualityChecker();
+                string prevPath = session.DatasetContext?.PreviousDataSource?.FilePath;
+                var qReport = checker.VerifyOutcomes(
+                    db,
+                    session.InitialPlanLengthsByHandle,
+                    session.ExecutedMaintenanceReceipts,
+                    prevPath);
+                session.LastMaintenanceQualityReport = qReport;
+                var lenSheet = process_pipeline.Core.Maintenance.MaintenanceAuditLogger.BuildLengthAccountingSheetData(qReport);
+                if (lenSheet != null)
+                    extras.Add(lenSheet);
+            }
+
+            var auditLogger = session?.MaintenanceAuditLogger ?? new process_pipeline.Core.Maintenance.MaintenanceAuditLogger();
+            extras.Add(auditLogger.BuildAuditSheetData(maintIssues));
+            return extras;
+        }
+
         /// <summary>
         /// 响应工具栏 `[导出报表]` 按钮：
         /// 1. 若当前文档尚未执行过任何核查（左侧树无核查类型根节点），不弹出文件选择框，直接在状态栏给出明确引导提示；
@@ -3390,18 +3427,20 @@ namespace process_pipeline.Forms
                 string ext = System.IO.Path.GetExtension(targetFilePath) ?? string.Empty;
                 int totalRecords = sheets.Sum(s => s?.Rows?.Count ?? 0);
                 string shortFileName = System.IO.Path.GetFileName(targetFilePath);
+                IReadOnlyList<GenericTabularSheetData> extraMaintSheets = BuildMaintenanceExtraExportSheets();
 
                 using (var progress = ProgressContext.StartScope("正在导出核查报表"))
                 {
                     if (string.Equals(ext, ".csv", StringComparison.OrdinalIgnoreCase))
                     {
-                        CheckReportExporter.ExportToCsv(targetFilePath, sheets, progress);
+                        CheckReportExporter.ExportToCsv(targetFilePath, sheets, progress, extraMaintSheets);
                         StatusText = $"已导出 CSV 核查报表：{shortFileName}（共 {sheets.Count} 类核查、{totalRecords} 条记录）";
                     }
                     else
                     {
-                        CheckReportExporter.ExportToExcelXlsx(targetFilePath, sheets, progress);
-                        StatusText = $"已导出 Excel 核查报表：{shortFileName}（共 {sheets.Count} 个工作表、{totalRecords} 条记录）";
+                        CheckReportExporter.ExportToExcelXlsx(targetFilePath, sheets, progress, extraMaintSheets);
+                        int totalSheetNum = sheets.Count + (extraMaintSheets?.Count ?? 0);
+                        StatusText = $"已导出 Excel 核查报表：{shortFileName}（共 {totalSheetNum} 个工作表、{totalRecords} 条记录）";
                     }
                 }
 

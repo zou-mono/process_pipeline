@@ -27,6 +27,16 @@ namespace process_pipeline.Utils
     }
 
     /// <summary>
+    /// 通用二维结构化工作表导出模型（供 Stage 8 Commit 8.9“动态维护审计日志”与“四类A结果长度核算”附加工作表使用）。
+    /// </summary>
+    public sealed class GenericTabularSheetData
+    {
+        public string SheetName { get; set; } = string.Empty;
+        public IReadOnlyList<string> ColumnHeaders { get; set; } = Array.Empty<string>();
+        public IReadOnlyList<string[]> Rows { get; set; } = Array.Empty<string[]>();
+    }
+
+    /// <summary>
     /// 管线核查报表导出工具类（Commit 6）：
     /// 1. 支持按左侧导航树【核查类型】根节点分 Sheet 导出标准 OpenXML <c>.xlsx</c> 工作簿（基于 WindowsBase 内置 <see cref="Package"/>，零第三方 DLL 依赖，纯正 UTF-8 编码）；
     /// 2. 支持导出合并单表 <c>.csv</c> 文件（采用带 BOM 的 UTF-8 编码 <c>EF BB BF</c>，确保 Windows Excel 与 WPS 双击打开中文 100% 零乱码）。
@@ -77,12 +87,15 @@ namespace process_pipeline.Utils
         public static void ExportToExcelXlsx(
             string filePath,
             IReadOnlyList<CheckReportSheetData> sheets,
-            ProgressContext progress = null)
+            ProgressContext progress = null,
+            IReadOnlyList<GenericTabularSheetData> extraTabularSheets = null)
         {
             if (string.IsNullOrWhiteSpace(filePath))
                 throw new ArgumentNullException(nameof(filePath));
-            if (sheets == null || sheets.Count == 0)
-                throw new ArgumentException("至少需要一个核查类型工作表数据。", nameof(sheets));
+            bool hasPrimary = sheets != null && sheets.Count > 0;
+            bool hasExtra = extraTabularSheets != null && extraTabularSheets.Count > 0;
+            if (!hasPrimary && !hasExtra)
+                throw new ArgumentException("至少需要一个工作表数据。", nameof(sheets));
 
             string dir = Path.GetDirectoryName(filePath);
             if (!string.IsNullOrWhiteSpace(dir) && !Directory.Exists(dir))
@@ -97,9 +110,10 @@ namespace process_pipeline.Utils
 
             var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
             var usedSheetNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var sheetEntries = new List<(string SheetName, string RelId, IReadOnlyList<PipeRowVm> Rows)>(sheets.Count);
+            int totalSheetCount = (sheets?.Count ?? 0) + (extraTabularSheets?.Count ?? 0);
+            var sheetEntries = new List<(string SheetName, string RelId, IReadOnlyList<PipeRowVm> Rows)>(totalSheetCount);
 
-            progress?.SetTotal(Math.Max(1, sheets.Count));
+            progress?.SetTotal(Math.Max(1, totalSheetCount));
 
             using (Package package = Package.Open(filePath, FileMode.Create, FileAccess.ReadWrite))
             {
@@ -112,24 +126,53 @@ namespace process_pipeline.Utils
                 workbookPart.CreateRelationship(new Uri("styles.xml", UriKind.Relative), TargetMode.Internal, StylesRelType, "rIdStyles");
                 WriteStylesXml(stylesPart, utf8NoBom);
 
-                for (int i = 0; i < sheets.Count; i++)
+                int sheetSeq = 1;
+                if (sheets != null)
                 {
-                    CheckReportSheetData sheetData = sheets[i];
-                    string safeSheetName = SanitizeSheetName(sheetData?.RuleName, i + 1, usedSheetNames);
-                    string relId = $"rIdSheet{i + 1}";
-                    IReadOnlyList<PipeRowVm> rows = sheetData?.Rows ?? Array.Empty<PipeRowVm>();
+                    for (int i = 0; i < sheets.Count; i++)
+                    {
+                        CheckReportSheetData sheetData = sheets[i];
+                        string safeSheetName = SanitizeSheetName(sheetData?.RuleName, sheetSeq, usedSheetNames);
+                        string relId = $"rIdSheet{sheetSeq}";
+                        IReadOnlyList<PipeRowVm> rows = sheetData?.Rows ?? Array.Empty<PipeRowVm>();
 
-                    Uri sheetUri = new Uri($"/xl/worksheets/sheet{i + 1}.xml", UriKind.Relative);
-                    PackagePart sheetPart = package.CreatePart(sheetUri, WorksheetContentType, CompressionOption.Normal);
-                    workbookPart.CreateRelationship(
-                        new Uri($"worksheets/sheet{i + 1}.xml", UriKind.Relative),
-                        TargetMode.Internal,
-                        WorksheetRelType,
-                        relId);
+                        Uri sheetUri = new Uri($"/xl/worksheets/sheet{sheetSeq}.xml", UriKind.Relative);
+                        PackagePart sheetPart = package.CreatePart(sheetUri, WorksheetContentType, CompressionOption.Normal);
+                        workbookPart.CreateRelationship(
+                            new Uri($"worksheets/sheet{sheetSeq}.xml", UriKind.Relative),
+                            TargetMode.Internal,
+                            WorksheetRelType,
+                            relId);
 
-                    WriteWorksheetXml(sheetPart, sheetData?.RuleName ?? safeSheetName, rows, utf8NoBom);
-                    sheetEntries.Add((safeSheetName, relId, rows));
-                    progress?.Step();
+                        WriteWorksheetXml(sheetPart, sheetData?.RuleName ?? safeSheetName, rows, utf8NoBom);
+                        sheetEntries.Add((safeSheetName, relId, rows));
+                        sheetSeq++;
+                        progress?.Step();
+                    }
+                }
+
+                if (extraTabularSheets != null)
+                {
+                    foreach (GenericTabularSheetData tabular in extraTabularSheets)
+                    {
+                        if (tabular == null || tabular.ColumnHeaders == null || tabular.ColumnHeaders.Count == 0)
+                            continue;
+
+                        string safeSheetName = SanitizeSheetName(tabular.SheetName, sheetSeq, usedSheetNames);
+                        string relId = $"rIdSheet{sheetSeq}";
+                        Uri sheetUri = new Uri($"/xl/worksheets/sheet{sheetSeq}.xml", UriKind.Relative);
+                        PackagePart sheetPart = package.CreatePart(sheetUri, WorksheetContentType, CompressionOption.Normal);
+                        workbookPart.CreateRelationship(
+                            new Uri($"worksheets/sheet{sheetSeq}.xml", UriKind.Relative),
+                            TargetMode.Internal,
+                            WorksheetRelType,
+                            relId);
+
+                        WriteGenericTabularWorksheetXml(sheetPart, tabular.ColumnHeaders, tabular.Rows, utf8NoBom);
+                        sheetEntries.Add((safeSheetName, relId, Array.Empty<PipeRowVm>()));
+                        sheetSeq++;
+                        progress?.Step();
+                    }
                 }
 
                 WriteWorkbookXml(workbookPart, sheetEntries, utf8NoBom);
@@ -143,7 +186,8 @@ namespace process_pipeline.Utils
         public static void ExportToCsv(
             string filePath,
             IReadOnlyList<CheckReportSheetData> sheets,
-            ProgressContext progress = null)
+            ProgressContext progress = null,
+            IReadOnlyList<GenericTabularSheetData> extraTabularSheets = null)
         {
             if (string.IsNullOrWhiteSpace(filePath))
                 throw new ArgumentNullException(nameof(filePath));
@@ -204,6 +248,28 @@ namespace process_pipeline.Utils
                     }
 
                     progress?.Step();
+                }
+
+                if (extraTabularSheets != null && extraTabularSheets.Count > 0)
+                {
+                    foreach (GenericTabularSheetData tabular in extraTabularSheets)
+                    {
+                        if (tabular == null || tabular.ColumnHeaders == null || tabular.ColumnHeaders.Count == 0)
+                            continue;
+
+                        writer.WriteLine();
+                        writer.WriteLine(EscapeCsvField($"=== {tabular.SheetName} ==="));
+                        writer.WriteLine(string.Join(",", tabular.ColumnHeaders.Select(EscapeCsvField)));
+
+                        if (tabular.Rows != null)
+                        {
+                            foreach (string[] cells in tabular.Rows)
+                            {
+                                if (cells == null) continue;
+                                writer.WriteLine(string.Join(",", cells.Select(EscapeCsvField)));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -395,6 +461,89 @@ namespace process_pipeline.Utils
             }
         }
 
+        private static void WriteGenericTabularWorksheetXml(
+            PackagePart sheetPart,
+            IReadOnlyList<string> headers,
+            IReadOnlyList<string[]> rows,
+            Encoding encoding)
+        {
+            int colCount = headers.Count;
+            var colWidths = new double[colCount];
+            for (int c = 0; c < colCount; c++)
+            {
+                colWidths[c] = Math.Max(12.0, EstimateDisplayWidth(headers[c]) + 4.0);
+            }
+
+            if (rows != null)
+            {
+                foreach (string[] r in rows)
+                {
+                    if (r == null) continue;
+                    for (int c = 0; c < Math.Min(colCount, r.Length); c++)
+                    {
+                        colWidths[c] = Math.Min(70.0, Math.Max(colWidths[c], EstimateDisplayWidth(r[c]) + 3.0));
+                    }
+                }
+            }
+
+            using (Stream stream = sheetPart.GetStream(FileMode.Create, FileAccess.Write))
+            using (var writer = new StreamWriter(stream, encoding))
+            {
+                writer.Write("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+                writer.Write("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">");
+                writer.Write("<sheetViews><sheetView workbookViewId=\"0\">");
+                writer.Write("<pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/>");
+                writer.Write("</sheetView></sheetViews>");
+                writer.Write("<sheetFormatPr defaultRowHeight=\"20\"/>");
+
+                writer.Write("<cols>");
+                for (int c = 0; c < colCount; c++)
+                {
+                    int colIndex = c + 1;
+                    writer.Write("<col min=\"");
+                    writer.Write(colIndex.ToString(CultureInfo.InvariantCulture));
+                    writer.Write("\" max=\"");
+                    writer.Write(colIndex.ToString(CultureInfo.InvariantCulture));
+                    writer.Write("\" width=\"");
+                    writer.Write(colWidths[c].ToString("F1", CultureInfo.InvariantCulture));
+                    writer.Write("\" customWidth=\"1\"/>");
+                }
+                writer.Write("</cols><sheetData>");
+
+                writer.Write("<row r=\"1\" ht=\"24\" customHeight=\"1\">");
+                for (int c = 0; c < colCount; c++)
+                {
+                    WriteInlineStringCell(writer, GetColumnLetter(c) + "1", headers[c], styleIndex: 1);
+                }
+                writer.Write("</row>");
+
+                if (rows != null)
+                {
+                    int rowNumber = 2;
+                    foreach (string[] cells in rows)
+                    {
+                        if (cells == null) continue;
+                        string rowNumStr = rowNumber.ToString(CultureInfo.InvariantCulture);
+                        writer.Write("<row r=\"");
+                        writer.Write(rowNumStr);
+                        writer.Write("\" ht=\"20\">");
+
+                        for (int c = 0; c < colCount; c++)
+                        {
+                            string cellVal = c < cells.Length ? (cells[c] ?? string.Empty) : string.Empty;
+                            int styleIdx = (c == colCount - 1) ? 3 : 2;
+                            WriteInlineStringCell(writer, GetColumnLetter(c) + rowNumStr, cellVal, styleIndex: styleIdx);
+                        }
+
+                        writer.Write("</row>");
+                        rowNumber++;
+                    }
+                }
+
+                writer.Write("</sheetData></worksheet>");
+            }
+        }
+
         private static void WriteNumberCell(TextWriter writer, string cellRef, int numberValue, int styleIndex)
         {
             writer.Write("<c r=\"");
@@ -419,8 +568,15 @@ namespace process_pipeline.Utils
 
         private static string GetColumnLetter(int zeroBasedColIndex)
         {
-            char letter = (char)('A' + zeroBasedColIndex);
-            return letter.ToString();
+            int dividend = zeroBasedColIndex + 1;
+            string columnName = string.Empty;
+            while (dividend > 0)
+            {
+                int modulo = (dividend - 1) % 26;
+                columnName = Convert.ToChar('A' + modulo) + columnName;
+                dividend = (dividend - modulo) / 26;
+            }
+            return columnName;
         }
 
         /// <summary>

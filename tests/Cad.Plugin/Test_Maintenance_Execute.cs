@@ -425,6 +425,95 @@ namespace Cad.Plugin
                     AssertTrue(
                         afterExecOk && afterUndoOk && afterRedoOk,
                         "[双库同步 Undo/Redo] Execute -> Undo(Ctrl+Z) -> Redo(Ctrl+Y) 跨 A.dwg、磁盘 B.dwg 与四态面板 100% 可逆往返");
+
+                    // =========================================================================
+                    // Commit 8.9 专项验证：MaintenanceQualityChecker 六项必检、T17 长度守恒(含失衡 E007 捕获) 与 24 列审计报表导出
+                    // =========================================================================
+                    Logger.Info("--- 验证 [Commit 8.9]：T17 四类结果图层长度守恒校验(含 E007 失衡检测) 与 24 列审计 Excel/CSV 导出 ---");
+                    {
+                        var initialLengths = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+                        foreach (string h in handlesA.Values)
+                        {
+                            initialLengths[h] = 100.0; // A01..A09 共 9 条 * 100m = 900m
+                        }
+                        initialLengths[hAUndo] = 100.0; // A_UNDO 100m -> 初始总长 1000.00m
+
+                        var allExecReceipts = new[] { rec01, rec02, rec03, rec04, rec05, rec06, rec07, rec08, rec09 }
+                            .Concat(maintOp.LastReceipts)
+                            .ToList();
+
+                        var qualityChecker = new MaintenanceQualityChecker(settings, linkAdapter);
+                        MaintenanceQualityReport passReport = qualityChecker.VerifyOutcomes(
+                            hostDbA,
+                            initialLengths,
+                            allExecReceipts,
+                            previousDwgPath: sandboxB);
+
+                        AssertTrue(
+                            passReport.IsAllPassed &&
+                            passReport.IsLengthConserved &&
+                            Math.Abs(passReport.FourResultLayersTotalLengthMeters - 1000.0) < 1e-4 &&
+                            Math.Abs(passReport.LengthDeltaMeters) < 1e-4,
+                            $"[T17 长度守恒通过] 10 条规划管全量归入四类结果层，总长={passReport.FourResultLayersTotalLengthMeters:F2}m == 初始总长 1000.00m，六项必检全绿");
+
+                        // 模拟初始长度预期不一致（如某管线被截短丢失 15m），验证必检器精准捕获 E007
+                        var tamperedInitialLengths = new Dictionary<string, double>(initialLengths, StringComparer.OrdinalIgnoreCase)
+                        {
+                            [handlesA["A01"]] = 115.0
+                        };
+                        MaintenanceQualityReport failReport = qualityChecker.VerifyOutcomes(
+                            hostDbA,
+                            tamperedInitialLengths,
+                            allExecReceipts,
+                            previousDwgPath: sandboxB);
+
+                        AssertTrue(
+                            !failReport.IsLengthConserved &&
+                            failReport.PrimaryErrorCode == "E007" &&
+                            failReport.LengthAnomalyHandles.Any(x => x.StartsWith(handlesA["A01"])),
+                            "[T17 / E007 长度失衡拦截] 当结果层累计长度与初始总长超容差时，精准返回 E007 并定位异常管线句柄");
+
+                        // 验证 24 列审计日志构建与免弹窗 Excel(.xlsx) + UTF-8 BOM CSV(.csv) 报表导出
+                        var auditLogger = new MaintenanceAuditLogger("TEST_BATCH_2026");
+                        foreach (MaintenanceExecutionReceipt r in allExecReceipts)
+                        {
+                            auditLogger.LogExecution(null, r);
+                        }
+
+                        var extraSheets = new List<process_pipeline.Utils.GenericTabularSheetData>
+                        {
+                            MaintenanceAuditLogger.BuildLengthAccountingSheetData(passReport),
+                            auditLogger.BuildAuditSheetData(new[] { issueUndo })
+                        };
+
+                        string xlsxPath = Path.Combine(tempDir, "维护成果审计报表.xlsx");
+                        string csvPath = Path.Combine(tempDir, "维护成果审计报表.csv");
+
+                        process_pipeline.Utils.CheckReportExporter.ExportToExcelXlsx(
+                            xlsxPath,
+                            Array.Empty<process_pipeline.Utils.CheckReportSheetData>(),
+                            progress: null,
+                            extraTabularSheets: extraSheets);
+
+                        process_pipeline.Utils.CheckReportExporter.ExportToCsv(
+                            csvPath,
+                            Array.Empty<process_pipeline.Utils.CheckReportSheetData>(),
+                            progress: null,
+                            extraTabularSheets: extraSheets);
+
+                        byte[] csvBytes = File.Exists(csvPath) ? File.ReadAllBytes(csvPath) : Array.Empty<byte>();
+                        string csvContent = File.Exists(csvPath) ? File.ReadAllText(csvPath, System.Text.Encoding.UTF8) : string.Empty;
+                        bool hasUtf8Bom = csvBytes.Length >= 3 && csvBytes[0] == 0xEF && csvBytes[1] == 0xBB && csvBytes[2] == 0xBF;
+
+                        AssertTrue(
+                            File.Exists(xlsxPath) && new FileInfo(xlsxPath).Length > 1000 &&
+                            File.Exists(csvPath) && hasUtf8Bom &&
+                            csvContent.Contains("四类A结果长度核算") &&
+                            csvContent.Contains("动态维护审计日志") &&
+                            auditLogger.Records.Count == 10 &&
+                            MaintenanceAuditRecord.Standard24Headers.Length == 24,
+                            "[24列审计与双格式报表导出] 成功无弹窗导出含长度守恒核算表与 24 列审计日志的 .xlsx 工作簿及 UTF-8 BOM .csv 文件");
+                    }
                 }
             }
             finally

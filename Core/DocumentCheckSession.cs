@@ -1,6 +1,7 @@
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
 using process_pipeline.Core.DataSource;
+using process_pipeline.Core.Maintenance;
 using process_pipeline.Models;
 using process_pipeline.Utils;
 using System;
@@ -120,6 +121,18 @@ namespace process_pipeline.Core
         /// 当前文档专属的混合撤销/重做管理器（Commit 4.1）。
         /// </summary>
         public HybridUndoRedoManager UndoRedoManager { get; } = new HybridUndoRedoManager();
+
+        /// <summary>
+        /// 当前文档动态维护任务专属的角色血缘表、执行器、初始规划长度快照与全链路审计日志（Stage 8 Commit 8.9）。
+        /// </summary>
+        public SourceRoleRegistry MaintenanceRoleRegistry { get; } = new SourceRoleRegistry();
+        public CadMaintenanceExecutor MaintenanceExecutor { get; } = new CadMaintenanceExecutor();
+        public MaintenanceAuditLogger MaintenanceAuditLogger { get; } = new MaintenanceAuditLogger();
+        public Dictionary<string, double> InitialPlanLengthsByHandle { get; } =
+            new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        public List<MaintenanceExecutionReceipt> ExecutedMaintenanceReceipts { get; } =
+            new List<MaintenanceExecutionReceipt>();
+        public MaintenanceQualityReport LastMaintenanceQualityReport { get; set; }
 
         public DocumentCheckSession(AcadDb.Database db)
         {
