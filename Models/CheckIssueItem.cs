@@ -240,6 +240,8 @@ namespace process_pipeline.Models
                     return "管段匹配核查";
                 case "CompareSegment":
                     return "线段覆盖核查";
+                case "MaintainPipe":
+                    return "动态维护核查";
                 default:
                     return !string.IsNullOrWhiteSpace(RuleId) ? RuleId : "常规管线核查";
             }

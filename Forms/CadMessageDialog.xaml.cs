@@ -88,6 +88,18 @@ namespace process_pipeline.Forms
             RenderRichText(_rawMessage);
         }
 
+        public void EnableCancelButton(bool showCancel)
+        {
+            if (btnCancel != null)
+            {
+                btnCancel.Visibility = showCancel ? Visibility.Visible : Visibility.Collapsed;
+            }
+            if (btnOk != null)
+            {
+                btnOk.IsCancel = !showCancel;
+            }
+        }
+
         /// <summary>
         /// 应用指定的 AutoCAD 主题（"Dark" 或 "Light"；为空则自动读取 COLORTHEME 系统变量）。
         /// </summary>
@@ -303,6 +315,18 @@ namespace process_pipeline.Forms
             }
         }
 
+        private void Cancel_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                this.DialogResult = false;
+            }
+            catch
+            {
+            }
+            this.Close();
+        }
+
         private void Ok_Click(object sender, RoutedEventArgs e)
         {
             try
@@ -358,6 +382,23 @@ namespace process_pipeline.Forms
             dialog.WindowStartupLocation = WindowStartupLocation.CenterOwner;
 
             return dialog.ShowDialog();
+        }
+
+        /// <summary>
+        /// 显示带纯文字“确定 / 取消”按钮的二次确认对话框（如 CASE-07 旧 B 转待补测、CASE-08 旧 B 转删除标记层）。
+        /// </summary>
+        public static bool ShowConfirmation(
+            string message,
+            string title = "请二次确认执行动作",
+            MessageBoxType type = MessageBoxType.Warning)
+        {
+            var config = DialogConfig.Get(type);
+            var dialog = new CadMessageDialog(title ?? config.DefaultTitle, message, config);
+            dialog.EnableCancelButton(true);
+            dialog.SetOwner();
+            dialog.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+
+            return dialog.ShowDialog() == true;
         }
     }
 

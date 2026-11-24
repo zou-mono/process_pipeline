@@ -434,11 +434,11 @@ namespace Cad.Plugin
                             $"总问题条目数={fullSummary.AllMergedIssues.Count}, 面板表格行数={mainVm.Rows.Count}, 耗时={fullSummary.ElapsedMilliseconds}ms");
 
                         AssertTrue(
-                            fullSummary.ExecutedRuleIds.Count == 5 &&
-                            session.ActiveRules.Count == 5 &&
+                            fullSummary.ExecutedRuleIds.Count == 6 &&
+                            session.ActiveRules.Count == 6 &&
                             mainVm.Rows.Count == fullSummary.AllMergedIssues.Count &&
                             mainVm.Rows.Count > 1000,
-                            $"[ucMainCheckWindow 工具栏] 执行 [一键全量核查] 成功串联全部 5 项核查规则并汇聚 {mainVm.Rows.Count} 条记录至主核查面板");
+                            $"[ucMainCheckWindow 工具栏] 执行 [一键全量核查] 成功串联全部 6 项核查规则并汇聚 {mainVm.Rows.Count} 条记录至主核查面板");
 
                         int fullRowCountBeforeCheckPlan = mainVm.Rows.Count;
                         var planCheckCmdSvc = new PlanDataCheckService(planDb, null) { SuppressBlockingDialog = true };

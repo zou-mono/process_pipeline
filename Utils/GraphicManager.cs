@@ -13,6 +13,7 @@ using Autodesk.AutoCAD.Windows;
 using Autodesk.AutoCAD.ApplicationServices;
 using process_pipeline.Commands;
 using process_pipeline.Core;
+using process_pipeline.Core.Maintenance;
 using process_pipeline.Forms;
 using process_pipeline.Models;
 
@@ -195,7 +196,13 @@ namespace process_pipeline.Utils
                             }
                         }
 
-                        // 3. 绘制红色配对辅助连线与管线落点锚定圆圈
+                        // 3. 针对动态维护核查（MaintainPipe），在褪色 Xref 底图之上叠加绘制 B(青色 ACI=4) 与 C(黄色 ACI=2) 三方区分色瞬态高亮
+                        if (issue.RulePayload is MaintenanceIssuePayload maintPayload)
+                        {
+                            DrawMaintenanceReferenceHighlights(maintPayload);
+                        }
+
+                        // 4. 绘制红色配对辅助连线与管线落点锚定圆圈
                         if (issue.PossibleMatches != null && issue.PossibleMatches.Count > 0)
                         {
                             AppendAuxiliaryMatchLines(issue.PossibleMatches);
@@ -207,6 +214,98 @@ namespace process_pipeline.Utils
             {
                 // 忽略瞬态图形构建异常
             }
+        }
+
+        private static void DrawMaintenanceReferenceHighlights(MaintenanceIssuePayload payload)
+        {
+            if (payload == null) return;
+
+            const short PreviousBCyanColor = 4; // 4 = 青色 (Cyan)，高亮上版管线 B 及其 ws 属性块外框
+            const short SurveyCYellowColor = 2; // 2 = 黄色 (Yellow)，高亮勘测合并管段 C
+
+            // 1. 高亮已匹配或全部候选上版 B
+            var targetBHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (payload.MatchContext?.HasResolvedSingleB == true && payload.MatchContext.MatchedB != null)
+            {
+                targetBHandles.Add(payload.MatchContext.MatchedB.Handle);
+            }
+            else if (payload.MatchContext?.CandidatesB != null)
+            {
+                foreach (var cb in payload.MatchContext.CandidatesB)
+                {
+                    if (!string.IsNullOrWhiteSpace(cb?.Handle))
+                        targetBHandles.Add(cb.Handle);
+                }
+            }
+
+            foreach (string bh in targetBHandles)
+            {
+                if (payload.VisualGeometriesB != null &&
+                    payload.VisualGeometriesB.TryGetValue(bh, out CandidateVisualGeometry visB) &&
+                    visB != null)
+                {
+                    AddTransientLineString(visB.CurveGeometry, PreviousBCyanColor, LineWeight.LineWeight050);
+                    if (visB.AttachmentMinPoint.HasValue && visB.AttachmentMaxPoint.HasValue)
+                    {
+                        AddTransientBoundsRect(visB.AttachmentMinPoint.Value, visB.AttachmentMaxPoint.Value, PreviousBCyanColor, LineWeight.LineWeight040);
+                    }
+                }
+            }
+
+            // 2. 高亮已匹配或全部候选勘测 C
+            var targetCHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (payload.MatchContext?.HasResolvedSingleC == true && payload.MatchContext.MatchedC != null)
+            {
+                targetCHandles.Add(payload.MatchContext.MatchedC.Handle);
+            }
+            else if (payload.MatchContext?.CandidatesC != null)
+            {
+                foreach (var cc in payload.MatchContext.CandidatesC)
+                {
+                    if (!string.IsNullOrWhiteSpace(cc?.Handle))
+                        targetCHandles.Add(cc.Handle);
+                }
+            }
+
+            foreach (string ch in targetCHandles)
+            {
+                if (payload.VisualGeometriesC != null &&
+                    payload.VisualGeometriesC.TryGetValue(ch, out CandidateVisualGeometry visC) &&
+                    visC != null)
+                {
+                    AddTransientLineString(visC.CurveGeometry, SurveyCYellowColor, LineWeight.LineWeight040);
+                }
+            }
+        }
+
+        private static void AddTransientLineString(NetTopologySuite.Geometries.LineString lineString, short colorIndex, LineWeight weight)
+        {
+            if (lineString == null || lineString.IsEmpty || lineString.Coordinates == null || lineString.Coordinates.Length < 2)
+                return;
+
+            var coords = lineString.Coordinates;
+            for (int i = 0; i < coords.Length - 1; i++)
+            {
+                Point3d p1 = new Point3d(coords[i].X, coords[i].Y, 0.0);
+                Point3d p2 = new Point3d(coords[i + 1].X, coords[i + 1].Y, 0.0);
+                if (p1.DistanceTo(p2) > 1e-4)
+                {
+                    AddGraphic(new Line(p1, p2) { ColorIndex = colorIndex, LineWeight = weight });
+                }
+            }
+        }
+
+        private static void AddTransientBoundsRect(Point3d minPt, Point3d maxPt, short colorIndex, LineWeight weight)
+        {
+            double pad = 0.5;
+            Point3d p1 = new Point3d(minPt.X - pad, minPt.Y - pad, minPt.Z);
+            Point3d p2 = new Point3d(maxPt.X + pad, minPt.Y - pad, minPt.Z);
+            Point3d p3 = new Point3d(maxPt.X + pad, maxPt.Y + pad, minPt.Z);
+            Point3d p4 = new Point3d(minPt.X - pad, maxPt.Y + pad, minPt.Z);
+            AddGraphic(new Line(p1, p2) { ColorIndex = colorIndex, LineWeight = weight });
+            AddGraphic(new Line(p2, p3) { ColorIndex = colorIndex, LineWeight = weight });
+            AddGraphic(new Line(p3, p4) { ColorIndex = colorIndex, LineWeight = weight });
+            AddGraphic(new Line(p4, p1) { ColorIndex = colorIndex, LineWeight = weight });
         }
 
         /// <summary>

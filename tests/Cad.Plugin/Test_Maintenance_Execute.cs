@@ -514,6 +514,145 @@ namespace Cad.Plugin
                             MaintenanceAuditRecord.Standard24Headers.Length == 24,
                             "[24列审计与双格式报表导出] 成功无弹窗导出含长度守恒核算表与 24 列审计日志的 .xlsx 工作簿及 UTF-8 BOM .csv 文件");
                     }
+
+                    // =========================================================================
+                    // Commit 8.10 专项验证：MAINTAINPIPE 调度、三方瞬态高亮、MainCheckWindowViewModel 人机确认/二次确认/批量执行/质量核验闭环
+                    // =========================================================================
+                    Logger.Info("--- 验证 [Commit 8.10]：MAINTAINPIPE 正式规则调度与 MainCheckWindowViewModel 人机交互全链路闭环 ---");
+                    {
+                        string vmSandboxA = Path.Combine(tempDir, "VM_A.dwg");
+                        string vmSandboxB = Path.Combine(tempDir, "VM_B.dwg");
+                        string vmSandboxC = Path.Combine(tempDir, "VM_C.dwg");
+
+                        using (var tplDb = new Database(false, true))
+                        {
+                            tplDb.ReadDwgFile(templatePrevDwg, FileOpenMode.OpenForReadAndAllShare, true, "");
+                            tplDb.CloseInput(true);
+
+                            using (var dbB = new Database(true, true))
+                            {
+                                linkAdapter.EnsureSpecialtyTemplateReady(dbB, tplDb, wsProfile);
+                                CreatePipeWithWsBlock(dbB, linkAdapter, wsProfile, 0, 0, "0污水-规划新建", "1000", "规划新建", "上版规划");
+                                dbB.SaveAs(vmSandboxB, DwgVersion.Current);
+                            }
+
+                            using (var dbC = new Database(true, true))
+                            {
+                                // C 为空（模拟无同路由勘测管）
+                                CreatePlanPolyline(dbC, 5000, 5000, 5100, 5000, "勘测管");
+                                dbC.SaveAs(vmSandboxC, DwgVersion.Current);
+                            }
+
+                            using (var dbA = new Database(true, true))
+                            {
+                                // 1 条 A(y=0): 规划扩建 d700，与 B(1000) 同路由且无 C -> 确认无 C 后命中 CASE-07（需二次确认）
+                                // 1 条 A(y=200): 规划新建 DN500，无 B 无 C -> 确认无 B 与 C 后命中 CASE-05
+                                CreatePlanPolyline(dbA, 0, 0, 100, 0, "3-污水管-规划扩建", layerColorAci: 6);
+                                AddPlanTextLabel(dbA, 50, 1.0, "d700", "3-标注-管线标注-规划扩建");
+                                CreatePlanPolyline(dbA, 0, 200, 100, 200, "3-污水管-2025新建", layerColorAci: 1);
+                                AddPlanTextLabel(dbA, 50, 201.0, "DN500", "2-管线名称-2025");
+                                dbA.SaveAs(vmSandboxA, DwgVersion.Current);
+                            }
+                        }
+
+                        using (var vmDbA = new Database(false, true))
+                        {
+                            vmDbA.ReadDwgFile(vmSandboxA, FileOpenMode.OpenForReadAndAllShare, true, "");
+                            vmDbA.CloseInput(true);
+
+                            var session = DocumentSessionManager.GetOrCreateSession(vmDbA);
+                            session.ClearAll();
+                            session.DatasetContext.PreviousDataSource = new process_pipeline.Core.DataSource.DataSourceDescriptor
+                            {
+                                Kind = process_pipeline.Core.DataSource.DataSourceKind.ExternalDwgFile,
+                                FilePath = vmSandboxB,
+                                PipeLayers = new List<string>(wsProfile.PreviousPipeLayers),
+                                AttachmentLayers = new List<string> { wsProfile.AttributeLayer }
+                            };
+                            session.DatasetContext.SurveyDataSource = new process_pipeline.Core.DataSource.DataSourceDescriptor
+                            {
+                                Kind = process_pipeline.Core.DataSource.DataSourceKind.ExternalDwgFile,
+                                FilePath = vmSandboxC,
+                                PipeLayers = new List<string> { "勘测管" }
+                            };
+
+                            var mainVm = new process_pipeline.Forms.MainCheckWindowViewModel();
+                            var maintOption = mainVm.AvailableSingleRules.FirstOrDefault(r => r.RuleId == "MaintainPipe");
+                            AssertTrue(maintOption != null && maintOption.CommandName == "MAINTAINPIPE",
+                                "[规则注册] CheckPipelineCoordinator 已注册 '动态维护核查 (MAINTAINPIPE)' 单项核查选项");
+
+                            mainVm.SelectedSingleRule = maintOption;
+                            var checkItems = mainVm.ExecuteRunSingleCheck(vmDbA, null, showPalette: false);
+                            AssertTrue(checkItems.Count == 2 && mainVm.Rows.Count == 2,
+                                $"[MAINTAINPIPE 单项核查] 成功扫描并加载 2 条动态维护记录至主核查面板 (初始均为 Pending E002 待人工确认无对应项)");
+
+                            // 1. 选中无 B 无 C 的行，执行“确认无对应 B 与 C”，验证菜单上下文感知与状态自动转入 ToRecheck(CASE-05)
+                            var rowCase05 = mainVm.Rows.First(r => r.Type == "3-污水管-2025新建");
+                            var rowCase07 = mainVm.Rows.First(r => r.Type == "3-污水管-规划扩建");
+
+                            mainVm.SetSelectedRows(new[] { rowCase05 }, syncCadSelection: false);
+                            AssertTrue(
+                                mainVm.ConfirmNoBAndNoCMenuVisibility == System.Windows.Visibility.Visible &&
+                                mainVm.ReversePipeMenuVisibility == System.Windows.Visibility.Collapsed &&
+                                mainVm.BindGroupMenuVisibility == System.Windows.Visibility.Collapsed,
+                                "[右键菜单上下文感知] 选中 MaintainPipe 待核查行时仅展示动态维护配对项，彻底隐藏翻转流向与绑定Group等无关项");
+
+                            mainVm.ConfirmNoBAndNoCCommand.Execute(null);
+                            AssertTrue(
+                                rowCase05.SourceIssue.Status == IssueReviewStatus.ToRecheck &&
+                                mainVm.ExecuteMaintenanceMenuVisibility == System.Windows.Visibility.Visible &&
+                                mainVm.ExecuteMaintenanceMenuHeader.Contains("CASE-05"),
+                                $"[人工确认无 B/C -> 待复核] 确认后实时重评进入待复核，右键菜单动态显示 '{mainVm.ExecuteMaintenanceMenuHeader}'");
+
+                            // 2. 选中 d700 < B(1000) 的行，确认无对应勘测 C -> 进入 ToRecheck(CASE-07，需二次确认)
+                            mainVm.SetSelectedRows(new[] { rowCase07 }, syncCadSelection: false);
+                            mainVm.ConfirmNoSurveyCCommand.Execute(null);
+                            AssertTrue(
+                                rowCase07.SourceIssue.Status == IssueReviewStatus.ToRecheck &&
+                                mainVm.ExecuteMaintenanceMenuHeader.Contains("CASE-07"),
+                                "[人工确认无 C -> CASE-07] 确认无对应勘测 C 后实时重评命中 CASE-07(待复核)");
+
+                            // 3. 验证二次确认取消拦截与确认批量执行闭环
+                            int secondaryPromptCount = 0;
+                            mainVm.CustomMaintenanceConfirmationLauncher = (title, msg) =>
+                            {
+                                secondaryPromptCount++;
+                                return false; // 第一次模拟点击“取消”
+                            };
+
+                            mainVm.SetSelectedRows(new[] { rowCase05, rowCase07 }, syncCadSelection: false);
+                            mainVm.ExecuteSelectedMaintenanceCommand.Execute(null);
+                            AssertTrue(
+                                secondaryPromptCount == 1 &&
+                                rowCase05.SourceIssue.Status == IssueReviewStatus.ToRecheck &&
+                                rowCase07.SourceIssue.Status == IssueReviewStatus.ToRecheck,
+                                "[二次确认取消保护] 包含 CASE-07/08 时触发二次确认弹窗，点击‘取消’后整批安全中止不改动任何数据");
+
+                            // 第二次模拟点击“确定”，验证多选批量一次执行 CASE-05 + CASE-07 双图落盘！
+                            mainVm.CustomMaintenanceConfirmationLauncher = (title, msg) =>
+                            {
+                                secondaryPromptCount++;
+                                return true;
+                            };
+                            mainVm.ExecuteSelectedMaintenanceCommand.Execute(null);
+
+                            AssertTrue(
+                                secondaryPromptCount == 2 &&
+                                rowCase05.SourceIssue.Status == IssueReviewStatus.Resolved &&
+                                rowCase07.SourceIssue.Status == IssueReviewStatus.Resolved,
+                                "[多选批量确认执行] 二次确认通过后，批量同步完成 A/B 双图修改并将 2 行归档至【已修复】");
+
+                            // 4. 验证主面板触发成果质量与长度守恒核验 + 附加工作表报表导出
+                            var vmQuality = mainVm.ExecuteVerifyMaintenanceQuality(vmDbA);
+                            string vmExportXlsx = Path.Combine(tempDir, "VM_完整核查与维护审计报表.xlsx");
+                            bool vmExportOk = mainVm.ExecuteExportReport(vmExportXlsx);
+
+                            AssertTrue(
+                                vmQuality != null && vmQuality.IsAllPassed && vmQuality.IsLengthConserved &&
+                                vmExportOk && File.Exists(vmExportXlsx),
+                                "[面板质量核验与一键导出闭环] 主面板质量与长度守恒核验通过(200.00m == 200.00m)，并成功导出含维护审计页的完整工作簿");
+                        }
+                    }
                 }
             }
             finally
@@ -528,7 +667,54 @@ namespace Cad.Plugin
                 Logger.Error($"========== {summary} ==========");
         }
 
-        private static string CreatePlanPolyline(Database db, double x1, double y1, double x2, double y2, string layerName)
+        private static string CreatePlanPolyline(Database db, double x1, double y1, double x2, double y2, string layerName, short layerColorAci = 7)
+        {
+            Database prev = HostApplicationServices.WorkingDatabase;
+            try
+            {
+                HostApplicationServices.WorkingDatabase = db;
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    LayerTable lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+                    ObjectId lid;
+                    if (!lt.Has(layerName))
+                    {
+                        lt.UpgradeOpen();
+                        var ltr = new LayerTableRecord
+                        {
+                            Name = layerName,
+                            Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(Autodesk.AutoCAD.Colors.ColorMethod.ByAci, layerColorAci)
+                        };
+                        lid = lt.Add(ltr);
+                        tr.AddNewlyCreatedDBObject(ltr, true);
+                    }
+                    else
+                    {
+                        lid = lt[layerName];
+                    }
+
+                    BlockTable bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                    BlockTableRecord ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+                    var pl = new Polyline(2);
+                    pl.SetDatabaseDefaults(db);
+                    pl.AddVertexAt(0, new Point2d(x1, y1), 0, 0, 0);
+                    pl.AddVertexAt(1, new Point2d(x2, y2), 0, 0, 0);
+                    pl.LayerId = lid;
+
+                    ObjectId id = ms.AppendEntity(pl);
+                    tr.AddNewlyCreatedDBObject(pl, true);
+                    tr.Commit();
+                    return id.Handle.ToString();
+                }
+            }
+            finally
+            {
+                if (prev != null) HostApplicationServices.WorkingDatabase = prev;
+            }
+        }
+
+        private static void AddPlanTextLabel(Database db, double x, double y, string text, string layerName)
         {
             Database prev = HostApplicationServices.WorkingDatabase;
             try
@@ -553,16 +739,16 @@ namespace Cad.Plugin
                     BlockTable bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
                     BlockTableRecord ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
 
-                    var pl = new Polyline(2);
-                    pl.SetDatabaseDefaults(db);
-                    pl.AddVertexAt(0, new Point2d(x1, y1), 0, 0, 0);
-                    pl.AddVertexAt(1, new Point2d(x2, y2), 0, 0, 0);
-                    pl.LayerId = lid;
+                    var dbText = new DBText();
+                    dbText.SetDatabaseDefaults(db);
+                    dbText.Position = new Point3d(x, y, 0);
+                    dbText.Height = 2.5;
+                    dbText.TextString = text;
+                    dbText.LayerId = lid;
 
-                    ObjectId id = ms.AppendEntity(pl);
-                    tr.AddNewlyCreatedDBObject(pl, true);
+                    ms.AppendEntity(dbText);
+                    tr.AddNewlyCreatedDBObject(dbText, true);
                     tr.Commit();
-                    return id.Handle.ToString();
                 }
             }
             finally

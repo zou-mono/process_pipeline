@@ -100,6 +100,14 @@ namespace process_pipeline.Core
                 CommandName = "COMPARESEGMENT",
                 RequiresPreviousData = true,
                 RequiresSurveyData = false
+            },
+            new CheckRuleOptionItem
+            {
+                RuleId = MaintainPipeService.DefaultRuleId,
+                DisplayName = "动态维护核查 (MAINTAINPIPE)",
+                CommandName = "MAINTAINPIPE",
+                RequiresPreviousData = true,
+                RequiresSurveyData = true
             }
         };
 
@@ -270,6 +278,11 @@ namespace process_pipeline.Core
             {
                 var geometryFactory = NetTopologySuite.NtsGeometryServices.Instance.CreateGeometryFactory();
                 return new CompareSegmentService(db, ed, geometryFactory);
+            }
+
+            if (string.Equals(ruleId, MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
+            {
+                return new MaintainPipeService(db, ed);
             }
 
             return null;

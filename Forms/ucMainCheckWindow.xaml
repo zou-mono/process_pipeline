@@ -704,7 +704,7 @@
       </Button>
       <Button Style="{StaticResource CadToolbarIconButtonStyle}"
               Command="{Binding RunFullCheckCommand}"
-              ToolTip="一键全量核查&#x0a;按顺序执行全部五项管线核查规则，并将检出的问题汇总展示在右侧列表中。">
+              ToolTip="一键全量核查&#x0a;按顺序执行全部六项管线核查与动态维护规则，并将检出的记录汇总展示在右侧列表中。">
         <ContentControl Template="{StaticResource IconTemplate.FullCheck}" Width="20" Height="20" Focusable="False"/>
       </Button>
       <Border Style="{StaticResource CadToolbarSeparatorStyle}"/>
@@ -953,6 +953,71 @@
                   </MenuItem.Icon>
                 </MenuItem>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding BindGroupMenuVisibility}" />
+                <!-- 动态维护专属操作区（MaintainPipe 上下文感知显隐，非动态维护行自动隐藏保持菜单克制清爽） -->
+                <MenuItem Header="{Binding ExecuteMaintenanceMenuHeader}"
+                          Command="{Binding ExecuteSelectedMaintenanceCommand}"
+                          Visibility="{Binding ExecuteMaintenanceMenuVisibility}">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.StatusResolved}" Width="16" Height="16" Focusable="False"/>
+                  </MenuItem.Icon>
+                </MenuItem>
+                <MenuItem Header="动态维护配对：确认无对应 B 与 C"
+                          Command="{Binding ConfirmNoBAndNoCCommand}"
+                          Visibility="{Binding ConfirmNoBAndNoCMenuVisibility}">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.StatusRecheck}" Width="16" Height="16" Focusable="False"/>
+                  </MenuItem.Icon>
+                </MenuItem>
+                <MenuItem Header="动态维护配对：确认无对应上版 B"
+                          Command="{Binding ConfirmNoPreviousBCommand}"
+                          Visibility="{Binding ConfirmNoPreviousBMenuVisibility}">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.StatusRecheck}" Width="16" Height="16" Focusable="False"/>
+                  </MenuItem.Icon>
+                </MenuItem>
+                <MenuItem Header="动态维护配对：确认无对应勘测 C"
+                          Command="{Binding ConfirmNoSurveyCCommand}"
+                          Visibility="{Binding ConfirmNoSurveyCMenuVisibility}">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.StatusRecheck}" Width="16" Height="16" Focusable="False"/>
+                  </MenuItem.Icon>
+                </MenuItem>
+                <MenuItem Header="{Binding MaintOption1Header}"
+                          Command="{Binding MaintOption1Command}"
+                          Visibility="{Binding MaintOption1Visibility}">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.SingleCheck}" Width="16" Height="16" Focusable="False"/>
+                  </MenuItem.Icon>
+                </MenuItem>
+                <MenuItem Header="{Binding MaintOption2Header}"
+                          Command="{Binding MaintOption2Command}"
+                          Visibility="{Binding MaintOption2Visibility}">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.SingleCheck}" Width="16" Height="16" Focusable="False"/>
+                  </MenuItem.Icon>
+                </MenuItem>
+                <MenuItem Header="{Binding MaintOption3Header}"
+                          Command="{Binding MaintOption3Command}"
+                          Visibility="{Binding MaintOption3Visibility}">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.SingleCheck}" Width="16" Height="16" Focusable="False"/>
+                  </MenuItem.Icon>
+                </MenuItem>
+                <MenuItem Header="动态维护：成果质量与长度守恒核验"
+                          Command="{Binding VerifyMaintenanceQualityCommand}"
+                          Visibility="{Binding MaintenanceToolsMenuVisibility}">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.FullCheck}" Width="16" Height="16" Focusable="False"/>
+                  </MenuItem.Icon>
+                </MenuItem>
+                <MenuItem Header="动态维护：卸载参考外部参照完成归档"
+                          Command="{Binding DetachMaintenanceXrefsCommand}"
+                          Visibility="{Binding MaintenanceToolsMenuVisibility}">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.ClearSelection}" Width="16" Height="16" Focusable="False"/>
+                  </MenuItem.Icon>
+                </MenuItem>
+                <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding MaintenanceSeparatorVisibility}" />
                 <!-- 人工判定状态切换区：根据当前树节点与选中行状态动态展示可切换的目标状态（隐藏已处于当前状态的按钮） -->
                 <MenuItem Header="人工判定：标记为【待核查】"
                           Command="{Binding MarkPendingCommand}"

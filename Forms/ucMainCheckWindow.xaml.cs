@@ -2,6 +2,10 @@ using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.EditorInput;
 using process_pipeline.Commands;
 using process_pipeline.Core;
+using process_pipeline.Core.Config;
+using process_pipeline.Core.Maintenance;
+using process_pipeline.Core.Maintenance.Domain;
+using process_pipeline.Core.Maintenance.Rules;
 using process_pipeline.Core.PreCheck;
 using process_pipeline.Geometry;
 using process_pipeline.Models;
@@ -598,6 +602,16 @@ namespace process_pipeline.Forms
         /// </summary>
         public Func<DataSourceSettingsViewModel, bool> CustomDataSourceDialogLauncher { get; set; }
 
+        /// <summary>
+        /// 可选的动态维护二次确认拦截委托（参数为标题与正文，用于无头自动化测试验证 CASE-07 / CASE-08 二次确认交互而不阻塞线程）。
+        /// </summary>
+        public Func<string, string, bool> CustomMaintenanceConfirmationLauncher { get; set; }
+
+        /// <summary>
+        /// 可选的测试显式指定上版内存 Database（无头测试同进程验证使用）。
+        /// </summary>
+        public AcadDb.Database ExplicitPreviousDatabaseForMaintenance { get; set; }
+
         public ICommand OpenDataSourceSettingsCommand { get; }
         public ICommand RunFullCheckCommand { get; }
         public ICommand RunSingleCheckCommand { get; }
@@ -611,6 +625,15 @@ namespace process_pipeline.Forms
         public ICommand MarkIgnoredCommand { get; }
         public ICommand ReverseSelectedPipeCommand { get; }
         public ICommand BindSelectedGroupCommand { get; }
+        public ICommand ExecuteSelectedMaintenanceCommand { get; }
+        public ICommand ConfirmNoBAndNoCCommand { get; }
+        public ICommand ConfirmNoPreviousBCommand { get; }
+        public ICommand ConfirmNoSurveyCCommand { get; }
+        public ICommand MaintOption1Command { get; }
+        public ICommand MaintOption2Command { get; }
+        public ICommand MaintOption3Command { get; }
+        public ICommand VerifyMaintenanceQualityCommand { get; }
+        public ICommand DetachMaintenanceXrefsCommand { get; }
         public ICommand UndoCommand { get; }
         public ICommand RedoCommand { get; }
         public ICommand CadSelectionChangedCommand { get; }
@@ -635,6 +658,15 @@ namespace process_pipeline.Forms
             MarkIgnoredCommand = new RelayCommand(_ => ChangeSelectedRowStatus(IssueReviewStatus.Ignored), _ => CanMarkStatus(IssueReviewStatus.Ignored));
             ReverseSelectedPipeCommand = new RelayCommand(_ => ReverseSelectedPipe(), _ => CanReverseSelectedPipe());
             BindSelectedGroupCommand = new RelayCommand(_ => BindSelectedPipeGroups(), _ => CanBindSelectedGroup());
+            ExecuteSelectedMaintenanceCommand = new RelayCommand(_ => ExecuteSelectedMaintenanceCases(), _ => GetExecutableMaintenanceRows().Count > 0);
+            ConfirmNoBAndNoCCommand = new RelayCommand(_ => ConfirmMaintenanceNoPeer(confirmNoB: true, confirmNoC: true), _ => CanConfirmNoBAndNoC());
+            ConfirmNoPreviousBCommand = new RelayCommand(_ => ConfirmMaintenanceNoPeer(confirmNoB: true, confirmNoC: false), _ => CanConfirmNoPreviousB());
+            ConfirmNoSurveyCCommand = new RelayCommand(_ => ConfirmMaintenanceNoPeer(confirmNoB: false, confirmNoC: true), _ => CanConfirmNoSurveyC());
+            MaintOption1Command = new RelayCommand(_ => ExecuteDynamicMaintOption(0), _ => GetDynamicMaintOptions().Count > 0);
+            MaintOption2Command = new RelayCommand(_ => ExecuteDynamicMaintOption(1), _ => GetDynamicMaintOptions().Count > 1);
+            MaintOption3Command = new RelayCommand(_ => ExecuteDynamicMaintOption(2), _ => GetDynamicMaintOptions().Count > 2);
+            VerifyMaintenanceQualityCommand = new RelayCommand(_ => ExecuteVerifyMaintenanceQuality(), _ => HasMaintenanceSessionRecords());
+            DetachMaintenanceXrefsCommand = new RelayCommand(_ => ExecuteDetachMaintenanceXrefs(), _ => HasMaintenanceSessionRecords());
             UndoCommand = new RelayCommand(_ => ExecuteUndo(), _ => ActiveUndoRedoManager.CanUndo);
             RedoCommand = new RelayCommand(_ => ExecuteRedo(), _ => ActiveUndoRedoManager.CanRedo);
             CadSelectionChangedCommand = new RelayCommand(_ => OnImpliedSelectionChanged());
@@ -1929,6 +1961,8 @@ namespace process_pipeline.Forms
                 return MatchPipeService.DefaultRuleName;
             if (string.Equals(ruleIdOrName, CompareSegmentService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
                 return CompareSegmentService.DefaultRuleName;
+            if (string.Equals(ruleIdOrName, MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
+                return MaintainPipeService.DefaultRuleName;
 
             return ruleIdOrName;
         }
@@ -2528,6 +2562,7 @@ namespace process_pipeline.Forms
                 .Where(r => r?.SourceIssue != null &&
                             !string.Equals(r.SourceIssue.RuleId, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
                             !string.Equals(r.SourceIssue.RuleId, PlanDataCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(r.SourceIssue.RuleId, MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
                             (r.SourceIssue.Type == ProblemType.DirectionConflict ||
                              r.SourceIssue.Type == ProblemType.OneToMany))
                 .ToList();
@@ -2952,6 +2987,19 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(ReversePipeMenuHeader));
             OnPropertyChanged(nameof(BindGroupMenuVisibility));
             OnPropertyChanged(nameof(BindGroupMenuHeader));
+            OnPropertyChanged(nameof(ExecuteMaintenanceMenuVisibility));
+            OnPropertyChanged(nameof(ExecuteMaintenanceMenuHeader));
+            OnPropertyChanged(nameof(ConfirmNoBAndNoCMenuVisibility));
+            OnPropertyChanged(nameof(ConfirmNoPreviousBMenuVisibility));
+            OnPropertyChanged(nameof(ConfirmNoSurveyCMenuVisibility));
+            OnPropertyChanged(nameof(MaintOption1Visibility));
+            OnPropertyChanged(nameof(MaintOption1Header));
+            OnPropertyChanged(nameof(MaintOption2Visibility));
+            OnPropertyChanged(nameof(MaintOption2Header));
+            OnPropertyChanged(nameof(MaintOption3Visibility));
+            OnPropertyChanged(nameof(MaintOption3Header));
+            OnPropertyChanged(nameof(MaintenanceToolsMenuVisibility));
+            OnPropertyChanged(nameof(MaintenanceSeparatorVisibility));
             OnPropertyChanged(nameof(MarkPendingMenuVisibility));
             OnPropertyChanged(nameof(MarkToRecheckMenuVisibility));
             OnPropertyChanged(nameof(MarkIgnoredMenuVisibility));
@@ -2966,6 +3014,462 @@ namespace process_pipeline.Forms
             (MarkModifiedCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (ReverseSelectedPipeCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (BindSelectedGroupCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (ExecuteSelectedMaintenanceCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (ConfirmNoBAndNoCCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (ConfirmNoPreviousBCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (ConfirmNoSurveyCCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (MaintOption1Command as RelayCommand)?.RaiseCanExecuteChanged();
+            (MaintOption2Command as RelayCommand)?.RaiseCanExecuteChanged();
+            (MaintOption3Command as RelayCommand)?.RaiseCanExecuteChanged();
+            (VerifyMaintenanceQualityCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (DetachMaintenanceXrefsCommand as RelayCommand)?.RaiseCanExecuteChanged();
+        }
+
+        // ============================================================
+        // Stage 8 Commit 8.10：市政管线“一张图”动态维护上下文感知菜单、人机确认与双图执行闭环
+        // ============================================================
+        private readonly RouteCandidateMatcher _maintReevaluator = new RouteCandidateMatcher();
+
+        public IReadOnlyList<PipeRowVm> GetExecutableMaintenanceRows()
+        {
+            return GetActionTargetRows()
+                .Where(r => r?.SourceIssue != null &&
+                            string.Equals(r.SourceIssue.RuleId, MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                            r.SourceIssue.Status == IssueReviewStatus.ToRecheck &&
+                            (r.SourceIssue.RulePayload as MaintenanceIssuePayload)?.ResolveSelectedCandidate() != null)
+                .ToList();
+        }
+
+        private IReadOnlyList<PipeRowVm> GetPendingOrActiveMaintenanceRows()
+        {
+            return GetActionTargetRows()
+                .Where(r => r?.SourceIssue != null &&
+                            string.Equals(r.SourceIssue.RuleId, MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                            r.SourceIssue.Status != IssueReviewStatus.Resolved &&
+                            r.SourceIssue.RulePayload is MaintenanceIssuePayload)
+                .ToList();
+        }
+
+        public bool HasMaintenanceSessionRecords()
+        {
+            return Rows.Any(r => r?.SourceIssue != null &&
+                                 string.Equals(r.SourceIssue.RuleId, MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase));
+        }
+
+        public System.Windows.Visibility ExecuteMaintenanceMenuVisibility =>
+            GetExecutableMaintenanceRows().Count > 0 ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+
+        public string ExecuteMaintenanceMenuHeader
+        {
+            get
+            {
+                var rows = GetExecutableMaintenanceRows();
+                if (rows.Count == 0)
+                    return "确认并执行推荐方案";
+                if (rows.Count == 1)
+                {
+                    var cand = (rows[0].SourceIssue.RulePayload as MaintenanceIssuePayload)?.ResolveSelectedCandidate();
+                    return cand != null
+                        ? $"确认并执行推荐方案 ({cand.CaseId} -> {cand.PlanResultCategory})"
+                        : "确认并执行推荐方案";
+                }
+                return $"批量确认并执行推荐方案 (共 {rows.Count} 条)";
+            }
+        }
+
+        public bool CanConfirmNoBAndNoC()
+        {
+            var rows = GetPendingOrActiveMaintenanceRows();
+            return rows.Count > 0 && rows.Any(r =>
+            {
+                var mp = r.SourceIssue.RulePayload as MaintenanceIssuePayload;
+                return mp?.MatchContext != null &&
+                       !mp.MatchContext.HasResolvedSingleB &&
+                       !mp.MatchContext.HasResolvedSingleC &&
+                       (!mp.MatchContext.IsConfirmedNoB || !mp.MatchContext.IsConfirmedNoC);
+            });
+        }
+
+        public bool CanConfirmNoPreviousB()
+        {
+            var rows = GetPendingOrActiveMaintenanceRows();
+            return rows.Count > 0 && rows.Any(r =>
+            {
+                var mp = r.SourceIssue.RulePayload as MaintenanceIssuePayload;
+                return mp?.MatchContext != null && !mp.MatchContext.IsConfirmedNoB;
+            });
+        }
+
+        public bool CanConfirmNoSurveyC()
+        {
+            var rows = GetPendingOrActiveMaintenanceRows();
+            return rows.Count > 0 && rows.Any(r =>
+            {
+                var mp = r.SourceIssue.RulePayload as MaintenanceIssuePayload;
+                return mp?.MatchContext != null && !mp.MatchContext.IsConfirmedNoC;
+            });
+        }
+
+        public System.Windows.Visibility ConfirmNoBAndNoCMenuVisibility =>
+            CanConfirmNoBAndNoC() ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+
+        public System.Windows.Visibility ConfirmNoPreviousBMenuVisibility =>
+            CanConfirmNoPreviousB() ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+
+        public System.Windows.Visibility ConfirmNoSurveyCMenuVisibility =>
+            CanConfirmNoSurveyC() ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+
+        private List<(string Label, Action Apply)> GetDynamicMaintOptions()
+        {
+            var opts = new List<(string Label, Action Apply)>();
+            var rows = GetPendingOrActiveMaintenanceRows();
+            if (rows.Count != 1)
+                return opts;
+
+            PipeRowVm singleRow = rows[0];
+            var mp = singleRow.SourceIssue.RulePayload as MaintenanceIssuePayload;
+            if (mp?.MatchContext == null)
+                return opts;
+
+            // 1. E005 规则交叉时，展示候选 CASE 供人工唯一选定
+            if (mp.Evaluation?.ErrorCode == MaintenanceRuleEngine.ErrorRuleConflictOrUncovered &&
+                mp.Evaluation.Candidates != null &&
+                mp.Evaluation.Candidates.Count > 0)
+            {
+                foreach (ReviewCaseCandidate cand in mp.Evaluation.Candidates.Take(3))
+                {
+                    string cid = cand.CaseId;
+                    opts.Add(($"选定处置方案：{cand.CaseId}（{cand.CaseTitle}）", () => SelectConflictCase(cid, singleRow)));
+                }
+                return opts;
+            }
+
+            // 2. E002 一对多候选 B 时，展示具体 B 句柄与管径供人工指定
+            if ((mp.MatchContext.CandidatesB?.Count > 1 || mp.MatchContext.HasMultiPlanContentionOnB) &&
+                mp.MatchContext.CandidatesB != null)
+            {
+                foreach (PipeFeature bCand in mp.MatchContext.CandidatesB.Take(3))
+                {
+                    string bh = bCand.Handle;
+                    opts.Add(($"指定唯一同路由 B[{bh}] ({bCand.Diameter?.FormatDisplayText()})", () => SelectSpecificPreviousB(bh, singleRow)));
+                }
+                return opts;
+            }
+
+            // 3. E002 一对多候选 C 时，展示具体 C 句柄与管径供人工指定
+            if (mp.MatchContext.CandidatesC != null && mp.MatchContext.CandidatesC.Count > 1)
+            {
+                foreach (PipeFeature cCand in mp.MatchContext.CandidatesC.Take(3))
+                {
+                    string ch = cCand.Handle;
+                    opts.Add(($"指定唯一同路由 C[{ch}] ({cCand.Diameter?.FormatDisplayText()})", () => SelectSpecificSurveyC(ch, singleRow)));
+                }
+            }
+
+            return opts;
+        }
+
+        public System.Windows.Visibility MaintOption1Visibility => GetDynamicMaintOptions().Count > 0 ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+        public string MaintOption1Header => GetDynamicMaintOptions().Count > 0 ? GetDynamicMaintOptions()[0].Label : string.Empty;
+
+        public System.Windows.Visibility MaintOption2Visibility => GetDynamicMaintOptions().Count > 1 ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+        public string MaintOption2Header => GetDynamicMaintOptions().Count > 1 ? GetDynamicMaintOptions()[1].Label : string.Empty;
+
+        public System.Windows.Visibility MaintOption3Visibility => GetDynamicMaintOptions().Count > 2 ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+        public string MaintOption3Header => GetDynamicMaintOptions().Count > 2 ? GetDynamicMaintOptions()[2].Label : string.Empty;
+
+        public System.Windows.Visibility MaintenanceToolsMenuVisibility =>
+            (HasMaintenanceSessionRecords() &&
+             (_selectedTreeNode?.RuleNameFilter == MaintainPipeService.DefaultRuleName ||
+              GetActionTargetRows().Any(r => string.Equals(r?.SourceIssue?.RuleId, MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))))
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        public System.Windows.Visibility MaintenanceSeparatorVisibility =>
+            (ExecuteMaintenanceMenuVisibility == System.Windows.Visibility.Visible ||
+             ConfirmNoBAndNoCMenuVisibility == System.Windows.Visibility.Visible ||
+             ConfirmNoPreviousBMenuVisibility == System.Windows.Visibility.Visible ||
+             ConfirmNoSurveyCMenuVisibility == System.Windows.Visibility.Visible ||
+             MaintOption1Visibility == System.Windows.Visibility.Visible ||
+             MaintenanceToolsMenuVisibility == System.Windows.Visibility.Visible)
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        private void ExecuteDynamicMaintOption(int index)
+        {
+            var opts = GetDynamicMaintOptions();
+            if (index >= 0 && index < opts.Count)
+            {
+                opts[index].Apply?.Invoke();
+            }
+        }
+
+        /// <summary>
+        /// 人工确认选中动态维护记录“无对应上版 B”或“无对应勘测 C”，实时重评规则进入待复核。
+        /// </summary>
+        public void ConfirmMaintenanceNoPeer(bool confirmNoB, bool confirmNoC)
+        {
+            var targetRows = GetPendingOrActiveMaintenanceRows();
+            if (targetRows.Count == 0)
+                return;
+
+            foreach (PipeRowVm row in targetRows)
+            {
+                if (!(row.SourceIssue.RulePayload is MaintenanceIssuePayload mp))
+                    continue;
+
+                if (confirmNoB)
+                {
+                    mp.UserOverride.ConfirmNoB = true;
+                    mp.UserOverride.SelectedBHandle = null;
+                }
+                if (confirmNoC)
+                {
+                    mp.UserOverride.ConfirmNoC = true;
+                    mp.UserOverride.SelectedCHandle = null;
+                }
+
+                _maintReevaluator.ReevaluateSingleIssue(row.SourceIssue);
+                row.ApplyFromIssue(row.SourceIssue);
+            }
+
+            UpdateTreeCounts();
+            RefreshFilter();
+            NotifyUndoRedoStateChanged();
+
+            string targetDesc = confirmNoB && confirmNoC ? "无对应 B 与 C" : (confirmNoB ? "无对应上版 B" : "无对应勘测 C");
+            StatusText = targetRows.Count == 1
+                ? $"管线 [{targetRows[0].Id}] 已确认{targetDesc}，状态更新为：{targetRows[0].Status}"
+                : $"已批量为 {targetRows.Count} 条记录确认{targetDesc}";
+        }
+
+        public void SelectSpecificPreviousB(string bHandle, PipeRowVm explicitRow = null)
+        {
+            PipeRowVm row = explicitRow ?? GetPendingOrActiveMaintenanceRows().FirstOrDefault();
+            if (row == null || !(row.SourceIssue?.RulePayload is MaintenanceIssuePayload mp))
+                return;
+
+            mp.UserOverride.ConfirmNoB = false;
+            mp.UserOverride.SelectedBHandle = bHandle;
+            _maintReevaluator.ReevaluateSingleIssue(row.SourceIssue);
+            row.ApplyFromIssue(row.SourceIssue);
+            UpdateTreeCounts();
+            RefreshFilter();
+            NotifyUndoRedoStateChanged();
+            StatusText = $"管线 [{row.Id}] 已指定同路由上版 B[{bHandle}]，当前状态：{row.Status}";
+        }
+
+        public void SelectSpecificSurveyC(string cHandle, PipeRowVm explicitRow = null)
+        {
+            PipeRowVm row = explicitRow ?? GetPendingOrActiveMaintenanceRows().FirstOrDefault();
+            if (row == null || !(row.SourceIssue?.RulePayload is MaintenanceIssuePayload mp))
+                return;
+
+            mp.UserOverride.ConfirmNoC = false;
+            mp.UserOverride.SelectedCHandle = cHandle;
+            _maintReevaluator.ReevaluateSingleIssue(row.SourceIssue);
+            row.ApplyFromIssue(row.SourceIssue);
+            UpdateTreeCounts();
+            RefreshFilter();
+            NotifyUndoRedoStateChanged();
+            StatusText = $"管线 [{row.Id}] 已指定同路由勘测 C[{cHandle}]，当前状态：{row.Status}";
+        }
+
+        public void SelectConflictCase(string caseId, PipeRowVm explicitRow = null)
+        {
+            PipeRowVm row = explicitRow ?? GetPendingOrActiveMaintenanceRows().FirstOrDefault();
+            if (row == null || !(row.SourceIssue?.RulePayload is MaintenanceIssuePayload mp))
+                return;
+
+            mp.UserOverride.SelectedCaseId = caseId;
+            _maintReevaluator.ReevaluateSingleIssue(row.SourceIssue);
+            row.ApplyFromIssue(row.SourceIssue);
+            UpdateTreeCounts();
+            RefreshFilter();
+            NotifyUndoRedoStateChanged();
+            StatusText = $"管线 [{row.Id}] 已人工选定处置方案 [{caseId}]，进入【待复核】";
+        }
+
+        /// <summary>
+        /// 单条或批量执行已处于【待复核 (ToRecheck)】状态的动态维护方案（含 CASE-07 / CASE-08 二次确认拦截与双库同步 Undo/Redo）。
+        /// </summary>
+        public IReadOnlyList<MaintenanceExecutionReceipt> ExecuteSelectedMaintenanceCases(AcadDb.Database explicitPlanDb = null)
+        {
+            var execRows = GetExecutableMaintenanceRows();
+            if (execRows.Count == 0)
+            {
+                StatusText = "当前未选中可执行的【待复核】动态维护记录";
+                return Array.Empty<MaintenanceExecutionReceipt>();
+            }
+
+            var planDb = explicitPlanDb ?? _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            if (planDb == null)
+            {
+                StatusText = "当前无活动主图数据库，无法执行动态维护方案";
+                return Array.Empty<MaintenanceExecutionReceipt>();
+            }
+
+            // 检查是否包含需二次确认的高风险转层操作（CASE-07 旧 B 转待补测 / CASE-08 旧 B 转删除标记）
+            var secondaryConfirmRows = execRows
+                .Where(r => (r.SourceIssue.RulePayload as MaintenanceIssuePayload)?.ResolveSelectedCandidate()?.RequiresSecondaryConfirmation == true)
+                .ToList();
+
+            if (secondaryConfirmRows.Count > 0)
+            {
+                var previews = secondaryConfirmRows
+                    .Take(5)
+                    .Select(r =>
+                    {
+                        var mp = (MaintenanceIssuePayload)r.SourceIssue.RulePayload;
+                        var cand = mp.ResolveSelectedCandidate();
+                        return $"• 管线 A[{r.Id}] -> {cand.CaseId}：{cand.CaseTitle}（上版 B[{mp.MatchContext?.MatchedB?.Handle}]）";
+                    });
+
+                string confirmTitle = "动态维护上版管线转层二次确认";
+                string confirmMsg =
+                    $"[Title]即将执行 {secondaryConfirmRows.Count} 项涉及上版数据(B.dwg)转待补测或删除标记的操作\n" +
+                    $"{string.Join("\n", previews)}\n" +
+                    "[Hint]上版管线不会物理删除，将转入待补测或已入库管线删除图层并支持 Ctrl+Z 同步撤销。是否确认继续？";
+
+                bool confirmed = true;
+                if (CustomMaintenanceConfirmationLauncher != null)
+                {
+                    confirmed = CustomMaintenanceConfirmationLauncher(confirmTitle, confirmMsg);
+                }
+                else if (!ConfigManager.IsHeadlessOrSuppressedUi)
+                {
+                    confirmed = CadDialogService.ShowConfirmation(confirmMsg, confirmTitle, MessageBoxType.Warning);
+                }
+
+                if (!confirmed)
+                {
+                    StatusText = "已取消动态维护方案执行";
+                    return Array.Empty<MaintenanceExecutionReceipt>();
+                }
+            }
+
+            var session = DocumentSessionManager.GetOrCreateSession(planDb);
+            var issueList = execRows.Select(r => r.SourceIssue).ToList();
+            var rowByIssueId = execRows.ToDictionary(r => r.SourceIssue.IssueId, r => r, StringComparer.OrdinalIgnoreCase);
+
+            ClearCadSelection();
+
+            var op = new ExecuteMaintenanceCaseOperation(
+                planDb,
+                issueList,
+                session?.MaintenanceExecutor ?? new CadMaintenanceExecutor(),
+                explicitPreviousDb: ExplicitPreviousDatabaseForMaintenance,
+                roleRegistry: session?.MaintenanceRoleRegistry,
+                onBatchCompleted: (affectedIssues, isUndo) =>
+                {
+                    foreach (CheckIssueItem item in issueList)
+                    {
+                        if (item != null && rowByIssueId.TryGetValue(item.IssueId, out PipeRowVm rowVm))
+                        {
+                            PipeRowVm live = ResolveLiveRow(rowVm, item) ?? rowVm;
+                            live.ApplyFromIssue(item);
+                        }
+                    }
+
+                    if (affectedIssues != null)
+                    {
+                        PaletteRefreshManager.SuppressIds(affectedIssues.Select(i => i.TargetObjectId).Where(id => !id.IsNull));
+                    }
+                    GraphicManager.ClearAuxiliaryGraphics();
+                    UpdateTreeCounts();
+                    RefreshFilter();
+                    NotifyUndoRedoStateChanged();
+                },
+                onReceiptProduced: (issue, receipt) =>
+                {
+                    if (session != null && receipt != null)
+                    {
+                        if (receipt.Succeeded && !receipt.SkippedAsAlreadyExecuted)
+                        {
+                            session.ExecutedMaintenanceReceipts.Add(receipt);
+                        }
+                        session.MaintenanceAuditLogger.LogExecution(issue, receipt);
+                    }
+                });
+
+            _lastUndoRedoTimestampUtc = DateTime.UtcNow;
+            ActiveUndoRedoManager.ExecuteOperation(op);
+            NotifyUndoRedoStateChanged();
+
+            int okCount = op.LastReceipts.Count(r => r.Succeeded);
+            int failCount = op.LastReceipts.Count - okCount;
+            if (failCount == 0)
+            {
+                StatusText = okCount == 1
+                    ? $"已执行管线 [{execRows[0].Id}] 维护方案并同步更新 A/B 图纸（已归档至【已修复】）"
+                    : $"已批量执行 {okCount} 条动态维护方案并同步更新 A/B 图纸";
+            }
+            else
+            {
+                var firstErr = op.LastReceipts.FirstOrDefault(r => !r.Succeeded);
+                StatusText = $"执行完成：成功 {okCount} 条，拦截 {failCount} 条（{firstErr?.Message}）";
+            }
+
+            return op.LastReceipts;
+        }
+
+        /// <summary>
+        /// 执行当前会话的动态维护六项成果质量与四类结果图层长度守恒核验（E007）。
+        /// </summary>
+        public MaintenanceQualityReport ExecuteVerifyMaintenanceQuality(AcadDb.Database explicitPlanDb = null)
+        {
+            var planDb = explicitPlanDb ?? _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            if (planDb == null)
+            {
+                StatusText = "当前无活动主图数据库，无法执行成果质量核验";
+                return null;
+            }
+
+            var session = DocumentSessionManager.GetOrCreateSession(planDb);
+            string prevPath = session?.DatasetContext?.PreviousDataSource?.FilePath;
+            var checker = new MaintenanceQualityChecker();
+            MaintenanceQualityReport report = checker.VerifyOutcomes(
+                planDb,
+                session?.InitialPlanLengthsByHandle,
+                session?.ExecutedMaintenanceReceipts,
+                prevPath,
+                ExplicitPreviousDatabaseForMaintenance);
+
+            if (session != null)
+            {
+                session.LastMaintenanceQualityReport = report;
+            }
+
+            StatusText = report.SummaryMessage;
+            if (!ConfigManager.IsHeadlessOrSuppressedUi)
+            {
+                CadDialogService.ShowMessage(
+                    $"[Title]{(report.IsAllPassed ? "年度动态维护成果质量与长度守恒核验通过" : "成果质量核验检出异常")}\n[Info]{report.SummaryMessage}",
+                    "动态维护成果质量核验",
+                    report.IsAllPassed ? MessageBoxType.Info : MessageBoxType.Warning);
+            }
+
+            return report;
+        }
+
+        /// <summary>
+        /// 一键卸载主图中的动态维护参考底图（REF_上版数据、REF_勘测数据），完成独立双图成果归档。
+        /// </summary>
+        public int ExecuteDetachMaintenanceXrefs(AcadDb.Database explicitPlanDb = null)
+        {
+            var planDb = explicitPlanDb ?? _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            if (planDb == null)
+            {
+                StatusText = "当前无活动主图数据库，无法卸载外部参照";
+                return 0;
+            }
+
+            var xrefMgr = new WorkbenchXrefManager();
+            int count = xrefMgr.DetachReferenceXrefs(planDb);
+            StatusText = count > 0
+                ? $"已成功卸载 {count} 个动态维护外部参照底图，当前主图已恢复独立纯净成果状态"
+                : "当前主图中无已挂载的动态维护外部参照";
+            return count;
         }
 
         /// <summary>

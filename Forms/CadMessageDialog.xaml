@@ -220,23 +220,31 @@
         </StackPanel>
       </Grid>
 
-      <!-- 3. 底部操作栏 -->
+      <!-- 3. 底部操作栏（纯文字按钮“确定”/“取消”，不带打勾叉号图标，遵循 dev-workflow-preferences 规范） -->
       <Border x:Name="FooterBar"
               Grid.Row="2"
               Background="{DynamicResource Brush.Dialog.FooterBackground}"
               BorderBrush="{DynamicResource Brush.Dialog.FooterBorder}"
               BorderThickness="0,1,0,0"
               Padding="16,0">
-        <Button x:Name="btnOk"
-                Content="确定"
-                IsDefault="True"
-                IsCancel="True"
-                Width="86"
-                Height="26"
-                HorizontalAlignment="Right"
-                VerticalAlignment="Center"
-                Click="Ok_Click"
-                Style="{StaticResource CadDialogPrimaryButtonStyle}"/>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+          <Button x:Name="btnOk"
+                  Content="确定"
+                  IsDefault="True"
+                  Width="86"
+                  Height="26"
+                  Click="Ok_Click"
+                  Style="{StaticResource CadDialogPrimaryButtonStyle}"/>
+          <Button x:Name="btnCancel"
+                  Content="取消"
+                  IsCancel="True"
+                  Width="86"
+                  Height="26"
+                  Margin="8,0,0,0"
+                  Visibility="Collapsed"
+                  Click="Cancel_Click"
+                  Style="{StaticResource CadDialogPrimaryButtonStyle}"/>
+        </StackPanel>
       </Border>
     </Grid>
   </Border>
