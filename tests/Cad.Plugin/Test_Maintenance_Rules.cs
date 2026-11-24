@@ -14,8 +14,8 @@ using process_pipeline.Models;
 namespace Cad.Plugin
 {
     /// <summary>
-    /// 阶段八 Commit 8.3 无 UI 命令行自动化测试：
-    /// 验证零 CAD 依赖纯领域模型、四态映射以及“规划 vs 勘测”业务规则族（CASE-01 / 02 / 03 / 09）与异常阻断（T01, T02, T03, T09, T11, T13, T16）。
+    /// 阶段八 Commit 8.3 &amp; 8.4 无 UI 命令行自动化测试：
+    /// 验证零 CAD 依赖纯领域模型、四态映射、九大业务规则（CASE-01 ~ CASE-09）、规则交叉冲突裁决器与异常阻断（T01~T13, T16）。
     /// </summary>
     public class Test_Maintenance_Rules : CadCommandBase
     {
@@ -24,7 +24,7 @@ namespace Cad.Plugin
         [CommandMethod("test_maint_rules")]
         public override void Execute()
         {
-            Logger.Info("========== 开始执行 [test_maint_rules] 动态维护纯领域规则引擎自动化测试 (Commit 8.3) ==========");
+            Logger.Info("========== 开始执行 [test_maint_rules] 动态维护纯领域规则引擎自动化测试 (Commit 8.3 & 8.4) ==========");
 
             int passed = 0;
             int failed = 0;
@@ -71,7 +71,8 @@ namespace Cad.Plugin
                     !r1.PrimaryRecommendation.Actions.Any(a => a.Kind == MaintenanceActionKind.CreatePlanAAttributeBlock);
                 AssertTrue(t01Pass, "[T01 / CASE-01] A现状400 + C400 + B400 -> 推荐 CASE-01(待复核)，A入已核实无调整，不建A块，B.SJLY='1'");
 
-                // C=500 (> A=400) 且存在不一致的 B=600：验证仅提示 B/A 冲突，绝不覆盖 B
+                // C=500 (> A=400) 且存在不一致的 B=600（dA < dB && dC != dA）：
+                // 验证三方冲突拦截为 E005，且候选 CASE-01 仅移动 A 并提示 B/A 冲突，绝不覆盖 B
                 var ctxGreaterWithDiffB = BuildContext(
                     MakePlanA("A01_2", PlanPipeCategory.Existing, "d400"),
                     MakePrevB("B01_DIFF", "600"),
@@ -80,12 +81,15 @@ namespace Cad.Plugin
                     MatchConfirmationMode.ConfirmedSpecificTarget);
 
                 RuleEvaluationResult r1DiffB = engine.Evaluate(ctxGreaterWithDiffB);
+                ReviewCaseCandidate c01Cand = r1DiffB.Candidates.FirstOrDefault(c => c.CaseId == "CASE-01");
                 bool diffBSafe =
-                    r1DiffB.PrimaryRecommendation?.CaseId == "CASE-01" &&
-                    r1DiffB.PrimaryRecommendation.Actions.Count == 1 &&
-                    !r1DiffB.PrimaryRecommendation.Actions.Any(a => a.TargetRole == PipeSourceRole.PreviousB) &&
-                    r1DiffB.PrimaryRecommendation.Warnings.Any(w => w.Contains("B/A 冲突"));
-                AssertTrue(diffBSafe, "[CASE-01 边界] A现状400 < C500 但 B=600 不一致时，仅移动 A 并提示 B/A 冲突，严禁覆盖 B");
+                    r1DiffB.RecommendedStatus == IssueReviewStatus.Pending &&
+                    r1DiffB.ErrorCode == "E005" &&
+                    c01Cand != null &&
+                    c01Cand.Actions.Count == 1 &&
+                    !c01Cand.Actions.Any(a => a.TargetRole == PipeSourceRole.PreviousB) &&
+                    c01Cand.Warnings.Any(w => w.Contains("B/A 冲突"));
+                AssertTrue(diffBSafe, "[CASE-01 边界] A现状400 < C500 且 B=600 不一致时，拦截为 E005 且候选 CASE-01 仅移动 A、提示 B/A 冲突、严禁覆盖 B");
             }
 
             // =========================================================================
@@ -163,8 +167,8 @@ namespace Cad.Plugin
             {
                 var ctx09 = BuildContext(
                     MakePlanA("A09", PlanPipeCategory.PlanExpand, "d400"),
-                    MakePrevB("B09", "400"),
-                    MatchConfirmationMode.ConfirmedSpecificTarget,
+                    null,
+                    MatchConfirmationMode.ConfirmedNoneExists,
                     MakeSurveyC("C09", "500"),
                     MatchConfirmationMode.ConfirmedSpecificTarget);
 
@@ -177,7 +181,172 @@ namespace Cad.Plugin
                     r9.PrimaryRecommendation.Actions.Count == 1 &&
                     r9.PrimaryRecommendation.Actions[0].Kind == MaintenanceActionKind.MarkPlanAImplemented &&
                     !r9.PrimaryRecommendation.Actions.Any(a => a.TargetRole == PipeSourceRole.PreviousB);
-                AssertTrue(t09Pass, "[T09 / CASE-09] A规划改建400 <= C500 -> A入 '0污水-规划已实施'，不新建属性块，B仅提示检查不自动删除，C不变");
+                AssertTrue(t09Pass, "[T09 / CASE-09] A规划改建400 <= C500 -> A入 '0污水-规划已实施'，不新建属性块，C不变");
+            }
+
+            // =========================================================================
+            // 5. 验证 T04 ~ T08：规划 vs 上版及三方联合规则族（Commit 8.4）
+            // =========================================================================
+            Logger.Info("--- 验证 [T04 ~ T08]：CASE-04 ~ CASE-08 上版对比与三方联合规则族 ---");
+            {
+                // T04 / CASE-04: A=500, B=500, C未匹配 -> 无调整，B.WIDTH=500 不变，B.SJLY='1'
+                var ctx04 = BuildContext(
+                    MakePlanA("A04", PlanPipeCategory.PlanNew, "DN500"),
+                    MakePrevB("B04", "500"),
+                    MatchConfirmationMode.ConfirmedSpecificTarget,
+                    null,
+                    MatchConfirmationMode.UnconfirmedAutoNone);
+                RuleEvaluationResult r4 = engine.Evaluate(ctx04);
+                var actUpdB04 = r4.PrimaryRecommendation?.Actions.FirstOrDefault(a => a.Kind == MaintenanceActionKind.UpdatePreviousBAttributeBlock);
+                bool t04Pass =
+                    r4.RecommendedStatus == IssueReviewStatus.ToRecheck &&
+                    r4.PrimaryRecommendation?.CaseId == "CASE-04" &&
+                    r4.PrimaryRecommendation.TargetPlanLayer == "0污水-已核实无调整" &&
+                    actUpdB04 != null &&
+                    actUpdB04.AttributeUpdates["WIDTH"] == "500" &&
+                    actUpdB04.AttributeUpdates["SJLY"] == "1";
+                AssertTrue(t04Pass, "[T04 / CASE-04] A500 == B500 -> A入已核实无调整，B.WIDTH='500'不变，B.SJLY='1'");
+
+                // T05 / CASE-05: A规划新建500，B无(未确认时拦截 E002，人工确认无对应B/C后命中 CASE-05)
+                var ctx05Unconfirmed = BuildContext(
+                    MakePlanA("A05", PlanPipeCategory.PlanNew, "DN500"),
+                    null,
+                    MatchConfirmationMode.UnconfirmedAutoNone,
+                    null,
+                    MatchConfirmationMode.UnconfirmedAutoNone);
+                RuleEvaluationResult r5Gate = engine.Evaluate(ctx05Unconfirmed);
+                AssertTrue(
+                    r5Gate.RecommendedStatus == IssueReviewStatus.Pending &&
+                    r5Gate.ErrorCode == "E002" &&
+                    !r5Gate.IsReadyForConfirmation &&
+                    r5Gate.Candidates.Any(c => c.CaseId == "CASE-05"),
+                    "[CASE-05 门禁] 算法未搜到 B/C 但尚未人工确认‘无对应 B/C’时，挂起为 Pending(E002) 禁止静默新增");
+
+                var ctx05Confirmed = BuildContext(
+                    MakePlanA("A05", PlanPipeCategory.PlanNew, "DN500"),
+                    null,
+                    MatchConfirmationMode.ConfirmedNoneExists,
+                    null,
+                    MatchConfirmationMode.ConfirmedNoneExists);
+                RuleEvaluationResult r5 = engine.Evaluate(ctx05Confirmed);
+                var actNewA05 = r5.PrimaryRecommendation?.Actions.FirstOrDefault(a => a.Kind == MaintenanceActionKind.CreatePlanAAttributeBlock);
+                bool t05Pass =
+                    r5.RecommendedStatus == IssueReviewStatus.ToRecheck &&
+                    r5.PrimaryRecommendation?.CaseId == "CASE-05" &&
+                    r5.PrimaryRecommendation.TargetPlanLayer == "0污水-已核实需新增" &&
+                    actNewA05 != null &&
+                    actNewA05.AttributeUpdates["GHZT"] == "规划新建" &&
+                    actNewA05.AttributeUpdates["WIDTH"] == "500" &&
+                    actNewA05.AttributeUpdates["SJLY"] == "3";
+                AssertTrue(t05Pass, "[T05 / CASE-05] 人工确认 B无、C无后 -> A入已核实需新增，新块 GHZT='规划新建'/WIDTH='500'/SJLY='3'");
+
+                // T06 / CASE-06: A=500, B=300, C无 -> 有调整，B.WIDTH 300->500, B.SJLY='2'
+                var ctx06 = BuildContext(
+                    MakePlanA("A06", PlanPipeCategory.PlanNew, "DN500"),
+                    MakePrevB("B06", "300"),
+                    MatchConfirmationMode.ConfirmedSpecificTarget,
+                    null,
+                    MatchConfirmationMode.ConfirmedNoneExists);
+                RuleEvaluationResult r6 = engine.Evaluate(ctx06);
+                var actUpdB06 = r6.PrimaryRecommendation?.Actions.FirstOrDefault(a => a.Kind == MaintenanceActionKind.UpdatePreviousBAttributeBlock);
+                bool t06Pass =
+                    r6.RecommendedStatus == IssueReviewStatus.ToRecheck &&
+                    r6.PrimaryRecommendation?.CaseId == "CASE-06" &&
+                    r6.PrimaryRecommendation.TargetPlanLayer == "0污水-已核实有调整" &&
+                    actUpdB06 != null &&
+                    actUpdB06.AttributeUpdates["WIDTH"] == "500" &&
+                    actUpdB06.AttributeUpdates["_OLD_WIDTH"] == "300" &&
+                    actUpdB06.AttributeUpdates["SJLY"] == "2";
+                AssertTrue(t06Pass, "[T06 / CASE-06] A500 > B300 -> A入已核实有调整，更新原 B 块 WIDTH: 300->500, SJLY='2'");
+
+                // T07 / CASE-07: A=700, B=1000, 确认 C无 -> A有调整(保留700)，旧B及块->待补测层(保留原WIDTH=1000)
+                var ctx07 = BuildContext(
+                    MakePlanA("A07", PlanPipeCategory.PlanExpand, "d700"),
+                    MakePrevB("B07", "1000"),
+                    MatchConfirmationMode.ConfirmedSpecificTarget,
+                    null,
+                    MatchConfirmationMode.ConfirmedNoneExists);
+                RuleEvaluationResult r7 = engine.Evaluate(ctx07);
+                var actPendB07 = r7.PrimaryRecommendation?.Actions.FirstOrDefault(a => a.Kind == MaintenanceActionKind.MovePreviousBToPendingSurvey);
+                var actNewA07 = r7.PrimaryRecommendation?.Actions.FirstOrDefault(a => a.Kind == MaintenanceActionKind.CreatePlanAAttributeBlock);
+                bool t07Pass =
+                    r7.RecommendedStatus == IssueReviewStatus.ToRecheck &&
+                    r7.PrimaryRecommendation?.CaseId == "CASE-07" &&
+                    r7.PrimaryRecommendation.RequiresSecondaryConfirmation &&
+                    r7.PrimaryRecommendation.TargetPlanLayer == "0污水-已核实有调整" &&
+                    actNewA07 != null && actNewA07.AttributeUpdates["WIDTH"] == "700" && actNewA07.AttributeUpdates["SJLY"] == "2" &&
+                    actPendB07 != null && actPendB07.TargetLayer == "0污水-待补测现状管" && actPendB07.AttributeUpdates["_PRESERVE_WIDTH"] == "1000";
+                AssertTrue(t07Pass, "[T07 / CASE-07] A700 < B1000 且确认无C -> A入已核实有调整(WIDTH=700/SJLY=2)，旧B转待补测现状管(保留旧WIDTH=1000)");
+
+                // T08 / CASE-08: A=700, B=1000, C=700 -> A需新增(新块WIDTH=700/SJLY=3)，旧B及块->0污水-已入库管线删除（需二次确认）
+                var ctx08 = BuildContext(
+                    MakePlanA("A08", PlanPipeCategory.PlanExpand, "d700"),
+                    MakePrevB("B08", "1000"),
+                    MatchConfirmationMode.ConfirmedSpecificTarget,
+                    MakeSurveyC("C08", "700"),
+                    MatchConfirmationMode.ConfirmedSpecificTarget);
+                RuleEvaluationResult r8 = engine.Evaluate(ctx08);
+                var actDelB08 = r8.PrimaryRecommendation?.Actions.FirstOrDefault(a => a.Kind == MaintenanceActionKind.MovePreviousBToDeletedMark);
+                var actNewA08 = r8.PrimaryRecommendation?.Actions.FirstOrDefault(a => a.Kind == MaintenanceActionKind.CreatePlanAAttributeBlock);
+                bool t08Pass =
+                    r8.RecommendedStatus == IssueReviewStatus.ToRecheck &&
+                    r8.PrimaryRecommendation?.CaseId == "CASE-08" &&
+                    r8.PrimaryRecommendation.RequiresSecondaryConfirmation &&
+                    r8.PrimaryRecommendation.TargetPlanLayer == "0污水-已核实需新增" &&
+                    actNewA08 != null && actNewA08.AttributeUpdates["WIDTH"] == "700" && actNewA08.AttributeUpdates["SJLY"] == "3" &&
+                    actDelB08 != null && actDelB08.TargetLayer == "0污水-已入库管线删除";
+                AssertTrue(t08Pass, "[T08 / CASE-08] A700 < B1000 且 A==C(700) -> 旧B及块转‘0污水-已入库管线删除’，A入已核实需新增并建新块(WIDTH=700/SJLY=3)");
+            }
+
+            // =========================================================================
+            // 6. 验证 T10(E005 三方冲突 / 规则交叉) 与 T12(E002 一对多匹配拦截)
+            // =========================================================================
+            Logger.Info("--- 验证 [T10 / E005] 规则冲突拦截与 [T12 / E002] 一对多候选拦截 ---");
+            {
+                // T10: A=700, B=1000, C=800 (A<B 且 C!=A) -> 待核查 Pending，出 E005，禁止执行
+                var ctx10 = BuildContext(
+                    MakePlanA("A10", PlanPipeCategory.PlanExpand, "d700"),
+                    MakePrevB("B10", "1000"),
+                    MatchConfirmationMode.ConfirmedSpecificTarget,
+                    MakeSurveyC("C10", "800"),
+                    MatchConfirmationMode.ConfirmedSpecificTarget);
+                RuleEvaluationResult r10 = engine.Evaluate(ctx10);
+                AssertTrue(
+                    r10.RecommendedStatus == IssueReviewStatus.Pending &&
+                    r10.ErrorCode == "E005" &&
+                    !r10.IsReadyForConfirmation,
+                    "[T10 / E005] A700, B1000, C800 (A<B 且 C!=A) -> 准确拦截为待核查(Pending)并输出 E005，禁止自动执行");
+
+                // 规则交叉: A=规划改建400, B=400(命中CASE-04 无调整), C=500(命中CASE-09 规划已实施) -> E005 并保留两条冲突候选供人工选定
+                var ctxCross = BuildContext(
+                    MakePlanA("A_CROSS", PlanPipeCategory.PlanExpand, "d400"),
+                    MakePrevB("B_CROSS", "400"),
+                    MatchConfirmationMode.ConfirmedSpecificTarget,
+                    MakeSurveyC("C_CROSS", "500"),
+                    MatchConfirmationMode.ConfirmedSpecificTarget);
+                RuleEvaluationResult rCross = engine.Evaluate(ctxCross);
+                AssertTrue(
+                    rCross.RecommendedStatus == IssueReviewStatus.Pending &&
+                    rCross.ErrorCode == "E005" &&
+                    rCross.Candidates.Count == 2 &&
+                    rCross.Candidates.Any(c => c.CaseId == "CASE-04") &&
+                    rCross.Candidates.Any(c => c.CaseId == "CASE-09"),
+                    "[E005 规则交叉] A规划改建400 + B400 + C500 同时命中 CASE-04 与 CASE-09 时，输出 E005 并保留全部候选供人工唯一选定");
+
+                // T12: A=500 匹配 2 条候选 B -> 待核查 Pending，出 E002
+                var ctx12 = new RouteMatchContext
+                {
+                    PlanA = MakePlanA("A12", PlanPipeCategory.PlanNew, "DN500"),
+                    MatchModeB = MatchConfirmationMode.AmbiguousMultipleCandidates,
+                    CandidatesB = new List<PipeFeature> { MakePrevB("B12_1", "300"), MakePrevB("B12_2", "500") },
+                    MatchModeC = MatchConfirmationMode.UnconfirmedAutoNone
+                };
+                RuleEvaluationResult r12 = engine.Evaluate(ctx12);
+                AssertTrue(
+                    r12.RecommendedStatus == IssueReviewStatus.Pending &&
+                    r12.ErrorCode == "E002" &&
+                    !r12.IsReadyForConfirmation,
+                    "[T12 / E002] A500 匹配 2 条候选 B 时输出 E002 并挂起为 Pending，要求人工指定唯一有效对象");
             }
 
             // =========================================================================

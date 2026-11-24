@@ -47,6 +47,11 @@ namespace process_pipeline.Core.Maintenance.Rules
                 new Case01Rule(),
                 new Case02Rule(),
                 new Case03Rule(),
+                new Case04Rule(),
+                new Case05Rule(),
+                new Case06Rule(),
+                new Case07Rule(),
+                new Case08Rule(),
                 new Case09Rule()
             };
         }
@@ -171,43 +176,25 @@ namespace process_pipeline.Core.Maintenance.Rules
                 }
             }
 
-            // 6. 特殊人工核查分支：A 为“规划新建”且已确认 C 但 dA > dC（文档 CASE-03 核查重点：提示未实施或未完全实施，不自动写成改建）
-            if (matchedCandidates.Count == 0 &&
-                a.PlanCategory == PlanPipeCategory.PlanNew &&
-                context.HasResolvedSingleC && context.MatchedC != null &&
-                DiameterNormalizer.Compare(a.Diameter, context.MatchedC.Diameter, _settings.DiameterToleranceMm) == DiameterCompareOutcome.Greater)
+            // 6. 交由 RuleConflictDetector 执行未确认“无对应B/C”门禁（E002）、三方特化归并（CASE-08）及规则交叉冲突裁决（E005 / T10）
+            ConflictResolutionOutcome resolution = RuleConflictDetector.Analyze(
+                context,
+                matchedCandidates,
+                _settings,
+                profile);
+
+            if (resolution.HasBlockingGate || resolution.UniqueWinner == null)
             {
                 return BuildPendingIssue(
                     context,
-                    ErrorRuleConflictOrUncovered,
-                    $"[{ErrorRuleConflictOrUncovered}] 规划新建管 A[{a.Handle}]({a.Diameter.FormatDisplayText()}) > 同路由勘测 C[{context.MatchedC.Handle}]({context.MatchedC.Diameter.FormatDisplayText()})：规划未实施或未完全实施",
-                    "系统不自动将其改写为规划改建；请人工核实该新建管与现状勘测管关系，手工选择是否按需新增入库");
+                    resolution.ErrorCode,
+                    resolution.ObjectiveReason,
+                    resolution.HelpSolution,
+                    resolution.EffectiveCandidates);
             }
 
-            // 7. 未命中任何规则或存在多规则互斥冲突
-            if (matchedCandidates.Count == 0)
-            {
-                string summaryFact = FormatFactSummary(context);
-                return BuildPendingIssue(
-                    context,
-                    ErrorRuleConflictOrUncovered,
-                    $"[{ErrorRuleConflictOrUncovered}] {summaryFact}，未命中自动推荐规则或需人工确认无对应对象",
-                    "点击行查看三方对比详情，确认同路由对应关系或人工指定最终处置方案");
-            }
-
-            if (matchedCandidates.Count > 1 && AreCandidatesConflicting(matchedCandidates))
-            {
-                string caseList = string.Join(" / ", matchedCandidates.Select(c => c.CaseId));
-                return BuildPendingIssue(
-                    context,
-                    ErrorRuleConflictOrUncovered,
-                    $"[{ErrorRuleConflictOrUncovered} 规则交叉] {FormatFactSummary(context)} 同时触发 [{caseList}]",
-                    "点击行对比各候选方案变更预览，在右键菜单中人工唯一选定最终执行的 CASE 方案",
-                    matchedCandidates);
-            }
-
-            // 8. 唯一命中无冲突推荐方案 -> 归入【待复核 (ToRecheck)】等待人工一键确认执行
-            ReviewCaseCandidate primary = matchedCandidates[0];
+            // 7. 唯一命中无冲突推荐方案 -> 归入【待复核 (ToRecheck)】等待人工一键确认执行
+            ReviewCaseCandidate primary = resolution.UniqueWinner;
             string warnSuffix = primary.Warnings.Count > 0
                 ? $"（注意：{string.Join("；", primary.Warnings)}）"
                 : string.Empty;
@@ -224,7 +211,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                 RecommendedStatus = IssueReviewStatus.ToRecheck,
                 ErrorCode = string.Empty,
                 PrimaryRecommendation = primary,
-                Candidates = matchedCandidates,
+                Candidates = resolution.EffectiveCandidates,
                 ObjectiveDescription = $"[{primary.CaseId} 推荐->{primary.PlanResultCategory}] {FormatFactSummary(context)}{warnSuffix}",
                 HelpSolution = $"推荐执行 {primary.FormatActionPreview()}；点击行可查看三方高亮对比，{confirmNote}"
             };
