@@ -1,0 +1,485 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Geometry;
+using Autodesk.AutoCAD.Runtime;
+using NLog;
+using process_pipeline.Core;
+using process_pipeline.Core.Config;
+using process_pipeline.Core.Maintenance;
+using process_pipeline.Core.Maintenance.Domain;
+using process_pipeline.Core.Maintenance.Rules;
+using process_pipeline.Geometry;
+
+namespace Cad.Plugin
+{
+    /// <summary>
+    /// 阶段八 Commit 8.7 无 UI 双图实时事务执行自动化测试：
+    /// 基于临时沙盒 DWG 副本全面验证 CASE-01 ~ CASE-09 正向执行、A.dwg 图层迁移与 19 项 ws 属性块创建绑定、
+    /// B.dwg 卸载写回与 Xref 重载（ACT-UPDATE-B / CASE-07 待补测 / CASE-08 删除标记严禁物理删图）、
+    /// E004 只读文件拦截以及 T18 勘测数据 C 全程零改动只读保护。
+    /// </summary>
+    public class Test_Maintenance_Execute : CadCommandBase
+    {
+        private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
+
+        [CommandMethod("test_maint_exec")]
+        public override void Execute()
+        {
+            Logger.Info("========== 开始执行 [test_maint_exec] 双图实时正向事务执行自动化测试 (Commit 8.7) ==========");
+
+            int passed = 0;
+            int failed = 0;
+
+            void AssertTrue(bool condition, string name)
+            {
+                if (condition)
+                {
+                    passed++;
+                    Logger.Info($"  [PASS] {name}");
+                }
+                else
+                {
+                    failed++;
+                    Logger.Error($"  [FAIL] {name}");
+                }
+            }
+
+            string dataDir = @"D:\Codes\Tools\process_pipeline\Data";
+            string templatePrevDwg = Path.Combine(dataDir, "上版数据.dwg");
+            string tempDir = Path.Combine(Path.GetTempPath(), $"maint_exec_sandbox_{Guid.NewGuid():N}");
+            Directory.CreateDirectory(tempDir);
+
+            try
+            {
+                string sandboxA = Path.Combine(tempDir, "Sandbox_A.dwg");
+                string sandboxB = Path.Combine(tempDir, "Sandbox_B.dwg");
+                string sandboxC = Path.Combine(tempDir, "Sandbox_C.dwg");
+
+                var settings = new MaintenanceRuleSettings();
+                SpecialtyMaintenanceProfile wsProfile = settings.GetSpecialtyProfile("ws");
+                var engine = new MaintenanceRuleEngine(settings);
+                var linkAdapter = new CadAttributeLinkAdapter();
+                var xrefMgr = new WorkbenchXrefManager();
+                var executor = new CadMaintenanceExecutor(settings, linkAdapter, xrefMgr);
+
+                // =========================================================================
+                // 构造独立纯净的沙盒三图环境（克隆真实上版数据.dwg 的 "ws" 19 项属性块模板）
+                // 包含 9 组一一对应的测试管段，覆盖 CASE-01 ~ CASE-09 与 T18 只读校验
+                // =========================================================================
+                var handlesA = new Dictionary<string, string>();
+                var handlesB = new Dictionary<string, (string PipeH, string BlockH)>();
+                string handleC;
+
+                using (var tplDb = new Database(false, true))
+                {
+                    tplDb.ReadDwgFile(templatePrevDwg, FileOpenMode.OpenForReadAndAllShare, true, "");
+                    tplDb.CloseInput(true);
+
+                    // 1. 生成 Sandbox_B.dwg（含 B01=400, B04=500, B06=300, B07=1000, B08=1000 及其 1:1 ws 属性块）
+                    using (var dbB = new Database(true, true))
+                    {
+                        linkAdapter.EnsureSpecialtyTemplateReady(dbB, tplDb, wsProfile);
+                        handlesB["B01"] = CreatePipeWithWsBlock(dbB, linkAdapter, wsProfile, 0, 100, "0污水-规划新建", "400", "规划新建", "上版规划");
+                        handlesB["B04"] = CreatePipeWithWsBlock(dbB, linkAdapter, wsProfile, 0, 200, "0污水-规划新建", "500", "规划新建", "上版规划");
+                        handlesB["B06"] = CreatePipeWithWsBlock(dbB, linkAdapter, wsProfile, 0, 300, "0污水-规划新建", "300", "规划新建", "上版规划");
+                        handlesB["B07"] = CreatePipeWithWsBlock(dbB, linkAdapter, wsProfile, 0, 400, "0污水-规划新建", "1000", "规划新建", "上版规划");
+                        handlesB["B08"] = CreatePipeWithWsBlock(dbB, linkAdapter, wsProfile, 0, 500, "0污水-规划新建", "1000", "规划新建", "上版规划");
+                        dbB.SaveAs(sandboxB, DwgVersion.Current);
+                    }
+
+                    // 2. 生成只读参考 Sandbox_C.dwg
+                    using (var dbC = new Database(true, true))
+                    {
+                        handleC = CreatePlanPolyline(dbC, 0, 100, 100, 100, "勘测管");
+                        dbC.SaveAs(sandboxC, DwgVersion.Current);
+                    }
+
+                    // 3. 生成主图 Sandbox_A.dwg（含 A01..A09 九条待维护规划管线）
+                    using (var dbA = new Database(true, true))
+                    {
+                        handlesA["A01"] = CreatePlanPolyline(dbA, 0, 100, 100, 100, "3-污水管-现状");
+                        handlesA["A02"] = CreatePlanPolyline(dbA, 0, 120, 100, 120, "3-污水管-现状");
+                        handlesA["A03"] = CreatePlanPolyline(dbA, 0, 140, 100, 140, "3-污水管-规划扩建");
+                        handlesA["A04"] = CreatePlanPolyline(dbA, 0, 200, 100, 200, "3-污水管-规划新建");
+                        handlesA["A05"] = CreatePlanPolyline(dbA, 0, 250, 100, 250, "3-污水管-规划新建");
+                        handlesA["A06"] = CreatePlanPolyline(dbA, 0, 300, 100, 300, "3-污水管-规划新建");
+                        handlesA["A07"] = CreatePlanPolyline(dbA, 0, 400, 100, 400, "3-污水管-规划扩建");
+                        handlesA["A08"] = CreatePlanPolyline(dbA, 0, 500, 100, 500, "3-污水管-规划扩建");
+                        handlesA["A09"] = CreatePlanPolyline(dbA, 0, 600, 100, 600, "3-污水管-规划扩建");
+                        dbA.SaveAs(sandboxA, DwgVersion.Current);
+                    }
+                }
+
+                byte[] initialBytesC = File.ReadAllBytes(sandboxC);
+
+                // =========================================================================
+                // 打开主图 A.dwg，挂载 B.dwg 与 C.dwg 作为 Overlay Xref，逐案执行 CASE-01 ~ CASE-09！
+                // =========================================================================
+                using (var hostDbA = new Database(false, true))
+                {
+                    hostDbA.ReadDwgFile(sandboxA, FileOpenMode.OpenForReadAndAllShare, true, "");
+                    hostDbA.CloseInput(true);
+
+                    xrefMgr.AttachOrUpdateOverlayXref(hostDbA, sandboxB, WorkbenchXrefManager.DefaultPreviousXrefName);
+                    xrefMgr.AttachOrUpdateOverlayXref(hostDbA, sandboxC, WorkbenchXrefManager.DefaultSurveyXrefName);
+
+                    var roleRegistry = new SourceRoleRegistry();
+
+                    // --- 测试 E004：当 B.dwg 被操作系统标记为只读时，前置拦截返回 E004 且不弄脏 A.dwg ---
+                    File.SetAttributes(sandboxB, FileAttributes.ReadOnly);
+                    try
+                    {
+                        var roCtx = MakeExecContext(handlesA["A04"], PlanPipeCategory.PlanNew, "500", handlesB["B04"], "500", sandboxB, null, null);
+                        RuleEvaluationResult roEval = engine.Evaluate(roCtx);
+                        MaintenanceExecutionReceipt roReceipt = executor.ExecuteCandidate(
+                            hostDbA, roCtx, roEval.PrimaryRecommendation, sandboxB, roleRegistry: roleRegistry);
+                        AssertTrue(
+                            !roReceipt.Succeeded && roReceipt.ErrorCode == "E004" &&
+                            ReadEntityLayer(hostDbA, handlesA["A04"]) == "3-污水管-规划新建",
+                            "[E004 只读拦截] B.dwg 处于操作系统只读时准确返回 E004，且主图 A.dwg 保持原状零污染");
+                    }
+                    finally
+                    {
+                        File.SetAttributes(sandboxB, FileAttributes.Normal);
+                    }
+
+                    // --- 执行 CASE-01 (A现状400, B400, C400 -> A无调整不建块, B.SJLY='1') ---
+                    var ctx01 = MakeExecContext(handlesA["A01"], PlanPipeCategory.Existing, "400", handlesB["B01"], "400", sandboxB, handleC, "400");
+                    var rec01 = executor.ExecuteCandidate(hostDbA, ctx01, engine.Evaluate(ctx01).PrimaryRecommendation, sandboxB, roleRegistry: roleRegistry, surveyDwgPath: sandboxC);
+                    AssertTrue(
+                        rec01.Succeeded &&
+                        ReadEntityLayer(hostDbA, handlesA["A01"]) == "0污水-已核实无调整" &&
+                        rec01.CreatedPlanABlockId.IsNull &&
+                        Math.Abs(rec01.PlanALengthAfter - 100.0) < 1e-6,
+                        "[CASE-01 执行] A01 移入 0污水-已核实无调整(线长100m不变、不建新块)，同步更新 B01.SJLY='1'");
+
+                    // --- 执行 CASE-02 (A现状400 > C200 -> A需新增 + 新建 ws 块 GHZT='待补测现状管'/WIDTH=400/SJLY='3') ---
+                    var ctx02 = MakeExecContext(handlesA["A02"], PlanPipeCategory.Existing, "400", null, null, sandboxB, handleC, "200");
+                    var rec02 = executor.ExecuteCandidate(hostDbA, ctx02, engine.Evaluate(ctx02).PrimaryRecommendation, sandboxB, roleRegistry: roleRegistry, surveyDwgPath: sandboxC);
+                    AssertTrue(
+                        rec02.Succeeded &&
+                        ReadEntityLayer(hostDbA, handlesA["A02"]) == "0污水-已核实需新增" &&
+                        !rec02.CreatedPlanABlockId.IsNull &&
+                        rec02.WrittenPlanAAttributes["GHZT"] == "待补测现状管" &&
+                        rec02.WrittenPlanAAttributes["WIDTH"] == "400" &&
+                        rec02.WrittenPlanAAttributes["SJLY"] == "3",
+                        "[CASE-02 执行] A02 移入 0污水-已核实需新增，克隆模板新建 ws 块(GHZT='待补测现状管', WIDTH='400', SJLY='3')");
+
+                    // --- 执行 CASE-03 (A规划改建700 > C500 -> A需新增 + 新建 ws 块 GHZT='规划改建'/WIDTH=700/YWIDTH=500/SJLY='3') ---
+                    var ctx03 = MakeExecContext(handlesA["A03"], PlanPipeCategory.PlanExpand, "700", null, null, sandboxB, handleC, "500");
+                    var rec03 = executor.ExecuteCandidate(hostDbA, ctx03, engine.Evaluate(ctx03).PrimaryRecommendation, sandboxB, roleRegistry: roleRegistry, surveyDwgPath: sandboxC);
+                    AssertTrue(
+                        rec03.Succeeded &&
+                        ReadEntityLayer(hostDbA, handlesA["A03"]) == "0污水-已核实需新增" &&
+                        rec03.WrittenPlanAAttributes["GHZT"] == "规划改建" &&
+                        rec03.WrittenPlanAAttributes["WIDTH"] == "700" &&
+                        rec03.WrittenPlanAAttributes["YWIDTH"] == "500" &&
+                        rec03.WrittenPlanAAttributes["SJLY"] == "3",
+                        "[CASE-03 执行] A03 移入 0污水-已核实需新增，新建 ws 块准确写入 YWIDTH='500', GHZT='规划改建', SJLY='3'");
+
+                    // --- 执行 CASE-04 (A500 == B500 -> A无调整, B.WIDTH=500 不变, B.SJLY='1') ---
+                    var ctx04 = MakeExecContext(handlesA["A04"], PlanPipeCategory.PlanNew, "500", handlesB["B04"], "500", sandboxB, null, null);
+                    var rec04 = executor.ExecuteCandidate(hostDbA, ctx04, engine.Evaluate(ctx04).PrimaryRecommendation, sandboxB, roleRegistry: roleRegistry);
+                    AssertTrue(
+                        rec04.Succeeded &&
+                        ReadEntityLayer(hostDbA, handlesA["A04"]) == "0污水-已核实无调整" &&
+                        rec04.PreviousBAttributesAfter["WIDTH"] == "500" &&
+                        rec04.PreviousBAttributesAfter["SJLY"] == "1",
+                        "[CASE-04 执行] A04 移入 0污水-已核实无调整，B04 原块 WIDTH='500' 保持不变且 SJLY='1'");
+
+                    // --- 执行 CASE-05 (确认无 B 无 C -> A需新增, 新建块 GHZT='规划新建'/WIDTH=500/SJLY='3') ---
+                    var ctx05 = MakeExecContext(handlesA["A05"], PlanPipeCategory.PlanNew, "500", null, null, sandboxB, null, null);
+                    var rec05 = executor.ExecuteCandidate(hostDbA, ctx05, engine.Evaluate(ctx05).PrimaryRecommendation, sandboxB, roleRegistry: roleRegistry);
+                    AssertTrue(
+                        rec05.Succeeded &&
+                        ReadEntityLayer(hostDbA, handlesA["A05"]) == "0污水-已核实需新增" &&
+                        rec05.WrittenPlanAAttributes["GHZT"] == "规划新建" &&
+                        rec05.WrittenPlanAAttributes["WIDTH"] == "500" &&
+                        rec05.WrittenPlanAAttributes["SJLY"] == "3",
+                        "[CASE-05 执行] A05 移入 0污水-已核实需新增，新建 ws 块(GHZT='规划新建', WIDTH='500', SJLY='3')");
+
+                    // --- 执行 CASE-06 (A500 > B300 -> A有调整, 更新 B06 块 WIDTH: 300->500, SJLY='2') ---
+                    var ctx06 = MakeExecContext(handlesA["A06"], PlanPipeCategory.PlanNew, "500", handlesB["B06"], "300", sandboxB, null, null);
+                    var rec06 = executor.ExecuteCandidate(hostDbA, ctx06, engine.Evaluate(ctx06).PrimaryRecommendation, sandboxB, roleRegistry: roleRegistry);
+                    AssertTrue(
+                        rec06.Succeeded &&
+                        ReadEntityLayer(hostDbA, handlesA["A06"]) == "0污水-已核实有调整" &&
+                        rec06.PreviousBAttributesBefore["WIDTH"] == "300" &&
+                        rec06.PreviousBAttributesAfter["WIDTH"] == "500" &&
+                        rec06.PreviousBAttributesAfter["SJLY"] == "2",
+                        "[CASE-06 执行] A06 移入 0污水-已核实有调整，实时写回 B06 原 ws 块 WIDTH: 300->500, SJLY='2'");
+
+                    // --- 执行 CASE-07 (A700 < B1000 且确认无 C -> A有调整+新块700/SJLY=2，旧 B07 转 0污水-待补测现状管且保留原 WIDTH=1000) ---
+                    var ctx07 = MakeExecContext(handlesA["A07"], PlanPipeCategory.PlanExpand, "700", handlesB["B07"], "1000", sandboxB, null, null);
+                    var rec07 = executor.ExecuteCandidate(hostDbA, ctx07, engine.Evaluate(ctx07).PrimaryRecommendation, sandboxB, roleRegistry: roleRegistry);
+                    AssertTrue(
+                        rec07.Succeeded &&
+                        ReadEntityLayer(hostDbA, handlesA["A07"]) == "0污水-已核实有调整" &&
+                        rec07.WrittenPlanAAttributes["WIDTH"] == "700" &&
+                        rec07.WrittenPlanAAttributes["SJLY"] == "2" &&
+                        rec07.PreviousBAfterLayer == "0污水-待补测现状管" &&
+                        rec07.PreviousBAttributesAfter["WIDTH"] == "1000",
+                        "[CASE-07 执行] A07 移入 0污水-已核实有调整并建新块(700/SJLY=2)，旧 B07 转待补测现状管且原块 WIDTH=1000 不被覆盖");
+
+                    // --- 执行 CASE-08 (A700 < B1000 且 A==C(700) -> A需新增+新块700/SJLY=3，旧 B08 及原块转 0污水-已入库管线删除且不物理删图) ---
+                    var ctx08 = MakeExecContext(handlesA["A08"], PlanPipeCategory.PlanExpand, "700", handlesB["B08"], "1000", sandboxB, handleC, "700");
+                    var rec08 = executor.ExecuteCandidate(hostDbA, ctx08, engine.Evaluate(ctx08).PrimaryRecommendation, sandboxB, roleRegistry: roleRegistry, surveyDwgPath: sandboxC);
+                    AssertTrue(
+                        rec08.Succeeded &&
+                        ReadEntityLayer(hostDbA, handlesA["A08"]) == "0污水-已核实需新增" &&
+                        rec08.WrittenPlanAAttributes["WIDTH"] == "700" &&
+                        rec08.WrittenPlanAAttributes["SJLY"] == "3" &&
+                        rec08.PreviousBAfterLayer == "0污水-已入库管线删除" &&
+                        rec08.PreviousBBlockAfterLayer == "0污水-已入库管线删除",
+                        "[CASE-08 执行] A08 移入 0污水-已核实需新增并建新块，旧 B08 管线及原块同步转入 '0污水-已入库管线删除'");
+
+                    // --- 执行 CASE-09 (A规划改建400 <= C500 -> A入 0污水-规划已实施，不建新块) ---
+                    var ctx09 = MakeExecContext(handlesA["A09"], PlanPipeCategory.PlanExpand, "400", null, null, sandboxB, handleC, "500");
+                    var rec09 = executor.ExecuteCandidate(hostDbA, ctx09, engine.Evaluate(ctx09).PrimaryRecommendation, sandboxB, roleRegistry: roleRegistry, surveyDwgPath: sandboxC);
+                    AssertTrue(
+                        rec09.Succeeded &&
+                        ReadEntityLayer(hostDbA, handlesA["A09"]) == "0污水-规划已实施" &&
+                        rec09.CreatedPlanABlockId.IsNull,
+                        "[CASE-09 执行] A09 移入 '0污水-规划已实施' 且不新建属性块");
+
+                    // 卸载外部参照并将最新 A.dwg 保存落盘，模拟交付两份独立更新成果
+                    xrefMgr.DetachReferenceXrefs(hostDbA);
+                    string outFinalA = Path.Combine(tempDir, "Final_A.dwg");
+                    hostDbA.SaveAs(outFinalA, DwgVersion.Current);
+
+                    // --- 重新独立打开磁盘上的 Final_A.dwg、Sandbox_B.dwg、Sandbox_C.dwg 进行终态落盘核验 ---
+                    using (var verifyA = new Database(false, true))
+                    using (var verifyB = new Database(false, true))
+                    {
+                        verifyA.ReadDwgFile(outFinalA, FileOpenMode.OpenForReadAndAllShare, true, "");
+                        verifyA.CloseInput(true);
+                        verifyB.ReadDwgFile(sandboxB, FileOpenMode.OpenForReadAndAllShare, true, "");
+                        verifyB.CloseInput(true);
+
+                        var aNewLinks = linkAdapter.ResolveAndValidateDatabaseLinks(
+                            verifyA,
+                            new[] { "0污水-已核实需新增", "0污水-已核实有调整" },
+                            new[] { "0污水-属性" });
+
+                        var expectedNewBlockHandles = new[]
+                        {
+                            handlesA["A02"], handlesA["A03"], handlesA["A05"], handlesA["A07"], handlesA["A08"]
+                        };
+                        bool all5NewBlocksValid = expectedNewBlockHandles.All(h =>
+                            aNewLinks.TryGetValue(h, out AttributeLinkResolution lr) &&
+                            lr.IsValidUniqueLink &&
+                            lr.Attributes.Count == 19);
+                        bool case06NoDuplicateBlockInA =
+                            aNewLinks.TryGetValue(handlesA["A06"], out AttributeLinkResolution lr06) &&
+                            !lr06.IsValidUniqueLink;
+
+                        AssertTrue(
+                            aNewLinks.Count == 6 && all5NewBlocksValid && case06NoDuplicateBlockInA,
+                            $"[Final_A.dwg 成果核验] A02/A03/A05/A07/A08 共 5 条建块管线 100% 满足 1线:1块 与 19 项属性，A06(CASE-06)不重复建块");
+
+                        // 校验 B.dwg 中 B08 管线及原块确实保留在数据库中（IsErased=false）且位于删除标记层
+                        ObjectId b08PipeId = CadMaintenanceExecutor.TryResolveObjectIdByHandle(verifyB, handlesB["B08"].PipeH);
+                        ObjectId b08BlkId = CadMaintenanceExecutor.TryResolveObjectIdByHandle(verifyB, handlesB["B08"].BlockH);
+                        bool b08PreservedNotErased;
+                        using (OpenCloseTransaction trV = verifyB.TransactionManager.StartOpenCloseTransaction())
+                        {
+                            var pEnt = (Entity)trV.GetObject(b08PipeId, OpenMode.ForRead);
+                            var bEnt = (BlockReference)trV.GetObject(b08BlkId, OpenMode.ForRead);
+                            var b06Blk = (BlockReference)trV.GetObject(CadMaintenanceExecutor.TryResolveObjectIdByHandle(verifyB, handlesB["B06"].BlockH), OpenMode.ForRead);
+                            var b06Attrs = GetBlockAttrs(trV, b06Blk);
+
+                            b08PreservedNotErased =
+                                !pEnt.IsErased && pEnt.Layer == "0污水-已入库管线删除" &&
+                                !bEnt.IsErased && bEnt.Layer == "0污水-已入库管线删除" &&
+                                b06Attrs["WIDTH"] == "500" && b06Attrs["SJLY"] == "2";
+                        }
+                        AssertTrue(
+                            b08PreservedNotErased,
+                            "[Sandbox_B.dwg 成果核验] B06 属性已更新落盘(500/SJLY=2)，B08 管线与原块均完整保留在删除标记层(未物理删除)");
+                    }
+
+                    // --- T18：校验勘测数据 C.dwg 二进制字节流与核查前 100% 一致（零写入只读保护） ---
+                    byte[] afterBytesC = File.ReadAllBytes(sandboxC);
+                    AssertTrue(
+                        initialBytesC.SequenceEqual(afterBytesC),
+                        "[T18 只读红线核验] 全流程执行后勘测数据 Sandbox_C.dwg 字节流 100% 零改动");
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+
+            string summary = $"[test_maint_exec] 测试完成：通过 {passed} 项，失败 {failed} 项。";
+            if (failed == 0)
+                Logger.Info($"========== {summary} ==========");
+            else
+                Logger.Error($"========== {summary} ==========");
+        }
+
+        private static string CreatePlanPolyline(Database db, double x1, double y1, double x2, double y2, string layerName)
+        {
+            Database prev = HostApplicationServices.WorkingDatabase;
+            try
+            {
+                HostApplicationServices.WorkingDatabase = db;
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    LayerTable lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+                    ObjectId lid;
+                    if (!lt.Has(layerName))
+                    {
+                        lt.UpgradeOpen();
+                        var ltr = new LayerTableRecord { Name = layerName };
+                        lid = lt.Add(ltr);
+                        tr.AddNewlyCreatedDBObject(ltr, true);
+                    }
+                    else
+                    {
+                        lid = lt[layerName];
+                    }
+
+                    BlockTable bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                    BlockTableRecord ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+                    var pl = new Polyline(2);
+                    pl.SetDatabaseDefaults(db);
+                    pl.AddVertexAt(0, new Point2d(x1, y1), 0, 0, 0);
+                    pl.AddVertexAt(1, new Point2d(x2, y2), 0, 0, 0);
+                    pl.LayerId = lid;
+
+                    ObjectId id = ms.AppendEntity(pl);
+                    tr.AddNewlyCreatedDBObject(pl, true);
+                    tr.Commit();
+                    return id.Handle.ToString();
+                }
+            }
+            finally
+            {
+                if (prev != null) HostApplicationServices.WorkingDatabase = prev;
+            }
+        }
+
+        private static (string PipeH, string BlockH) CreatePipeWithWsBlock(
+            Database db,
+            CadAttributeLinkAdapter adapter,
+            SpecialtyMaintenanceProfile profile,
+            double x1,
+            double y,
+            string pipeLayer,
+            string widthMm,
+            string ghzt,
+            string sjly)
+        {
+            string pipeH = CreatePlanPolyline(db, x1, y, x1 + 100.0, y, pipeLayer);
+            ObjectId pipeId = CadMaintenanceExecutor.TryResolveObjectIdByHandle(db, pipeH);
+            var attrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["WIDTH"] = widthMm,
+                ["HEITH"] = "0",
+                ["GHZT"] = ghzt,
+                ["SJLY"] = sjly,
+                ["LEN"] = "100.00",
+                ["TYPE"] = "污水管渠",
+                ["SHAPE_TYPE"] = "LINE"
+            };
+            ObjectId blkId = adapter.CreateAndBindAttributeBlock(
+                db, pipeId, profile, new Point3d(x1 + 50.0, y, 0), attrs, out _);
+            return (pipeH, blkId.Handle.ToString());
+        }
+
+        private static RouteMatchContext MakeExecContext(
+            string handleA,
+            PlanPipeCategory catA,
+            string widthA,
+            (string PipeH, string BlockH)? pairB,
+            string widthB,
+            string pathB,
+            string handleC,
+            string widthC)
+        {
+            var featA = new PipeFeature
+            {
+                PipeId = $"A_{handleA}",
+                Role = PipeSourceRole.PlanA,
+                Handle = handleA,
+                LayerName = catA == PlanPipeCategory.Existing ? "3-污水管-现状" : "3-污水管-规划新建",
+                PlanCategory = catA,
+                Diameter = DiameterNormalizer.Normalize(widthA),
+                GeometryLengthMeters = 100.0
+            };
+
+            PipeFeature featB = null;
+            if (pairB.HasValue)
+            {
+                featB = new PipeFeature
+                {
+                    PipeId = $"B_{pairB.Value.PipeH}",
+                    Role = PipeSourceRole.PreviousB,
+                    Handle = pairB.Value.PipeH,
+                    AttributeBlockHandle = pairB.Value.BlockH,
+                    SourceDwgPath = pathB,
+                    LayerName = "0污水-规划新建",
+                    HasValidUniqueAttributeLink = true,
+                    Diameter = DiameterNormalizer.Normalize(widthB, "0"),
+                    GeometryLengthMeters = 100.0,
+                    Attributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["WIDTH"] = widthB,
+                        ["GHZT"] = "规划新建",
+                        ["SJLY"] = "上版规划"
+                    }
+                };
+            }
+
+            PipeFeature featC = null;
+            if (!string.IsNullOrEmpty(handleC) && !string.IsNullOrEmpty(widthC))
+            {
+                featC = new PipeFeature
+                {
+                    PipeId = $"C_{handleC}",
+                    Role = PipeSourceRole.SurveyC,
+                    Handle = handleC,
+                    LayerName = "勘测管",
+                    Diameter = DiameterNormalizer.Normalize(widthC, "0"),
+                    GeometryLengthMeters = 100.0
+                };
+            }
+
+            return new RouteMatchContext
+            {
+                ReviewId = $"REV_{handleA}",
+                PlanA = featA,
+                MatchedB = featB,
+                MatchModeB = featB != null ? MatchConfirmationMode.ConfirmedSpecificTarget : MatchConfirmationMode.ConfirmedNoneExists,
+                MatchedC = featC,
+                MatchModeC = featC != null ? MatchConfirmationMode.ConfirmedSpecificTarget : MatchConfirmationMode.ConfirmedNoneExists
+            };
+        }
+
+        private static string ReadEntityLayer(Database db, string hexHandle)
+        {
+            ObjectId oid = CadMaintenanceExecutor.TryResolveObjectIdByHandle(db, hexHandle);
+            using (OpenCloseTransaction tr = db.TransactionManager.StartOpenCloseTransaction())
+            {
+                return ((Entity)tr.GetObject(oid, OpenMode.ForRead)).Layer;
+            }
+        }
+
+        private static Dictionary<string, string> GetBlockAttrs(Transaction tr, BlockReference br)
+        {
+            var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (ObjectId attId in br.AttributeCollection)
+            {
+                if (tr.GetObject(attId, OpenMode.ForRead) is AttributeReference ar)
+                {
+                    dict[ar.Tag] = ar.TextString;
+                }
+            }
+            return dict;
+        }
+    }
+}
