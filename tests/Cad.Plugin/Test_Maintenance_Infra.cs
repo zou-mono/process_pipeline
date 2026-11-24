@@ -351,6 +351,121 @@ namespace Cad.Plugin
                 }
             }
 
+            // =========================================================================
+            // 5. 验证 Commit 8.6：WorkbenchXrefManager 覆盖型外部参照挂载、无污染隔离、卸载写回重载与归档卸载闭环
+            // =========================================================================
+            Logger.Info("--- 场景 5：验证 [Commit 8.6 WorkbenchXrefManager] Overlay Xref 挂载、Unload写回Reload与一键卸载 ---");
+            {
+                string planDwgSrc = Path.Combine(dataDir, "新版数据.dwg");
+                if (File.Exists(planDwgSrc) && File.Exists(prevDwgPath))
+                {
+                    string tempSandbox = Path.Combine(Path.GetTempPath(), $"maint_xref_test_{Guid.NewGuid():N}");
+                    Directory.CreateDirectory(tempSandbox);
+                    string sandboxA = Path.Combine(tempSandbox, "A_主图.dwg");
+                    string sandboxB = Path.Combine(tempSandbox, "B_上版.dwg");
+
+                    try
+                    {
+                        File.Copy(planDwgSrc, sandboxA, overwrite: true);
+                        File.Copy(prevDwgPath, sandboxB, overwrite: true);
+
+                        var xrefMgr = new WorkbenchXrefManager();
+                        using (var hostDbA = new Database(false, true))
+                        {
+                            hostDbA.ReadDwgFile(sandboxA, FileOpenMode.OpenForReadAndAllShare, true, "");
+                            hostDbA.CloseInput(true);
+
+                            var gf = NetTopologySuite.NtsGeometryServices.Instance.CreateGeometryFactory();
+                            int beforePlanNewCount = GeometryHelper.CollectPolylinesFromLayer(hostDbA, "3-污水管-规划新建", gf, "plan").Count;
+                            int beforeOwnZeroPrevCount = GeometryHelper.CollectPolylinesFromLayer(hostDbA, "0污水-规划新建", gf, "prev").Count;
+
+                            // 5.1 挂载 B_上版.dwg 为覆盖型外部参照 REF_上版数据
+                            ManagedXrefInfo attachedInfo = xrefMgr.AttachOrUpdateOverlayXref(
+                                hostDbA,
+                                sandboxB,
+                                WorkbenchXrefManager.DefaultPreviousXrefName);
+
+                            int afterOwnZeroPrevCount = GeometryHelper.CollectPolylinesFromLayer(hostDbA, "0污水-规划新建", gf, "prev").Count;
+                            int afterPlanNewCount = GeometryHelper.CollectPolylinesFromLayer(hostDbA, "3-污水管-规划新建", gf, "plan").Count;
+                            var managedList = xrefMgr.GetAttachedManagedXrefs(hostDbA);
+
+                            AssertTrue(
+                                attachedInfo != null &&
+                                !attachedInfo.BlockTableRecordId.IsNull &&
+                                managedList.Count == 1 &&
+                                managedList[0].IsOverlay &&
+                                afterOwnZeroPrevCount == beforeOwnZeroPrevCount &&
+                                afterPlanNewCount == beforePlanNewCount,
+                                "[Overlay Xref 零污染挂载] 成功挂载 REF_上版数据 覆盖型外部参照，A 主图自身图层与多段线实体 100% 零污染");
+
+                            // 5.2 在已挂载 Xref 的状态下调用 ExecuteWithUnloadedXref 实时修改磁盘上的 sandboxB 并自动重载
+                            string mutatedLayerName = "0污水-待补测现状管";
+                            string targetBHandle = string.Empty;
+
+                            xrefMgr.ExecuteWithUnloadedXref(hostDbA, sandboxB, sideDbB =>
+                            {
+                                using (Transaction trB = sideDbB.TransactionManager.StartTransaction())
+                                {
+                                    LayerTable ltB = (LayerTable)trB.GetObject(sideDbB.LayerTableId, OpenMode.ForRead);
+                                    ObjectId targetLayerId = ltB[mutatedLayerName];
+                                    BlockTable btB = (BlockTable)trB.GetObject(sideDbB.BlockTableId, OpenMode.ForRead);
+                                    BlockTableRecord msB = (BlockTableRecord)trB.GetObject(btB[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+
+                                    foreach (ObjectId eid in msB)
+                                    {
+                                        if (eid.IsNull || eid.IsErased) continue;
+                                        if (trB.GetObject(eid, OpenMode.ForRead, false) is Polyline pl &&
+                                            pl.Layer == "0污水-规划新建")
+                                        {
+                                            pl.UpgradeOpen();
+                                            pl.LayerId = targetLayerId;
+                                            targetBHandle = eid.Handle.ToString();
+                                            break;
+                                        }
+                                    }
+                                    trB.Commit();
+                                }
+                            });
+
+                            // 重新独立打开磁盘上的 sandboxB，校验修改已真实持久化且 hostDbA 的 Xref 已恢复重载状态
+                            string persistedLayerInB = string.Empty;
+                            using (var verifyDbB = new Database(false, true))
+                            {
+                                verifyDbB.ReadDwgFile(sandboxB, FileOpenMode.OpenForReadAndAllShare, true, "");
+                                verifyDbB.CloseInput(true);
+                                long hVal = Convert.ToInt64(targetBHandle, 16);
+                                if (verifyDbB.TryGetObjectId(new Handle(hVal), out ObjectId oid))
+                                {
+                                    using (OpenCloseTransaction trV = verifyDbB.TransactionManager.StartOpenCloseTransaction())
+                                    {
+                                        persistedLayerInB = ((Entity)trV.GetObject(oid, OpenMode.ForRead)).Layer;
+                                    }
+                                }
+                            }
+
+                            var reloadedList = xrefMgr.GetAttachedManagedXrefs(hostDbA);
+                            AssertTrue(
+                                !string.IsNullOrEmpty(targetBHandle) &&
+                                persistedLayerInB == mutatedLayerName &&
+                                reloadedList.Count == 1 &&
+                                !reloadedList[0].IsUnloaded,
+                                $"[Unload -> 磁盘写回 -> Reload] 成功实时更新 B_上版.dwg 管线[{targetBHandle}] 图层至 '{persistedLayerInB}' 并自动重载 Xref");
+
+                            // 5.3 验证一键卸载外部参照归档
+                            int detached = xrefMgr.DetachReferenceXrefs(hostDbA);
+                            var postDetachList = xrefMgr.GetAttachedManagedXrefs(hostDbA);
+                            AssertTrue(
+                                detached == 1 && postDetachList.Count == 0,
+                                "[一键卸载归档] DetachReferenceXrefs 彻底清理外部参照块引用与 Xref 表记录，主图恢复独立状态");
+                        }
+                    }
+                    finally
+                    {
+                        try { Directory.Delete(tempSandbox, recursive: true); } catch { }
+                    }
+                }
+            }
+
             string summary = $"[test_maint_infra] 测试完成：通过 {passed} 项，失败 {failed} 项。";
             if (failed == 0)
                 Logger.Info($"========== {summary} ==========");

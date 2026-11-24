@@ -1,0 +1,561 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Geometry;
+using process_pipeline.Core.Config;
+using process_pipeline.Core.DataSource;
+using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
+using Database = Autodesk.AutoCAD.DatabaseServices.Database;
+
+namespace process_pipeline.Core.Maintenance
+{
+    /// <summary>
+    /// 已挂载外部参照的状态摘要记录。
+    /// </summary>
+    public class ManagedXrefInfo
+    {
+        public string XrefBlockName { get; set; } = string.Empty;
+        public string ResolvedFilePath { get; set; } = string.Empty;
+        public ObjectId BlockTableRecordId { get; set; } = ObjectId.Null;
+        public bool IsOverlay { get; set; }
+        public bool IsUnloaded { get; set; }
+    }
+
+    /// <summary>
+    /// 覆盖型外部参照（Overlay Xref）合图工作台管理器（Stage 8 Commit 8.6）。
+    /// 
+    /// 架构设计原则（经用户拍板确认方案一）：
+    /// 1. 作业主图 A.dwg 保持 100% 实体纯净：将上版数据 B.dwg（REF_上版数据）与勘测数据 C.dwg（REF_勘测数据）
+    ///    以 Overlay Xref 方式挂载于原点 (0,0,0)，CAD 自动将参照图层隔离为 "REF_*|图层名"（IsDependent=true），绝不污染主图图层与实体表；
+    /// 2. 跨图实时落盘与无感刷新：修改磁盘上的 B.dwg 时，通过 <see cref="ExecuteWithUnloadedXref"/> 自动执行
+    ///    UnloadXrefs（释放文件锁） -> 后台 SideDatabase 读取修改并原子覆盖保存 -> ReloadXrefs（刷新主图视口）；
+    /// 3. 支持在核查归档阶段通过 <see cref="DetachReferenceXrefs"/> 一键干净卸载参考底图，交付独立完整的最新 A.dwg 与 B.dwg。
+    /// </summary>
+    public class WorkbenchXrefManager
+    {
+        public const string DefaultPreviousXrefName = "REF_上版数据";
+        public const string DefaultSurveyXrefName = "REF_勘测数据";
+        public const int DefaultXrefFadePercent = 55;
+
+        /// <summary>
+        /// 为当前主图自动挂载或更新已绑定的上版 B.dwg 与勘测 C.dwg 覆盖型外部参照（同图或已打开内存无路径模式自动跳过）。
+        /// </summary>
+        public List<ManagedXrefInfo> EnsureDataSourceOverlayXrefs(
+            Database hostPlanDb,
+            PipeDatasetContext datasetContext,
+            int fadePercent = DefaultXrefFadePercent)
+        {
+            var attached = new List<ManagedXrefInfo>();
+            if (hostPlanDb == null || datasetContext == null)
+                return attached;
+
+            string hostPath = SafeGetFullPath(hostPlanDb.Filename);
+
+            if (datasetContext.PreviousDataSource != null &&
+                datasetContext.PreviousDataSource.Kind != DataSourceKind.SameDrawing &&
+                !string.IsNullOrWhiteSpace(datasetContext.PreviousDataSource.FilePath) &&
+                File.Exists(datasetContext.PreviousDataSource.FilePath))
+            {
+                string prevPath = SafeGetFullPath(datasetContext.PreviousDataSource.FilePath);
+                if (!string.Equals(hostPath, prevPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    ManagedXrefInfo info = AttachOrUpdateOverlayXref(hostPlanDb, prevPath, DefaultPreviousXrefName);
+                    if (info != null)
+                        attached.Add(info);
+                }
+            }
+
+            if (datasetContext.SurveyDataSource != null &&
+                datasetContext.SurveyDataSource.Kind != DataSourceKind.SameDrawing &&
+                !string.IsNullOrWhiteSpace(datasetContext.SurveyDataSource.FilePath) &&
+                File.Exists(datasetContext.SurveyDataSource.FilePath))
+            {
+                string surveyPath = SafeGetFullPath(datasetContext.SurveyDataSource.FilePath);
+                if (!string.Equals(hostPath, surveyPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    ManagedXrefInfo info = AttachOrUpdateOverlayXref(hostPlanDb, surveyPath, DefaultSurveyXrefName);
+                    if (info != null)
+                        attached.Add(info);
+                }
+            }
+
+            if (attached.Count > 0)
+            {
+                TryApplyXrefFadeVariable(fadePercent);
+            }
+
+            return attached;
+        }
+
+        /// <summary>
+        /// 在主图中挂载或更新单个覆盖型外部参照（Overlay Xref），并确保 ModelSpace 原点存在对应的块参照实例。
+        /// </summary>
+        public ManagedXrefInfo AttachOrUpdateOverlayXref(
+            Database hostDb,
+            string xrefFilePath,
+            string xrefBlockName)
+        {
+            if (hostDb == null)
+                throw new ArgumentNullException(nameof(hostDb));
+            if (string.IsNullOrWhiteSpace(xrefFilePath) || !File.Exists(xrefFilePath))
+                throw new FileNotFoundException("外部参照 DWG 文件不存在。", xrefFilePath);
+            if (string.IsNullOrWhiteSpace(xrefBlockName))
+                throw new ArgumentException("外部参照块名不能为空。", nameof(xrefBlockName));
+
+            string fullPath = Path.GetFullPath(xrefFilePath);
+            string blockName = xrefBlockName.Trim();
+            ObjectId xrefBtrId = ObjectId.Null;
+
+            Database prevWorking = HostApplicationServices.WorkingDatabase;
+            try
+            {
+                HostApplicationServices.WorkingDatabase = hostDb;
+
+                bool alreadyExists = false;
+                bool needsPathReload = false;
+
+                using (Transaction trCheck = hostDb.TransactionManager.StartTransaction())
+                {
+                    BlockTable bt = (BlockTable)trCheck.GetObject(hostDb.BlockTableId, OpenMode.ForRead);
+                    if (bt.Has(blockName))
+                    {
+                        xrefBtrId = bt[blockName];
+                        BlockTableRecord existingBtr = (BlockTableRecord)trCheck.GetObject(xrefBtrId, OpenMode.ForRead);
+                        if (existingBtr.IsFromExternalReference || existingBtr.IsFromOverlayReference)
+                        {
+                            alreadyExists = true;
+                            string oldPath = SafeGetFullPath(existingBtr.PathName);
+                            if (!string.Equals(oldPath, fullPath, StringComparison.OrdinalIgnoreCase))
+                            {
+                                existingBtr.UpgradeOpen();
+                                existingBtr.PathName = fullPath;
+                                existingBtr.IsFromOverlayReference = true;
+                                needsPathReload = true;
+                            }
+                            else if (existingBtr.IsUnloaded)
+                            {
+                                needsPathReload = true;
+                            }
+                        }
+                    }
+                    trCheck.Commit();
+                }
+
+                if (!alreadyExists)
+                {
+                    xrefBtrId = hostDb.OverlayXref(fullPath, blockName);
+                }
+                else if (needsPathReload && !xrefBtrId.IsNull)
+                {
+                    using (var ids = new ObjectIdCollection(new[] { xrefBtrId }))
+                    {
+                        hostDb.ReloadXrefs(ids);
+                    }
+                }
+
+                if (!xrefBtrId.IsNull && xrefBtrId.IsValid)
+                {
+                    EnsureModelSpaceReferencePlaced(hostDb, xrefBtrId);
+                }
+
+                return new ManagedXrefInfo
+                {
+                    XrefBlockName = blockName,
+                    ResolvedFilePath = fullPath,
+                    BlockTableRecordId = xrefBtrId,
+                    IsOverlay = true,
+                    IsUnloaded = false
+                };
+            }
+            finally
+            {
+                if (prevWorking != null)
+                {
+                    HostApplicationServices.WorkingDatabase = prevWorking;
+                }
+            }
+        }
+
+        /// <summary>
+        /// 安全修改外部参照对应的磁盘 DWG 文件（核心双图实时同步通道）：
+        /// 1. 若目标 DWG 当前已在另一个 MDI 文档标签页中打开，直接锁定该文档并执行内存事务修改；
+        /// 2. 否则，若目标 DWG 已作为 Xref 挂载在主图 hostDb 中，先调用 UnloadXrefs 释放文件锁；
+        /// 3. 使用后台 SideDatabase 读取目标文件，执行 writeAction 修改，通过同目录临时文件原子覆盖落盘；
+        /// 4. 在 finally 中自动调用 ReloadXrefs 无感刷新主图外部参照显示。
+        /// </summary>
+        public void ExecuteWithUnloadedXref(
+            Database hostDb,
+            string targetDwgPath,
+            Action<Database> writeAction)
+        {
+            if (string.IsNullOrWhiteSpace(targetDwgPath))
+                throw new ArgumentException("目标 DWG 文件路径不能为空。", nameof(targetDwgPath));
+            if (writeAction == null)
+                throw new ArgumentNullException(nameof(writeAction));
+
+            string fullTargetPath = Path.GetFullPath(targetDwgPath);
+            if (!File.Exists(fullTargetPath))
+                throw new FileNotFoundException($"目标 DWG 文件不存在：{fullTargetPath}", fullTargetPath);
+
+            FileAttributes attrs = File.GetAttributes(fullTargetPath);
+            if ((attrs & FileAttributes.ReadOnly) == FileAttributes.ReadOnly)
+            {
+                throw new UnauthorizedAccessException($"[{Rules.MaintenanceRuleEngine.ErrorReadOnlyTarget}] 目标文件处于操作系统只读状态，禁止写回：{fullTargetPath}");
+            }
+
+            // 分支 1：若目标文件已在 MDI 多文档中打开（且不是 hostDb 自身），直接在打开的 MDI Database 上执行修改
+            Document openMdiDoc = TryFindOpenMdiDocumentByPath(fullTargetPath, excludeDb: hostDb);
+            if (openMdiDoc != null && openMdiDoc.Database != null)
+            {
+                Database prevWork = HostApplicationServices.WorkingDatabase;
+                try
+                {
+                    using (openMdiDoc.LockDocument())
+                    {
+                        HostApplicationServices.WorkingDatabase = openMdiDoc.Database;
+                        writeAction(openMdiDoc.Database);
+                    }
+                }
+                finally
+                {
+                    if (prevWork != null)
+                        HostApplicationServices.WorkingDatabase = prevWork;
+                }
+                return;
+            }
+
+            // 分支 2：标准磁盘文件模式（UnloadXrefs -> SideDatabase 修改并原子落盘 -> ReloadXrefs）
+            List<ObjectId> matchingXrefIds = hostDb != null
+                ? FindMatchingXrefBlockIds(hostDb, fullTargetPath)
+                : new List<ObjectId>();
+
+            Database prevHostWorking = HostApplicationServices.WorkingDatabase;
+            bool unloaded = false;
+
+            try
+            {
+                if (hostDb != null && matchingXrefIds.Count > 0)
+                {
+                    HostApplicationServices.WorkingDatabase = hostDb;
+                    using (var idCol = new ObjectIdCollection(matchingXrefIds.ToArray()))
+                    {
+                        hostDb.UnloadXrefs(idCol);
+                        unloaded = true;
+                    }
+                }
+
+                string dir = Path.GetDirectoryName(fullTargetPath) ?? Path.GetTempPath();
+                string tempSavePath = Path.Combine(dir, $".~maint_{Guid.NewGuid():N}.dwg");
+
+                try
+                {
+                    using (var sideDb = new Database(false, true))
+                    {
+                        sideDb.ReadDwgFile(fullTargetPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                        sideDb.CloseInput(true);
+
+                        HostApplicationServices.WorkingDatabase = sideDb;
+                        writeAction(sideDb);
+
+                        DwgVersion targetVersion = ResolveSafeSaveVersion(sideDb);
+                        sideDb.SaveAs(tempSavePath, targetVersion);
+                    }
+
+                    File.Copy(tempSavePath, fullTargetPath, overwrite: true);
+                }
+                finally
+                {
+                    if (File.Exists(tempSavePath))
+                    {
+                        try { File.Delete(tempSavePath); } catch { }
+                    }
+                }
+            }
+            finally
+            {
+                if (unloaded && hostDb != null && matchingXrefIds.Count > 0)
+                {
+                    try
+                    {
+                        HostApplicationServices.WorkingDatabase = hostDb;
+                        using (var idCol = new ObjectIdCollection(matchingXrefIds.ToArray()))
+                        {
+                            hostDb.ReloadXrefs(idCol);
+                        }
+                    }
+                    catch
+                    {
+                        // 忽略卸载清理期异常
+                    }
+                }
+
+                if (prevHostWorking != null)
+                {
+                    HostApplicationServices.WorkingDatabase = prevHostWorking;
+                }
+            }
+        }
+
+        /// <summary>
+        /// 一键卸载并清除主图中的动态维护参考底图（REF_上版数据、REF_勘测数据），使主图恢复零外部参照依赖状态。
+        /// </summary>
+        public int DetachReferenceXrefs(Database hostDb, IEnumerable<string> targetXrefNames = null)
+        {
+            if (hostDb == null)
+                return 0;
+
+            var nameSet = new HashSet<string>(
+                targetXrefNames ?? new[] { DefaultPreviousXrefName, DefaultSurveyXrefName },
+                StringComparer.OrdinalIgnoreCase);
+
+            var btrIdsToDetach = new List<ObjectId>();
+            Database prevWorking = HostApplicationServices.WorkingDatabase;
+
+            try
+            {
+                HostApplicationServices.WorkingDatabase = hostDb;
+
+                // 阶段 1：删除 ModelSpace 中引用这些 Xref 块表记录的 BlockReference 图元
+                using (Transaction tr = hostDb.TransactionManager.StartTransaction())
+                {
+                    BlockTable bt = (BlockTable)tr.GetObject(hostDb.BlockTableId, OpenMode.ForRead);
+                    foreach (string name in nameSet)
+                    {
+                        if (string.IsNullOrWhiteSpace(name) || !bt.Has(name.Trim()))
+                            continue;
+
+                        ObjectId btrId = bt[name.Trim()];
+                        BlockTableRecord btr = (BlockTableRecord)tr.GetObject(btrId, OpenMode.ForRead);
+                        if (btr.IsFromExternalReference || btr.IsFromOverlayReference)
+                        {
+                            btrIdsToDetach.Add(btrId);
+                        }
+                    }
+
+                    if (btrIdsToDetach.Count > 0)
+                    {
+                        var targetSet = new HashSet<ObjectId>(btrIdsToDetach);
+                        BlockTableRecord ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+                        foreach (ObjectId entId in ms)
+                        {
+                            if (entId.IsNull || entId.IsErased) continue;
+                            if (tr.GetObject(entId, OpenMode.ForRead, false) is BlockReference br &&
+                                targetSet.Contains(br.BlockTableRecord))
+                            {
+                                br.UpgradeOpen();
+                                br.Erase(true);
+                            }
+                        }
+                    }
+
+                    tr.Commit();
+                }
+
+                // 阶段 2：调用 Database.DetachXref 彻底移除外部参照记录及 REF_*| 依赖图层
+                int detachedCount = 0;
+                foreach (ObjectId btrId in btrIdsToDetach)
+                {
+                    if (!btrId.IsNull && btrId.IsValid && !btrId.IsErased)
+                    {
+                        hostDb.DetachXref(btrId);
+                        detachedCount++;
+                    }
+                }
+
+                return detachedCount;
+            }
+            finally
+            {
+                if (prevWorking != null)
+                {
+                    HostApplicationServices.WorkingDatabase = prevWorking;
+                }
+            }
+        }
+
+        /// <summary>
+        /// 查询当前主图中已挂载的全部受管外部参照列表。
+        /// </summary>
+        public List<ManagedXrefInfo> GetAttachedManagedXrefs(Database hostDb)
+        {
+            var list = new List<ManagedXrefInfo>();
+            if (hostDb == null)
+                return list;
+
+            using (OpenCloseTransaction tr = hostDb.TransactionManager.StartOpenCloseTransaction())
+            {
+                BlockTable bt = tr.GetObject(hostDb.BlockTableId, OpenMode.ForRead) as BlockTable;
+                if (bt == null)
+                    return list;
+
+                foreach (ObjectId btrId in bt)
+                {
+                    if (btrId.IsNull || btrId.IsErased) continue;
+                    if (tr.GetObject(btrId, OpenMode.ForRead) is BlockTableRecord btr &&
+                        (btr.IsFromExternalReference || btr.IsFromOverlayReference))
+                    {
+                        list.Add(new ManagedXrefInfo
+                        {
+                            XrefBlockName = btr.Name ?? string.Empty,
+                            ResolvedFilePath = SafeGetFullPath(btr.PathName),
+                            BlockTableRecordId = btrId,
+                            IsOverlay = btr.IsFromOverlayReference,
+                            IsUnloaded = btr.IsUnloaded
+                        });
+                    }
+                }
+            }
+
+            return list;
+        }
+
+        /// <summary>
+        /// 判断图层名是否属于外部参照依赖图层（含 "|" 分隔符）。
+        /// </summary>
+        public static bool IsXrefDependentLayerName(string layerName)
+        {
+            return !string.IsNullOrEmpty(layerName) && layerName.IndexOf('|') >= 0;
+        }
+
+        public static void TryApplyXrefFadeVariable(int fadePercent = DefaultXrefFadePercent)
+        {
+            if (ConfigManager.IsHeadlessOrSuppressedUi)
+                return;
+
+            try
+            {
+                int clamped = Math.Max(0, Math.Min(90, fadePercent));
+                AcadApp.SetSystemVariable("XDWGFADECTL", clamped);
+            }
+            catch
+            {
+                // 忽略无活动视图或系统变量只读环境异常
+            }
+        }
+
+        private static void EnsureModelSpaceReferencePlaced(Database hostDb, ObjectId xrefBtrId)
+        {
+            using (Transaction tr = hostDb.TransactionManager.StartTransaction())
+            {
+                BlockTable bt = (BlockTable)tr.GetObject(hostDb.BlockTableId, OpenMode.ForRead);
+                BlockTableRecord ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+
+                bool found = false;
+                foreach (ObjectId entId in ms)
+                {
+                    if (entId.IsNull || entId.IsErased) continue;
+                    if (tr.GetObject(entId, OpenMode.ForRead, false) is BlockReference existingBr &&
+                        existingBr.BlockTableRecord == xrefBtrId)
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+
+                if (!found)
+                {
+                    LayerTable lt = (LayerTable)tr.GetObject(hostDb.LayerTableId, OpenMode.ForRead);
+                    ms.UpgradeOpen();
+                    var br = new BlockReference(Point3d.Origin, xrefBtrId);
+                    br.SetDatabaseDefaults(hostDb);
+                    if (lt.Has("0"))
+                    {
+                        br.LayerId = lt["0"];
+                    }
+                    ms.AppendEntity(br);
+                    tr.AddNewlyCreatedDBObject(br, true);
+                }
+
+                tr.Commit();
+            }
+        }
+
+        private static List<ObjectId> FindMatchingXrefBlockIds(Database hostDb, string fullTargetPath)
+        {
+            var ids = new List<ObjectId>();
+            using (OpenCloseTransaction tr = hostDb.TransactionManager.StartOpenCloseTransaction())
+            {
+                BlockTable bt = tr.GetObject(hostDb.BlockTableId, OpenMode.ForRead) as BlockTable;
+                if (bt == null)
+                    return ids;
+
+                foreach (ObjectId btrId in bt)
+                {
+                    if (btrId.IsNull || btrId.IsErased) continue;
+                    if (tr.GetObject(btrId, OpenMode.ForRead) is BlockTableRecord btr &&
+                        (btr.IsFromExternalReference || btr.IsFromOverlayReference))
+                    {
+                        string xrefPath = SafeGetFullPath(btr.PathName);
+                        if (string.Equals(xrefPath, fullTargetPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            ids.Add(btrId);
+                        }
+                    }
+                }
+            }
+            return ids;
+        }
+
+        private static Document TryFindOpenMdiDocumentByPath(string fullPath, Database excludeDb)
+        {
+            try
+            {
+                var dm = AcadApp.DocumentManager;
+                if (dm == null)
+                    return null;
+
+                foreach (Document doc in dm)
+                {
+                    if (doc?.Database == null || ReferenceEquals(doc.Database, excludeDb))
+                        continue;
+
+                    string docPath = SafeGetFullPath(doc.Database.Filename);
+                    if (!string.IsNullOrWhiteSpace(docPath) &&
+                        string.Equals(docPath, fullPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return doc;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore
+            }
+            return null;
+        }
+
+        private static DwgVersion ResolveSafeSaveVersion(Database db)
+        {
+            try
+            {
+                DwgVersion orig = db.OriginalFileVersion;
+                if (orig == DwgVersion.AC1024 || orig == DwgVersion.AC1027 || orig == DwgVersion.AC1032)
+                {
+                    return orig;
+                }
+            }
+            catch
+            {
+                // Ignore
+            }
+            return DwgVersion.Current;
+        }
+
+        private static string SafeGetFullPath(string rawPath)
+        {
+            if (string.IsNullOrWhiteSpace(rawPath))
+                return string.Empty;
+            try
+            {
+                return Path.GetFullPath(rawPath.Trim());
+            }
+            catch
+            {
+                return rawPath.Trim();
+            }
+        }
+    }
+}
