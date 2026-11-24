@@ -1,10 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Runtime;
 using NLog;
 using process_pipeline.Core;
 using process_pipeline.Core.Config;
+using process_pipeline.Core.DataSource;
 using process_pipeline.Core.Maintenance;
 using process_pipeline.Core.Maintenance.Domain;
 using process_pipeline.Core.Maintenance.Rules;
@@ -415,6 +418,107 @@ namespace Cad.Plugin
                     rZeroPrefix.RecommendedStatus == IssueReviewStatus.ToRecheck &&
                     rZeroPrefix.PrimaryRecommendation?.CaseId == "CASE-01",
                     "[T16] 即使 A、B 均位于 '0污水-*' 图层，规则引擎依靠 Role 登记正常识别执行");
+            }
+
+            // =========================================================================
+            // 8. 验证 Commit 8.5：RouteCandidateMatcher 实测三份样图（新版数据 + 上版数据 + 勘测管）全量空间聚合与单条重评
+            // =========================================================================
+            Logger.Info("--- 验证 [Commit 8.5 RouteCandidateMatcher]：实测样图 A/B/C 三方同路由聚合与人工确认单行重评 ---");
+            {
+                string dataDir = @"D:\Codes\Tools\process_pipeline\Data";
+                string planPath = Path.Combine(dataDir, "新版数据.dwg");
+                string prevPath = Path.Combine(dataDir, "上版数据.dwg");
+                string surveyPath = Path.Combine(dataDir, "勘测管.dwg");
+
+                AssertTrue(
+                    File.Exists(planPath) && File.Exists(prevPath) && File.Exists(surveyPath),
+                    "[样图检查] Data 目录下存在新版数据.dwg、上版数据.dwg 与勘测管.dwg");
+
+                if (File.Exists(planPath) && File.Exists(prevPath) && File.Exists(surveyPath))
+                {
+                    using (var planDb = new Database(false, true))
+                    using (var prevDb = new Database(false, true))
+                    using (var surveyDb = new Database(false, true))
+                    {
+                        planDb.ReadDwgFile(planPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                        planDb.CloseInput(true);
+                        prevDb.ReadDwgFile(prevPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                        prevDb.CloseInput(true);
+                        surveyDb.ReadDwgFile(surveyPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                        surveyDb.CloseInput(true);
+
+                        var dsCtx = new PipeDatasetContext
+                        {
+                            PreviousDataSource = new DataSourceDescriptor
+                            {
+                                Kind = DataSourceKind.ExternalDwgFile,
+                                FilePath = prevPath,
+                                PipeLayers = new List<string>(CadConfig.PreviousData.PipeLayers),
+                                AttachmentLayers = new List<string>(CadConfig.PreviousData.AttributeLayers)
+                            },
+                            SurveyDataSource = new DataSourceDescriptor
+                            {
+                                Kind = DataSourceKind.ExternalDwgFile,
+                                FilePath = surveyPath,
+                                PipeLayers = new List<string>(CadConfig.SurveyData.PipeLayers),
+                                AttachmentLayers = new List<string>(CadConfig.SurveyData.AttributeLayers)
+                            }
+                        };
+
+                        var roleRegistry = new SourceRoleRegistry();
+                        var matcher = new RouteCandidateMatcher(settings, engine);
+                        RouteAggregationReport aggReport = matcher.AggregateAndEvaluate(
+                            planDb,
+                            dsCtx,
+                            explicitPreviousDb: prevDb,
+                            explicitSurveyDb: surveyDb,
+                            roleRegistry: roleRegistry);
+
+                        Logger.Info(
+                            $"  [实测统计] A={aggReport.TotalPlanPipeCount} 条 (初始总长={aggReport.InitialTotalPlanLengthMeters:F2}m), " +
+                            $"B={aggReport.TotalPreviousPipeCount} 条, C={aggReport.TotalSurveyRawCount}->{aggReport.TotalSurveyMergedCount} 条; " +
+                            $"待复核(ToRecheck)={aggReport.AutoReadyToRecheckCount} 条, 待核查(Pending)={aggReport.PendingManualReviewCount} 条");
+
+                        AssertTrue(
+                            aggReport.TotalPlanPipeCount == 256 &&
+                            aggReport.AllReviewItems.Count == 256 &&
+                            aggReport.TotalPreviousPipeCount == 317 &&
+                            aggReport.TotalSurveyRawCount == 5823,
+                            $"[三方全图聚合] 成功聚合 256 条规划管 A、317 条上版管 B、5823 条勘测管 C，每条 A 均产出唯一动态维护记录");
+
+                        AssertTrue(
+                            aggReport.AutoReadyToRecheckCount + aggReport.PendingManualReviewCount == 256 &&
+                            aggReport.AutoReadyToRecheckCount > 0 &&
+                            aggReport.PendingManualReviewCount > 0,
+                            $"[四态分流闭环] 256 条记录全部分流至待复核({aggReport.AutoReadyToRecheckCount})与待核查({aggReport.PendingManualReviewCount})");
+
+                        AssertTrue(
+                            roleRegistry.GetRecordsByRole(planDb, PipeSourceRole.PlanA).Count == 256 &&
+                            roleRegistry.GetRecordsByRole(prevDb, PipeSourceRole.PreviousB).Count == 317,
+                            "[角色血缘登记] SourceRoleRegistry 已准确登记 256 条 PlanA 与 317 条 PreviousB 角色记录");
+
+                        // 验证人工确认无对应 B/C 后单条重评从 Pending(E002) -> ToRecheck(CASE-05)
+                        CheckIssueItem unconfirmedNoneItem = aggReport.AllReviewItems.FirstOrDefault(i =>
+                            i.Status == IssueReviewStatus.Pending &&
+                            i.RulePayload is MaintenanceIssuePayload mp &&
+                            mp.MatchContext.MatchModeB == MatchConfirmationMode.UnconfirmedAutoNone &&
+                            mp.MatchContext.MatchModeC == MatchConfirmationMode.UnconfirmedAutoNone &&
+                            mp.MatchContext.PlanA.Diameter.IsComparableCircular);
+
+                        if (unconfirmedNoneItem != null)
+                        {
+                            var mp = (MaintenanceIssuePayload)unconfirmedNoneItem.RulePayload;
+                            mp.UserOverride.ConfirmNoB = true;
+                            mp.UserOverride.ConfirmNoC = true;
+                            RuleEvaluationResult reeval = matcher.ReevaluateSingleIssue(unconfirmedNoneItem);
+
+                            AssertTrue(
+                                unconfirmedNoneItem.Status == IssueReviewStatus.ToRecheck &&
+                                reeval?.PrimaryRecommendation?.CaseId == "CASE-05",
+                                $"[单条人工确认重评] 规划管 [{unconfirmedNoneItem.TargetHandle}] 确认无 B/C 后毫秒级重评进入待复核(CASE-05)");
+                        }
+                    }
+                }
             }
 
             string summary = $"[test_maint_rules] 测试完成：通过 {passed} 项，失败 {failed} 项。";
