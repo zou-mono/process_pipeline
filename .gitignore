@@ -83,3 +83,9 @@ fabric.properties
 **/obj/
 
 **/__pycache__
+
+# Office temporary lock and backup files
+~$*
+~WRL*.tmp
+*.wbk
+.~lock.*
