@@ -60,6 +60,7 @@ namespace process_pipeline.Commands
 
         public void ClearLayer(string layerName)
         {
+            using (Doc != null ? Doc.LockDocument() : null)
             using (Transaction tr = Db.TransactionManager.StartTransaction())
             {
                 LayerTable lt = (LayerTable)tr.GetObject(Db.LayerTableId, OpenMode.ForRead);

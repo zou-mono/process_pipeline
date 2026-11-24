@@ -46,3 +46,4 @@ using System.Runtime.InteropServices;
 [assembly: CommandClass(typeof(process_pipeline.Commands.MatchPipe))]
 [assembly: CommandClass(typeof(process_pipeline.Commands.CompareSegment))]
 [assembly: CommandClass(typeof(process_pipeline.Commands.MaintainPipe))]
+[assembly: CommandClass(typeof(process_pipeline.Commands.UnifiedMenuCommands))]

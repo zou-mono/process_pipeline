@@ -278,23 +278,37 @@ namespace process_pipeline.Core
         /// </summary>
         protected void WriteLog(string message)
         {
-            Ed.WriteMessage($"\n[管线处理工具] {message}");
+            Ed?.WriteMessage($"\n[管线处理工具] {message}");
         }
 
         internal void Run(string taskName, bool bOnlyUpdate = true, List<ObjectId> objectIds = null)
         {
             this.taskName = taskName;
 
-            IntPtr cadHandle = AcadApp.MainWindow.Handle;
+            bool isHeadless = Core.Config.ConfigManager.IsHeadlessOrSuppressedUi;
+            IntPtr cadHandle = IntPtr.Zero;
+            if (!isHeadless && AcadApp.MainWindow != null)
+            {
+                try
+                {
+                    cadHandle = AcadApp.MainWindow.Handle;
+                    if (cadHandle != IntPtr.Zero)
+                        WINAPI.EnableWindow(cadHandle, false);
+                }
+                catch { }
+            }
 
-            // 禁用 CAD 窗口
-            WINAPI.EnableWindow(cadHandle, false);
-
-            ProgressMeter pm = new ProgressMeter();
-            pm.Start($"{taskName}，按 [ESC] 键可中途取消...");
-
-            // 逼迫 CAD 立刻重绘界面，把进度条显示出来！
-            System.Windows.Forms.Application.DoEvents();
+            ProgressMeter pm = null;
+            if (!isHeadless)
+            {
+                try
+                {
+                    pm = new ProgressMeter();
+                    pm.Start($"{taskName}，按 [ESC] 键可中途取消...");
+                    System.Windows.Forms.Application.DoEvents();
+                }
+                catch { }
+            }
 
             CancellationTokenSource cts = new CancellationTokenSource();
             ProgressContext context = new ProgressContext(pm, cts);
@@ -315,7 +329,7 @@ namespace process_pipeline.Core
                 // 2. 统一处理取消
                 if (context.Token.IsCancellationRequested)
                 {
-                    Ed.WriteMessage("\n*** 操作已由用户中途取消 ***\n");
+                    Ed?.WriteMessage("\n*** 操作已由用户中途取消 ***\n");
                 }
                 else
                 {
@@ -329,21 +343,26 @@ namespace process_pipeline.Core
             catch (OperationCanceledException) 
             {
                 // 【新增这个 catch】专门接住 Step() 抛出的取消异常
-                Ed.WriteMessage("\n*** 操作已由用户中途取消 ***\n");
+                Ed?.WriteMessage("\n*** 操作已由用户中途取消 ***\n");
             }
             catch (System.Exception ex)
             {
-                Ed.WriteMessage($"\n执行 [{taskName}] 时发生错误: {ex.Message}");
+                Ed?.WriteMessage($"\n执行 [{taskName}] 时发生错误: {ex.Message}");
             }
             finally
             {
                 cts.Dispose();
-                pm.Stop();
-                pm.Dispose();
+                try { pm?.Stop(); pm?.Dispose(); } catch { }
 
                 // 恢复 CAD 窗口
-                WINAPI.EnableWindow(cadHandle, true);
-                AcadApp.MainWindow.Focus();
+                if (cadHandle != IntPtr.Zero)
+                {
+                    try { WINAPI.EnableWindow(cadHandle, true); } catch { }
+                }
+                if (!isHeadless && AcadApp.MainWindow != null)
+                {
+                    try { AcadApp.MainWindow.Focus(); } catch { }
+                }
             }
         }
 
@@ -406,7 +425,7 @@ namespace process_pipeline.Core
         /// </summary>
         protected virtual void OnSuccessVoid() 
         {
-            Ed.WriteMessage("\n操作执行完毕。\n");
+            Ed?.WriteMessage("\n操作执行完毕。\n");
         }
     }
 }

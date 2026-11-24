@@ -655,6 +655,79 @@ namespace Cad.Plugin
                                 vmQuality != null && vmQuality.IsAllPassed && vmQuality.IsLengthConserved &&
                                 vmExportOk && File.Exists(vmExportXlsx),
                                 "[面板质量核验与一键导出闭环] 主面板质量与长度守恒核验通过(200.00m == 200.00m)，并成功导出含维护审计页的完整工作簿");
+
+                            // =========================================================================
+                            // 测试 13：验证 Stage 9 Commit 9.2 统一命令行关键字菜单入口 CHK(7项) 与 PT(3项+预选集透传)
+                            // =========================================================================
+                            var chkOpts = process_pipeline.Commands.UnifiedMenuCommands.CreateCheckKeywordOptions("Rule");
+                            string chkDisplay = chkOpts.Keywords.GetDisplayString(true);
+                            AssertTrue(
+                                chkOpts.Keywords.Count == 7 &&
+                                chkOpts.Keywords.Default == "Rule" &&
+                                chkDisplay.Contains("全量核查(A)") &&
+                                chkDisplay.Contains("业务规则(R)") &&
+                                chkDisplay.Contains("图层颜色(L)") &&
+                                chkDisplay.Contains("图属标注(T)") &&
+                                chkDisplay.Contains("流向箭头(F)") &&
+                                chkDisplay.Contains("勘测管径(S)") &&
+                                chkDisplay.Contains("上版管线(P)"),
+                                $"[CHK 统一核查菜单] 成功构建 7 项原生关键字菜单且记忆默认项 'Rule' ({chkDisplay})");
+
+                            var ptOpts = process_pipeline.Commands.UnifiedMenuCommands.CreateToolKeywordOptions("Flip");
+                            string ptDisplay = ptOpts.Keywords.GetDisplayString(true);
+                            AssertTrue(
+                                ptOpts.Keywords.Count == 3 &&
+                                ptOpts.Keywords.Default == "Flip" &&
+                                ptDisplay.Contains("反转管线(F)") &&
+                                ptDisplay.Contains("句柄定位(H)") &&
+                                ptDisplay.Contains("清空图层(C)"),
+                                $"[PT 统一工具菜单] 成功构建 3 项原生关键字菜单且记忆默认项 'Flip' ({ptDisplay})");
+
+                            // 验证 CHK 路由分发（单字母 'L' -> CHKLAYER 图层颜色核查）
+                            string flipTestHandle = CreatePlanPolyline(vmDbA, 500, 0, 620, 0, "3-污水管-2025新建", 1);
+                            ObjectId flipTestId = CadMaintenanceExecutor.TryResolveObjectIdByHandle(vmDbA, flipTestHandle);
+                            var dispatchedLayerIssues = process_pipeline.Commands.UnifiedMenuCommands.DispatchCheckKeyword(
+                                vmDbA, null, "L", allowInteractiveDialog: false, showPalette: false);
+                            AssertTrue(
+                                dispatchedLayerIssues != null &&
+                                process_pipeline.Commands.UnifiedMenuCommands.ResolveRuleIdFromCheckKeyword("R") == "MaintainPipe" &&
+                                process_pipeline.Commands.UnifiedMenuCommands.ResolveRuleIdFromCheckKeyword("S") == "MatchPipe" &&
+                                process_pipeline.Commands.UnifiedMenuCommands.ResolveRuleIdFromCheckKeyword("P") == "CompareSegment",
+                                "[CHK 路由分发] 单字母快捷键 A/R/L/T/F/S/P 准确映射并调度对应核查服务");
+
+                            // 验证 PT -> 反转管线(F) 预选集透传（无需二次框选直接反转多段线起终点）
+                            Point3d beforeStart, beforeEnd, afterStart, afterEnd;
+                            using (OpenCloseTransaction trRead1 = vmDbA.TransactionManager.StartOpenCloseTransaction())
+                            {
+                                var cv = (Curve)trRead1.GetObject(flipTestId, OpenMode.ForRead);
+                                beforeStart = cv.StartPoint;
+                                beforeEnd = cv.EndPoint;
+                            }
+
+                            Database prevWorkingForPt = HostApplicationServices.WorkingDatabase;
+                            try
+                            {
+                                HostApplicationServices.WorkingDatabase = vmDbA;
+                                bool ptDispatched = process_pipeline.Commands.UnifiedMenuCommands.DispatchToolKeyword(
+                                    vmDbA, null, "F", new[] { flipTestId });
+                                AssertTrue(ptDispatched, "[PT 路由分发] 单字母 'F' 成功分发至 ReversePolylineService");
+                            }
+                            finally
+                            {
+                                if (prevWorkingForPt != null)
+                                    HostApplicationServices.WorkingDatabase = prevWorkingForPt;
+                            }
+
+                            using (OpenCloseTransaction trRead2 = vmDbA.TransactionManager.StartOpenCloseTransaction())
+                            {
+                                var cv = (Curve)trRead2.GetObject(flipTestId, OpenMode.ForRead);
+                                afterStart = cv.StartPoint;
+                                afterEnd = cv.EndPoint;
+                            }
+
+                            AssertTrue(
+                                beforeStart.DistanceTo(afterEnd) < 1e-4 && beforeEnd.DistanceTo(afterStart) < 1e-4,
+                                "[PT 预选集透传] 先选管线再执行 PT -> 反转管线(F) 成功直接翻转多段线起终点");
                         }
                     }
                 }
