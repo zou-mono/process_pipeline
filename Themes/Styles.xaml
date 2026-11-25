@@ -152,6 +152,71 @@
     </Setter>
   </Style>
 
+  <!-- ==================== AutoCAD 2019 原生工具栏状态切换按钮样式 (22x22 ToggleButton, UxTheme TP_BUTTON 透蓝激活膜，Stage 9 Commit 9.3) ==================== -->
+  <Style x:Key="CadToolbarToggleButtonStyle" TargetType="ToggleButton">
+    <Setter Property="Width" Value="22"/>
+    <Setter Property="Height" Value="22"/>
+    <Setter Property="Padding" Value="0"/>
+    <Setter Property="Margin" Value="0,0,2,0"/>
+    <Setter Property="Background" Value="{DynamicResource Brush.ToolBar.Button.Background}"/>
+    <Setter Property="BorderBrush" Value="{DynamicResource Brush.ToolBar.Button.Border}"/>
+    <Setter Property="Foreground" Value="{DynamicResource Brush.DataGrid.Text.Foreground}"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="SnapsToDevicePixels" Value="True"/>
+    <Setter Property="UseLayoutRounding" Value="True"/>
+    <Setter Property="ToolTipService.InitialShowDelay" Value="120"/>
+    <Setter Property="ToolTipService.BetweenShowDelay" Value="50"/>
+    <Setter Property="ToolTipService.ShowDuration" Value="15000"/>
+    <Setter Property="ToolTipService.ShowOnDisabled" Value="True"/>
+    <Setter Property="ToolTipService.Placement" Value="Bottom"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="ToggleButton">
+          <Grid Width="{TemplateBinding Width}"
+                Height="{TemplateBinding Height}"
+                SnapsToDevicePixels="True"
+                UseLayoutRounding="True">
+            <Border x:Name="BtnFill"
+                    Margin="1"
+                    Background="{TemplateBinding Background}"
+                    CornerRadius="0"
+                    SnapsToDevicePixels="True"/>
+            <Border x:Name="BtnBorder"
+                    Background="Transparent"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="0"
+                    Padding="{TemplateBinding Padding}"
+                    SnapsToDevicePixels="True">
+              <ContentPresenter x:Name="BtnContent"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center"
+                                RecognizesAccessKey="True"/>
+            </Border>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+              <Setter TargetName="BtnFill" Property="Background" Value="{DynamicResource Brush.ToolBar.Button.HoverBackground}"/>
+              <Setter TargetName="BtnBorder" Property="BorderBrush" Value="{DynamicResource Brush.ToolBar.Button.HoverBorder}"/>
+            </Trigger>
+            <Trigger Property="IsChecked" Value="True">
+              <Setter TargetName="BtnFill" Property="Background" Value="{DynamicResource Brush.ToolBar.Button.PressedBackground}"/>
+              <Setter TargetName="BtnBorder" Property="BorderBrush" Value="{DynamicResource Brush.ToolBar.Button.PressedBorder}"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+              <Setter TargetName="BtnFill" Property="Background" Value="{DynamicResource Brush.ToolBar.Button.PressedBackground}"/>
+              <Setter TargetName="BtnBorder" Property="BorderBrush" Value="{DynamicResource Brush.ToolBar.Button.PressedBorder}"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False">
+              <Setter TargetName="BtnContent" Property="Opacity" Value="0.38"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
   <!-- ==================== AutoCAD 2019 工具栏双线蚀刻分隔线样式 (adui23.dll CAdUiToolBar 1px暗线 + 1px亮线) ==================== -->
   <Style x:Key="CadToolbarSeparatorStyle" TargetType="Border">
     <Setter Property="Width" Value="2"/>

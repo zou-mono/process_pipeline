@@ -89,7 +89,7 @@ namespace process_pipeline.Core
 
         private void DocumentManager_DocumentToBeDestroyed(object sender, Autodesk.AutoCAD.ApplicationServices.DocumentCollectionEventArgs e)
         {
-            if (e?.Document != null && ReferenceEquals(_subscribedDocument, e.Document))
+            if (e?.Document != null && Equals(_subscribedDocument, e.Document))
             {
                 AttachToDocument(null);
             }
@@ -97,7 +97,7 @@ namespace process_pipeline.Core
 
         private void AttachToDocument(Autodesk.AutoCAD.ApplicationServices.Document doc)
         {
-            if (ReferenceEquals(_subscribedDocument, doc))
+            if (Equals(_subscribedDocument, doc))
                 return;
 
             if (_subscribedDocument != null)

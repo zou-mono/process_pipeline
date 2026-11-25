@@ -102,12 +102,12 @@ namespace process_pipeline.Core.Maintenance
                 activeDoc = null;
             }
 
-            bool needDocLock = activeDoc != null && ReferenceEquals(activeDoc.Database, _planDb);
-            DocumentLock docLock = needDocLock ? activeDoc.LockDocument() : null;
+            bool isActiveDocDb = activeDoc != null && WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, _planDb);
+            DocumentLock docLock = isActiveDocDb ? WorkbenchXrefManager.AcquireDocumentLockIfNeeded(_planDb) : null;
 
             try
             {
-                if (needDocLock)
+                if (isActiveDocDb)
                 {
                     try
                     {
@@ -151,7 +151,7 @@ namespace process_pipeline.Core.Maintenance
 
                 DocumentSessionManager.GetOrCreateSession(_planDb)?.DatasetContext.InvalidatePreviousData();
 
-                if (needDocLock && affectedIssues.Count > 0)
+                if (isActiveDocDb && affectedIssues.Count > 0)
                 {
                     try { _planDb.TransactionManager?.QueueForGraphicsFlush(); } catch { }
                     try { activeDoc.TransactionManager?.FlushGraphics(); } catch { }
@@ -178,12 +178,12 @@ namespace process_pipeline.Core.Maintenance
                 activeDoc = null;
             }
 
-            bool needDocLock = activeDoc != null && ReferenceEquals(activeDoc.Database, _planDb);
-            DocumentLock docLock = needDocLock ? activeDoc.LockDocument() : null;
+            bool isActiveDocDb = activeDoc != null && WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, _planDb);
+            DocumentLock docLock = isActiveDocDb ? WorkbenchXrefManager.AcquireDocumentLockIfNeeded(_planDb) : null;
 
             try
             {
-                if (needDocLock)
+                if (isActiveDocDb)
                 {
                     try
                     {
@@ -223,7 +223,7 @@ namespace process_pipeline.Core.Maintenance
 
                 DocumentSessionManager.GetOrCreateSession(_planDb)?.DatasetContext.InvalidatePreviousData();
 
-                if (needDocLock && restoredIssues.Count > 0)
+                if (isActiveDocDb && restoredIssues.Count > 0)
                 {
                     try { _planDb.TransactionManager?.QueueForGraphicsFlush(); } catch { }
                     try { activeDoc.TransactionManager?.FlushGraphics(); } catch { }

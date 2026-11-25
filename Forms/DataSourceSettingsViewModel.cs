@@ -446,7 +446,7 @@ namespace process_pipeline.Forms
                 {
                     foreach (Document doc in docManager)
                     {
-                        if (doc?.Database == null || ReferenceEquals(doc.Database, _activePlanDb))
+                        if (doc?.Database == null || Core.Maintenance.WorkbenchXrefManager.IsSameDatabase(doc.Database, _activePlanDb))
                             continue;
 
                         string filePath = string.Empty;
@@ -565,7 +565,7 @@ namespace process_pipeline.Forms
                     break;
                 case DataSourceKind.OpenMdiDocument:
                     var matchMdi = OpenMdiDocuments.FirstOrDefault(m =>
-                        ReferenceEquals(m.Database, desc.InMemoryDatabase) ||
+                        Core.Maintenance.WorkbenchXrefManager.IsSameDatabase(m.Database, desc.InMemoryDatabase) ||
                         (!string.IsNullOrWhiteSpace(m.FilePath) &&
                          !string.IsNullOrWhiteSpace(desc.FilePath) &&
                          string.Equals(m.FilePath, desc.FilePath, StringComparison.OrdinalIgnoreCase)));
@@ -606,7 +606,7 @@ namespace process_pipeline.Forms
                     break;
                 case DataSourceKind.OpenMdiDocument:
                     var matchMdi = OpenMdiDocuments.FirstOrDefault(m =>
-                        ReferenceEquals(m.Database, desc.InMemoryDatabase) ||
+                        Core.Maintenance.WorkbenchXrefManager.IsSameDatabase(m.Database, desc.InMemoryDatabase) ||
                         (!string.IsNullOrWhiteSpace(m.FilePath) &&
                          !string.IsNullOrWhiteSpace(desc.FilePath) &&
                          string.Equals(m.FilePath, desc.FilePath, StringComparison.OrdinalIgnoreCase)));

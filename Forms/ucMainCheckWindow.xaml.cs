@@ -81,6 +81,10 @@ namespace process_pipeline.Forms
             if (this.DataContext is MainCheckWindowViewModel viewModel)
             {
                 viewModel.UpdateFromIssues(data, isIncremental: false);
+                if (!ConfigManager.IsHeadlessOrSuppressedUi)
+                {
+                    viewModel.RefreshDataSourceSummaryText(AcadApp.DocumentManager?.MdiActiveDocument?.Database);
+                }
             }
         }
 
@@ -634,6 +638,7 @@ namespace process_pipeline.Forms
         public ICommand MaintOption3Command { get; }
         public ICommand VerifyMaintenanceQualityCommand { get; }
         public ICommand DetachMaintenanceXrefsCommand { get; }
+        public ICommand ToggleReferenceXrefCommand { get; }
         public ICommand UndoCommand { get; }
         public ICommand RedoCommand { get; }
         public ICommand CadSelectionChangedCommand { get; }
@@ -666,7 +671,8 @@ namespace process_pipeline.Forms
             MaintOption2Command = new RelayCommand(_ => ExecuteDynamicMaintOption(1), _ => GetDynamicMaintOptions().Count > 1);
             MaintOption3Command = new RelayCommand(_ => ExecuteDynamicMaintOption(2), _ => GetDynamicMaintOptions().Count > 2);
             VerifyMaintenanceQualityCommand = new RelayCommand(_ => ExecuteVerifyMaintenanceQuality(), _ => HasMaintenanceSessionRecords());
-            DetachMaintenanceXrefsCommand = new RelayCommand(_ => ExecuteDetachMaintenanceXrefs(), _ => HasMaintenanceSessionRecords());
+            DetachMaintenanceXrefsCommand = new RelayCommand(_ => ExecuteDetachMaintenanceXrefs(), _ => HasAttachedReferenceXrefs() || HasMaintenanceSessionRecords());
+            ToggleReferenceXrefCommand = new RelayCommand(_ => ExecuteToggleReferenceXrefs());
             UndoCommand = new RelayCommand(_ => ExecuteUndo(), _ => ActiveUndoRedoManager.CanUndo);
             RedoCommand = new RelayCommand(_ => ExecuteRedo(), _ => ActiveUndoRedoManager.CanRedo);
             CadSelectionChangedCommand = new RelayCommand(_ => OnImpliedSelectionChanged());
@@ -3185,13 +3191,19 @@ namespace process_pipeline.Forms
                 ? System.Windows.Visibility.Visible
                 : System.Windows.Visibility.Collapsed;
 
+        public System.Windows.Visibility DetachReferenceXrefsMenuVisibility =>
+            (HasAttachedReferenceXrefs() || MaintenanceToolsMenuVisibility == System.Windows.Visibility.Visible)
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
         public System.Windows.Visibility MaintenanceSeparatorVisibility =>
             (ExecuteMaintenanceMenuVisibility == System.Windows.Visibility.Visible ||
              ConfirmNoBAndNoCMenuVisibility == System.Windows.Visibility.Visible ||
              ConfirmNoPreviousBMenuVisibility == System.Windows.Visibility.Visible ||
              ConfirmNoSurveyCMenuVisibility == System.Windows.Visibility.Visible ||
              MaintOption1Visibility == System.Windows.Visibility.Visible ||
-             MaintenanceToolsMenuVisibility == System.Windows.Visibility.Visible)
+             MaintenanceToolsMenuVisibility == System.Windows.Visibility.Visible ||
+             DetachReferenceXrefsMenuVisibility == System.Windows.Visibility.Visible)
                 ? System.Windows.Visibility.Visible
                 : System.Windows.Visibility.Collapsed;
 
@@ -3466,10 +3478,172 @@ namespace process_pipeline.Forms
 
             var xrefMgr = new WorkbenchXrefManager();
             int count = xrefMgr.DetachReferenceXrefs(planDb);
+            RefreshReferenceXrefState(planDb);
             StatusText = count > 0
-                ? $"已成功卸载 {count} 个动态维护外部参照底图，当前主图已恢复独立纯净成果状态"
-                : "当前主图中无已挂载的动态维护外部参照";
+                ? $"已成功卸载 {count} 个外部参照底图，当前主图已恢复独立纯净成果状态"
+                : "当前主图中无已挂载的参考底图外部参照";
             return count;
+        }
+
+        private bool _isReferenceXrefVisible;
+        private int _attachedReferenceXrefCount;
+        private string _attachedReferenceXrefNamesText = string.Empty;
+
+        /// <summary>
+        /// 当前活动主图中参考底图（REF_上版数据 / REF_勘测数据）是否处于已挂载且可见状态（供顶部工具栏底图 ToggleButton 绑定，Stage 9 Commit 9.3）。
+        /// </summary>
+        public bool IsReferenceXrefVisible => _isReferenceXrefVisible;
+
+        /// <summary>
+        /// 顶部工具栏 `[参考底图]` 切换按钮的双层卡片悬停提示文本（Stage 9 Commit 9.3）。
+        /// </summary>
+        public string ReferenceXrefToolTipText
+        {
+            get
+            {
+                if (_attachedReferenceXrefCount <= 0)
+                {
+                    return "参考底图显隐（当前：未挂载）\n点击自动按已关联的数据源路径挂载并显示上版数据（REF_上版数据）与勘测数据（REF_勘测数据）外部参照底图。";
+                }
+
+                if (_isReferenceXrefVisible)
+                {
+                    return $"参考底图显隐（当前：已显示 {_attachedReferenceXrefNamesText}）\n点击一键关闭已挂载外部参照图层（与 CAD 原生 LAYER 图层开关完全同步）；再次点击或通过 LAYER 管理器均可随时恢复显示。";
+                }
+
+                return $"参考底图显隐（当前：已隐藏 {_attachedReferenceXrefNamesText}）\n点击一键开启已挂载外部参照图层（也可在 CAD 原生 LAYER 管理器中单独点亮任意子图层）。";
+            }
+        }
+
+        public bool HasAttachedReferenceXrefs(AcadDb.Database explicitPlanDb = null)
+        {
+            var planDb = explicitPlanDb ?? _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            if (planDb == null)
+                return false;
+
+            try
+            {
+                var summary = new WorkbenchXrefManager().GetReferenceXrefVisibilitySummary(planDb);
+                return summary.AttachedCount > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 同步刷新当前文档的参考底图挂载与可见性状态（驱动工具栏 ToggleButton 激活膜与悬停提示更新）。
+        /// </summary>
+        public void RefreshReferenceXrefState(AcadDb.Database explicitPlanDb = null)
+        {
+            var planDb = explicitPlanDb ?? _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            int attachedCount = 0;
+            int visibleCount = 0;
+            string namesText = string.Empty;
+
+            if (planDb != null)
+            {
+                try
+                {
+                    var summary = new WorkbenchXrefManager().GetReferenceXrefVisibilitySummary(planDb);
+                    attachedCount = summary.AttachedCount;
+                    visibleCount = summary.VisibleCount;
+                    namesText = summary.AttachedNames != null && summary.AttachedNames.Count > 0
+                        ? string.Join("、", summary.AttachedNames)
+                        : string.Empty;
+                }
+                catch
+                {
+                    // 忽略瞬态读取异常
+                }
+            }
+
+            bool newVisible = visibleCount > 0;
+            bool changed = (_isReferenceXrefVisible != newVisible) ||
+                           (_attachedReferenceXrefCount != attachedCount) ||
+                           !string.Equals(_attachedReferenceXrefNamesText, namesText, StringComparison.Ordinal);
+
+            _isReferenceXrefVisible = newVisible;
+            _attachedReferenceXrefCount = attachedCount;
+            _attachedReferenceXrefNamesText = namesText;
+
+            if (changed)
+            {
+                OnPropertyChanged(nameof(IsReferenceXrefVisible));
+                OnPropertyChanged(nameof(ReferenceXrefToolTipText));
+                OnPropertyChanged(nameof(DetachReferenceXrefsMenuVisibility));
+                OnPropertyChanged(nameof(MaintenanceSeparatorVisibility));
+                CommandManager.InvalidateRequerySuggested();
+            }
+        }
+
+        /// <summary>
+        /// 响应工具栏 `[参考底图]` 快捷显隐切换按钮（Stage 9 Commit 9.3）：
+        /// 1. 若当前主图尚未挂载参考底图，自动按当前会话或 Config.json 记忆数据源挂载并显示；
+        /// 2. 若当前底图处于显示状态，毫秒级切换为隐藏；
+        /// 3. 若当前底图处于隐藏状态，毫秒级恢复显示。
+        /// </summary>
+        public bool ExecuteToggleReferenceXrefs(AcadDb.Database explicitPlanDb = null)
+        {
+            var planDb = explicitPlanDb ?? _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            if (planDb == null)
+            {
+                StatusText = "当前无活动 CAD 文档，无法切换参考底图显示状态";
+                return false;
+            }
+
+            _activeDatabase = planDb;
+            var xrefMgr = new WorkbenchXrefManager();
+            var summary = xrefMgr.GetReferenceXrefVisibilitySummary(planDb);
+
+            if (summary.AttachedCount == 0)
+            {
+                var session = DocumentSessionManager.GetOrCreateSession(planDb);
+                var ctx = session?.DatasetContext ?? new Core.DataSource.PipeDatasetContext();
+                bool hasValidSource = (ctx.PreviousDataSource != null && ctx.PreviousDataSource.IsValid) ||
+                                      (ctx.SurveyDataSource != null && ctx.SurveyDataSource.IsValid);
+                if (!hasValidSource)
+                {
+                    var dsSvc = new Core.DataSource.DataSourceService();
+                    dsSvc.TryAutoResolveDataSources(planDb, ctx, needPreviousData: true, needSurveyData: true);
+                }
+
+                xrefMgr.EnsureDataSourceOverlayXrefs(planDb, ctx, includePrevious: true, includeSurvey: true, forceVisible: true);
+                RefreshReferenceXrefState(planDb);
+
+                if (_attachedReferenceXrefCount > 0)
+                {
+                    string warnSuffix = xrefMgr.LastWarnings.Count > 0
+                        ? $"（注意：{string.Join("；", xrefMgr.LastWarnings)}）"
+                        : string.Empty;
+                    StatusText = $"已自动挂载并显示参考底图：{_attachedReferenceXrefNamesText}{warnSuffix}";
+                    return true;
+                }
+
+                StatusText = xrefMgr.LastWarnings.Count > 0
+                    ? $"挂载参考底图失败：{string.Join("；", xrefMgr.LastWarnings)}"
+                    : "尚未关联有效的外部上版或勘测图纸，请先点击工具栏【数据源】配置路径";
+                return false;
+            }
+
+            bool targetVisible = summary.VisibleCount == 0;
+            try
+            {
+                xrefMgr.SetReferenceXrefsVisibility(planDb, targetVisible);
+            }
+            catch (Exception ex)
+            {
+                RefreshReferenceXrefState(planDb);
+                StatusText = $"切换参考底图显示状态失败：{ex.Message}";
+                return _isReferenceXrefVisible;
+            }
+
+            RefreshReferenceXrefState(planDb);
+            StatusText = targetVisible
+                ? $"已开启参考底图图层（{_attachedReferenceXrefNamesText}），与 CAD 原生 LAYER 图层管理器实时同步"
+                : $"已关闭参考底图图层（{_attachedReferenceXrefNamesText}），再次点击【参考底图】按钮或在 LAYER 中可随时点亮任意子图层";
+            return _isReferenceXrefVisible;
         }
 
         /// <summary>
@@ -3602,15 +3776,22 @@ namespace process_pipeline.Forms
         /// </summary>
         public void RefreshDataSourceSummaryText(AcadDb.Database targetDb = null)
         {
-            var db = targetDb ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            var db = targetDb ?? _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
             if (db == null)
             {
                 DataSourceSummaryText = "数据源: 未关联活动文档";
+                RefreshReferenceXrefState(null);
                 return;
+            }
+
+            if (targetDb != null && _activeDatabase == null)
+            {
+                _activeDatabase = targetDb;
             }
 
             var session = DocumentSessionManager.GetOrCreateSession(db);
             DataSourceSummaryText = CheckPipelineCoordinator.FormatDataSourceSummary(session?.DatasetContext);
+            RefreshReferenceXrefState(db);
         }
 
         /// <summary>
@@ -4800,9 +4981,17 @@ namespace process_pipeline.Forms
             Action updateAction = () =>
             {
                 _currentControl.UpdateIssueItems(items, isIncremental);
-                if (!isIncremental && !string.IsNullOrWhiteSpace(activeRuleId))
+                if (!isIncremental)
                 {
-                    (_currentControl.DataContext as MainCheckWindowViewModel)?.ActivateRuleInView(activeRuleId);
+                    var vm = _currentControl.DataContext as MainCheckWindowViewModel;
+                    if (!ConfigManager.IsHeadlessOrSuppressedUi)
+                    {
+                        vm?.RefreshDataSourceSummaryText(AcadApp.DocumentManager?.MdiActiveDocument?.Database);
+                    }
+                    if (!string.IsNullOrWhiteSpace(activeRuleId))
+                    {
+                        vm?.ActivateRuleInView(activeRuleId);
+                    }
                 }
             };
 
@@ -4823,6 +5012,29 @@ namespace process_pipeline.Forms
         {
             Show(new Dictionary<ObjectId, CheckIssueItem>());
             UpdateIssueItems(items, isIncremental: false, activeRuleId: activeRuleId);
+        }
+
+        /// <summary>
+        /// 当用户在 CAD 原生 LAYER 管理器中手动开关/冻结 REF_*|* 外部参照图层时，实时同步工具栏 `[参考底图]` 按钮激活状态。
+        /// </summary>
+        public void SyncReferenceXrefToolbarState(AcadDb.Database targetDb = null)
+        {
+            if (_currentControl == null)
+                return;
+
+            Action syncAction = () =>
+            {
+                (_currentControl.DataContext as MainCheckWindowViewModel)?.RefreshReferenceXrefState(targetDb);
+            };
+
+            if (!_currentControl.Dispatcher.CheckAccess())
+            {
+                _currentControl.Dispatcher.Invoke(syncAction);
+            }
+            else
+            {
+                syncAction();
+            }
         }
 
         /// <summary>

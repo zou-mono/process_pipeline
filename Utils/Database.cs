@@ -73,6 +73,8 @@ namespace process_pipeline.Utils
         // 按每项已激活核查规则（RuleId）分别记录各自受影响的 ObjectId 集合，避免单图元修改连带触发无关规则全量重算
         private static Dictionary<string, HashSet<ObjectId>> _changedObjectIdsByRuleId =
             new Dictionary<string, HashSet<ObjectId>>(StringComparer.OrdinalIgnoreCase);
+        // 标记用户在 CAD 原生 LAYER 管理器中手动开关/冻结了 REF_*|* 外部参照图层，用于在 Idle 时同步刷新工具栏 [参考底图] 按钮状态
+        private static bool _xrefLayerStateChanged = false;
         private static int _suppressEventDepth = 0;
         private Document _currentDoc;
         private AcadDb.Database _currentDb;
@@ -160,7 +162,7 @@ namespace process_pipeline.Utils
                 {
                 }
             }
-            if (doc != null && !ReferenceEquals(doc, targetDoc))
+            if (doc != null && !Equals(doc, targetDoc))
             {
                 try
                 {
@@ -173,6 +175,7 @@ namespace process_pipeline.Utils
             _currentDoc = null;
             _changedObjectIds?.Clear();
             _changedObjectIdsByRuleId?.Clear();
+            _xrefLayerStateChanged = false;
             Application.Idle -= SafeRefreshPalette_Idle;
         }
 
@@ -216,6 +219,14 @@ namespace process_pipeline.Utils
         private void Db_ObjectChanged(object sender, ObjectEventArgs e)
         {
             if (_suppressEventDepth > 0) return;
+            if (e.DBObject is LayerTableRecord ltr &&
+                Core.Maintenance.WorkbenchXrefManager.IsXrefDependentLayerName(ltr.Name))
+            {
+                _xrefLayerStateChanged = true;
+                Application.Idle -= SafeRefreshPalette_Idle;
+                Application.Idle += SafeRefreshPalette_Idle;
+                return;
+            }
             ArrowCacheManager.UpdateArrow(e.DBObject);
             RecordIfTargetObject(e.DBObject);
         }
@@ -334,7 +345,19 @@ namespace process_pipeline.Utils
             Application.Idle -= SafeRefreshPalette_Idle;
         
             Document doc = Application.DocumentManager.MdiActiveDocument;
-            if (doc?.Database == null || _changedObjectIds == null || _changedObjectIds.Count == 0) return;
+            if (doc?.Database == null)
+                return;
+
+            if (_xrefLayerStateChanged)
+            {
+                _xrefLayerStateChanged = false;
+                if (palCheckPipe.Instance.IsVisible)
+                {
+                    palCheckPipe.Instance.SyncReferenceXrefToolbarState(doc.Database);
+                }
+            }
+
+            if (_changedObjectIds == null || _changedObjectIds.Count == 0) return;
 
             // 1. 把收集到的 ID 拿出来（仅保留属于当前活动文档 Database 的有效 ObjectId），并立刻清空集合
             List<ObjectId> idsToProcess = _changedObjectIds

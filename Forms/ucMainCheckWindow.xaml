@@ -702,9 +702,15 @@
               ToolTip="{Binding DataSourceToolTipText}">
         <ContentControl Template="{StaticResource IconTemplate.DataSource}" Width="20" Height="20" Focusable="False"/>
       </Button>
+      <ToggleButton Style="{StaticResource CadToolbarToggleButtonStyle}"
+                    IsChecked="{Binding IsReferenceXrefVisible, Mode=OneWay}"
+                    Command="{Binding ToggleReferenceXrefCommand}"
+                    ToolTip="{Binding ReferenceXrefToolTipText}">
+        <ContentControl Template="{StaticResource IconTemplate.ReferenceXref}" Width="20" Height="20" Focusable="False"/>
+      </ToggleButton>
       <Button Style="{StaticResource CadToolbarIconButtonStyle}"
               Command="{Binding RunFullCheckCommand}"
-              ToolTip="一键全量核查&#x0a;按顺序执行全部六项管线核查与动态维护规则，并将检出的记录汇总展示在右侧列表中。">
+              ToolTip="一键全量核查 (CHKALL)&#x0a;按顺序执行全部五项基础质检核查（图层颜色、图属标注、流向箭头、勘测管径、上版管线），并自动挂载关联参考底图。">
         <ContentControl Template="{StaticResource IconTemplate.FullCheck}" Width="20" Height="20" Focusable="False"/>
       </Button>
       <Border Style="{StaticResource CadToolbarSeparatorStyle}"/>
@@ -1010,9 +1016,9 @@
                     <ContentControl Template="{StaticResource IconTemplate.FullCheck}" Width="16" Height="16" Focusable="False"/>
                   </MenuItem.Icon>
                 </MenuItem>
-                <MenuItem Header="动态维护：卸载参考外部参照完成归档"
+                <MenuItem Header="参考底图：卸载外部参照完成归档"
                           Command="{Binding DetachMaintenanceXrefsCommand}"
-                          Visibility="{Binding MaintenanceToolsMenuVisibility}">
+                          Visibility="{Binding DetachReferenceXrefsMenuVisibility}">
                   <MenuItem.Icon>
                     <ContentControl Template="{StaticResource IconTemplate.ClearSelection}" Width="16" Height="16" Focusable="False"/>
                   </MenuItem.Icon>

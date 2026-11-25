@@ -103,8 +103,8 @@ namespace process_pipeline.Commands
 
                 int reversedCount = 0;
 
-                bool isActiveDocDb = Doc != null && ReferenceEquals(Doc.Database, Db);
-                using (DocumentLock docLock = isActiveDocDb ? Doc.LockDocument() : null) { 
+                bool isActiveDocDb = Doc != null && Core.Maintenance.WorkbenchXrefManager.IsSameDatabase(Doc.Database, Db);
+                using (DocumentLock docLock = isActiveDocDb ? Core.Maintenance.WorkbenchXrefManager.AcquireDocumentLockIfNeeded(Db) : null) { 
                     using (Transaction tr = Db.TransactionManager.StartTransaction())
                     {
                         try

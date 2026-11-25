@@ -728,6 +728,245 @@ namespace Cad.Plugin
                             AssertTrue(
                                 beforeStart.DistanceTo(afterEnd) < 1e-4 && beforeEnd.DistanceTo(afterStart) < 1e-4,
                                 "[PT 预选集透传] 先选管线再执行 PT -> 反转管线(F) 成功直接翻转多段线起终点");
+
+                            // =========================================================================
+                            // 测试 14：验证 Stage 9 Commit 9.3 确认数据源/跨图核查自动挂载 Overlay Xref 及工具栏底图快捷显隐切换
+                            // =========================================================================
+                            // 14.0 回归校验：Document.Database 每次访问均创建新托管包装实例（ReferenceEquals 恒为 false），
+                            // 必须通过 WorkbenchXrefManager.IsSameDatabase 比较底层 UnmanagedObject 指针以保证实机自动挂载与 DocumentLock 100% 生效
+                            Database docDbWrap1 = Doc?.Database;
+                            Database docDbWrap2 = Doc?.Database;
+                            if (docDbWrap1 != null && docDbWrap2 != null)
+                            {
+                                AssertTrue(
+                                    !ReferenceEquals(docDbWrap1, docDbWrap2) &&
+                                    WorkbenchXrefManager.IsSameDatabase(docDbWrap1, docDbWrap2) &&
+                                    !WorkbenchXrefManager.IsSameDatabase(docDbWrap1, vmDbA),
+                                    "[底层指针等价性防漏锁] Document.Database 双次包装实例通过 IsSameDatabase 精确识别同一 AcDbDatabase* 指针且与后台库严格区分");
+                            }
+
+                            CheckPipelineCoordinator.ForceAutoAttachOverlayXrefsForTesting = true;
+                            try
+                            {
+                                var xrefTestVm = new process_pipeline.Forms.MainCheckWindowViewModel();
+                                xrefTestVm.CustomDataSourceDialogLauncher = dsVm =>
+                                {
+                                    dsVm.PreviousExternalFilePath = vmSandboxB;
+                                    dsVm.SurveyExternalFilePath = vmSandboxC;
+                                    return dsVm.ConfirmAndSave();
+                                };
+
+                                // 14.1 点击【数据源】确认后立即自动挂载 REF_上版数据 与 REF_勘测数据，且工具栏状态为可见 (IsReferenceXrefVisible = true)
+                                xrefTestVm.ExecuteOpenDataSourceSettings(vmDbA);
+                                var xrefMgr93 = new WorkbenchXrefManager();
+                                var sumAfterDs = xrefMgr93.GetReferenceXrefVisibilitySummary(vmDbA);
+                                AssertTrue(
+                                    sumAfterDs.AttachedCount == 2 &&
+                                    sumAfterDs.VisibleCount == 2 &&
+                                    xrefTestVm.IsReferenceXrefVisible &&
+                                    xrefTestVm.ReferenceXrefToolTipText.Contains("已显示"),
+                                    $"[数据源确认自动挂载] 确认数据源后立即自动挂载并显示 2 个 Overlay Xref ({string.Join(",", sumAfterDs.AttachedNames)})");
+
+                                // 14.2 点击工具栏【参考底图】按钮：基于原生 LAYER 图层开关 (LayerTableRecord.IsOff) 切换显隐，且始终保持 BlockReference.Visible = true 不锁死 LAYER
+                                bool afterHide = xrefTestVm.ExecuteToggleReferenceXrefs(vmDbA);
+                                bool vmVisibleAfterHide = xrefTestVm.IsReferenceXrefVisible;
+                                var sumAfterHide = xrefMgr93.GetReferenceXrefVisibilitySummary(vmDbA);
+
+                                bool allXrefBlockRefsRemainVisible = true;
+                                bool allXrefLayersTurnedOff = true;
+                                ObjectId onePrevDepLayerId = ObjectId.Null;
+                                ObjectId onePrevAttrDepLayerId = ObjectId.Null;
+                                using (OpenCloseTransaction trInspect = vmDbA.TransactionManager.StartOpenCloseTransaction())
+                                {
+                                    BlockTable btInsp = (BlockTable)trInspect.GetObject(vmDbA.BlockTableId, OpenMode.ForRead);
+                                    BlockTableRecord msInsp = (BlockTableRecord)trInspect.GetObject(btInsp[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+                                    foreach (ObjectId eid in msInsp)
+                                    {
+                                        if (eid.IsNull || eid.IsErased) continue;
+                                        if (trInspect.GetObject(eid, OpenMode.ForRead, false) is BlockReference brInsp)
+                                        {
+                                            BlockTableRecord refBtr = (BlockTableRecord)trInspect.GetObject(brInsp.BlockTableRecord, OpenMode.ForRead);
+                                            if ((refBtr.IsFromExternalReference || refBtr.IsFromOverlayReference) && !brInsp.Visible)
+                                            {
+                                                allXrefBlockRefsRemainVisible = false;
+                                            }
+                                        }
+                                    }
+
+                                    LayerTable ltInsp = (LayerTable)trInspect.GetObject(vmDbA.LayerTableId, OpenMode.ForRead);
+                                    foreach (ObjectId lid in ltInsp)
+                                    {
+                                        if (lid.IsNull || lid.IsErased) continue;
+                                        var ltrInsp = (LayerTableRecord)trInspect.GetObject(lid, OpenMode.ForRead);
+                                        if (WorkbenchXrefManager.IsXrefDependentLayerName(ltrInsp.Name))
+                                        {
+                                            if (!ltrInsp.IsOff)
+                                                allXrefLayersTurnedOff = false;
+                                            if (ltrInsp.Name.StartsWith(WorkbenchXrefManager.DefaultPreviousXrefName + "|", StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                if (ltrInsp.Name.IndexOf("属性", StringComparison.OrdinalIgnoreCase) >= 0)
+                                                    onePrevAttrDepLayerId = lid;
+                                                else if (onePrevDepLayerId.IsNull)
+                                                    onePrevDepLayerId = lid;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 模拟用户在隐藏状态下打开原生 LAYER 管理器局部点亮 1 个子图层：按钮状态自动联动变为已显示 (IsReferenceXrefVisible = true)
+                                if (!onePrevDepLayerId.IsNull)
+                                {
+                                    Database prevWLayer = HostApplicationServices.WorkingDatabase;
+                                    try
+                                    {
+                                        HostApplicationServices.WorkingDatabase = vmDbA;
+                                        using (Transaction trManualLayer = vmDbA.TransactionManager.StartTransaction())
+                                        {
+                                            var ltrSingle = (LayerTableRecord)trManualLayer.GetObject(onePrevDepLayerId, OpenMode.ForWrite);
+                                            ltrSingle.IsOff = false;
+                                            trManualLayer.Commit();
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        if (prevWLayer != null) HostApplicationServices.WorkingDatabase = prevWLayer;
+                                    }
+                                }
+                                xrefTestVm.RefreshReferenceXrefState(vmDbA);
+                                bool vmVisibleAfterPartialLayerOn = xrefTestVm.IsReferenceXrefVisible;
+                                var sumAfterSingleLayerOn = xrefMgr93.GetReferenceXrefVisibilitySummary(vmDbA);
+
+                                // 模拟用户在全开状态下通过 LAYER 单独关掉 1 个图层（不影响按钮保持显示态），随后通过弹窗按钮执行“隐藏 -> 显示”，验证全部外部参照图层均被重新全部打开
+                                xrefMgr93.SetReferenceXrefsVisibility(vmDbA, visible: true);
+                                if (!onePrevAttrDepLayerId.IsNull)
+                                {
+                                    Database prevWLayer2 = HostApplicationServices.WorkingDatabase;
+                                    try
+                                    {
+                                        HostApplicationServices.WorkingDatabase = vmDbA;
+                                        using (Transaction trManualOff = vmDbA.TransactionManager.StartTransaction())
+                                        {
+                                            var ltrAttr = (LayerTableRecord)trManualOff.GetObject(onePrevAttrDepLayerId, OpenMode.ForWrite);
+                                            ltrAttr.IsOff = true;
+                                            trManualOff.Commit();
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        if (prevWLayer2 != null) HostApplicationServices.WorkingDatabase = prevWLayer2;
+                                    }
+                                }
+
+                                xrefTestVm.RefreshReferenceXrefState(vmDbA);
+                                bool vmStaysVisibleOnPartialOff = xrefTestVm.IsReferenceXrefVisible;
+                                xrefTestVm.ExecuteToggleReferenceXrefs(vmDbA); // 弹窗按钮全部隐藏
+                                bool afterShowAgain = xrefTestVm.ExecuteToggleReferenceXrefs(vmDbA); // 弹窗按钮全部显示（所有外部参考图层全部打开）
+                                bool vmVisibleAfterShow = xrefTestVm.IsReferenceXrefVisible;
+                                var sumAfterShow = xrefMgr93.GetReferenceXrefVisibilitySummary(vmDbA);
+
+                                bool allXrefLayersTurnedBackOn = true;
+                                Database prevWLayer3 = HostApplicationServices.WorkingDatabase;
+                                try
+                                {
+                                    HostApplicationServices.WorkingDatabase = vmDbA;
+                                    using (Transaction trTurnAllOffInLayer = vmDbA.TransactionManager.StartTransaction())
+                                    {
+                                        LayerTable ltVerify = (LayerTable)trTurnAllOffInLayer.GetObject(vmDbA.LayerTableId, OpenMode.ForRead);
+                                        foreach (ObjectId lid in ltVerify)
+                                        {
+                                            if (lid.IsNull || lid.IsErased) continue;
+                                            var ltrV = (LayerTableRecord)trTurnAllOffInLayer.GetObject(lid, OpenMode.ForRead);
+                                            if (WorkbenchXrefManager.IsXrefDependentLayerName(ltrV.Name))
+                                            {
+                                                if (ltrV.IsOff)
+                                                {
+                                                    allXrefLayersTurnedBackOn = false;
+                                                }
+                                                ltrV.UpgradeOpen();
+                                                ltrV.IsOff = true; // 模拟用户在 LAYER 管理器中手动把所有外部参照图层全部关闭
+                                            }
+                                        }
+                                        trTurnAllOffInLayer.Commit();
+                                    }
+                                }
+                                finally
+                                {
+                                    if (prevWLayer3 != null) HostApplicationServices.WorkingDatabase = prevWLayer3;
+                                }
+                                xrefTestVm.RefreshReferenceXrefState(vmDbA);
+                                bool vmAutoTurnsOffWhenAllLayerClosed = !xrefTestVm.IsReferenceXrefVisible;
+                                xrefMgr93.SetReferenceXrefsVisibility(vmDbA, visible: true);
+                                xrefTestVm.RefreshReferenceXrefState(vmDbA);
+
+                                AssertTrue(
+                                    !afterHide && !vmVisibleAfterHide && sumAfterHide.AttachedCount == 2 && sumAfterHide.VisibleCount == 0 &&
+                                    allXrefBlockRefsRemainVisible && allXrefLayersTurnedOff &&
+                                    (onePrevDepLayerId.IsNull || (sumAfterSingleLayerOn.VisibleCount == 1 && vmVisibleAfterPartialLayerOn)) &&
+                                    vmStaysVisibleOnPartialOff &&
+                                    afterShowAgain && vmVisibleAfterShow && sumAfterShow.VisibleCount == 2 &&
+                                    allXrefLayersTurnedBackOn && vmAutoTurnsOffWhenAllLayerClosed,
+                                    "[工具栏底图全开全关与原生LAYER联动] 按钮严格控制全部打开/全部隐藏，LAYER 局部开关不影响按钮，LAYER 全关或从全关局部打开时按钮精准联动");
+
+                                // 14.3 卸载外部参照后，再跑单项跨图核查 CHKSURV 自动按需仅挂载勘测底图 REF_勘测数据
+                                int detached93 = xrefTestVm.ExecuteDetachMaintenanceXrefs(vmDbA);
+                                AssertTrue(detached93 == 2 && !xrefTestVm.IsReferenceXrefVisible,
+                                    "[卸载外部参照状态同步] 卸载后工具栏底图按钮自动复位为未挂载态");
+
+                                CheckPipelineCoordinator.ExecuteSingleRule(
+                                    vmDbA,
+                                    null,
+                                    process_pipeline.Commands.MatchPipeService.DefaultRuleId,
+                                    out _,
+                                    allowInteractiveDialog: false,
+                                    showPalette: false);
+                                var sumAfterSurvOnly = xrefMgr93.GetReferenceXrefVisibilitySummary(vmDbA);
+                                AssertTrue(
+                                    sumAfterSurvOnly.AttachedCount == 1 &&
+                                    sumAfterSurvOnly.VisibleCount == 1 &&
+                                    sumAfterSurvOnly.AttachedNames.Contains(WorkbenchXrefManager.DefaultSurveyXrefName),
+                                    "[跨图核查按需自动挂载] 单跑 CHKSURV(勘测管径核查) 时自动按需挂载 REF_勘测数据 底图");
+
+                                // 14.4 回归测试：当外部参考 DWG 内部自身带有断链嵌套 Attach Xref（复现 盐田初始.dwg 触发 OverlayXref 抛 eFileAccessErr 场景）时，自动净化挂载不报错
+                                string brokenNestedHolderPath = Path.Combine(tempDir, "VM_含断链嵌套参照_上版.dwg");
+                                File.Copy(vmSandboxB, brokenNestedHolderPath, overwrite: true);
+                                string missingChildPath = Path.Combine(tempDir, "临时子参照_随后删除.dwg");
+                                File.Copy(vmSandboxC, missingChildPath, overwrite: true);
+                                using (var holderDb = new Database(false, true))
+                                {
+                                    holderDb.ReadDwgFile(brokenNestedHolderPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                                    holderDb.CloseInput(true);
+                                    Database prevW = HostApplicationServices.WorkingDatabase;
+                                    try
+                                    {
+                                        HostApplicationServices.WorkingDatabase = holderDb;
+                                        holderDb.AttachXref(missingChildPath, "BROKEN_CHILD_ATTACH");
+                                        string tmpSave = brokenNestedHolderPath + ".tmp";
+                                        holderDb.SaveAs(tmpSave, DwgVersion.Current);
+                                        File.Copy(tmpSave, brokenNestedHolderPath, overwrite: true);
+                                        File.Delete(tmpSave);
+                                    }
+                                    finally
+                                    {
+                                        if (prevW != null) HostApplicationServices.WorkingDatabase = prevW;
+                                    }
+                                }
+                                File.Delete(missingChildPath); // 删除子参照，制造真实断链嵌套 Attach Xref
+
+                                xrefTestVm.ExecuteDetachMaintenanceXrefs(vmDbA);
+                                session.DatasetContext.PreviousDataSource.FilePath = brokenNestedHolderPath;
+                                bool toggleOnBrokenNestedOk = xrefTestVm.ExecuteToggleReferenceXrefs(vmDbA);
+                                var sumAfterBrokenNested = xrefMgr93.GetReferenceXrefVisibilitySummary(vmDbA);
+                                AssertTrue(
+                                    toggleOnBrokenNestedOk &&
+                                    sumAfterBrokenNested.AttachedCount == 2 &&
+                                    sumAfterBrokenNested.VisibleCount == 2 &&
+                                    xrefMgr93.LastWarnings.Count == 0,
+                                    "[含断链嵌套参照防 eFileAccessErr] 外部 DWG 含丢失嵌套附着参照时自动剥离净化并成功挂载双底图，零未处理异常");
+                            }
+                            finally
+                            {
+                                CheckPipelineCoordinator.ForceAutoAttachOverlayXrefsForTesting = false;
+                            }
                         }
                     }
                 }

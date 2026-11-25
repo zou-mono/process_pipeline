@@ -7,6 +7,7 @@ using Autodesk.AutoCAD.EditorInput;
 using process_pipeline.Commands;
 using process_pipeline.Core.Config;
 using process_pipeline.Core.DataSource;
+using process_pipeline.Core.Maintenance;
 using process_pipeline.Core.PreCheck;
 using process_pipeline.Forms;
 using process_pipeline.Models;
@@ -59,6 +60,12 @@ namespace process_pipeline.Core
     public static class CheckPipelineCoordinator
     {
         public const string FlowArrowRuleId = "FlowArrow";
+
+        /// <summary>
+        /// 供无头测试环境显式开启“确认数据源或执行跨图核查时自动挂载 Overlay Xref”行为验证（Stage 9 Commit 9.3）。
+        /// 交互式 AutoCAD 环境下对当前活动文档默认自动开启。
+        /// </summary>
+        public static bool ForceAutoAttachOverlayXrefsForTesting { get; set; }
 
         private static readonly IReadOnlyList<CheckRuleOptionItem> _ruleOptions = new List<CheckRuleOptionItem>
         {
@@ -160,12 +167,22 @@ namespace process_pipeline.Core
 
             if (customDialogLauncher != null)
             {
-                return customDialogLauncher(vm);
+                bool customOk = customDialogLauncher(vm);
+                if (customOk && ShouldAutoAttachOverlayXrefs(targetDb))
+                {
+                    TryEnsureOverlayXrefs(targetDb, ctx, includePrevious: true, includeSurvey: true, forceVisible: true);
+                }
+                return customOk;
             }
 
             if (ConfigManager.IsHeadlessOrSuppressedUi)
             {
-                return vm.ConfirmAndSave();
+                bool headlessOk = vm.ConfirmAndSave();
+                if (headlessOk && ShouldAutoAttachOverlayXrefs(targetDb))
+                {
+                    TryEnsureOverlayXrefs(targetDb, ctx, includePrevious: true, includeSurvey: true, forceVisible: true);
+                }
+                return headlessOk;
             }
 
             var win = new DataSourceSettingsWindow(vm);
@@ -179,7 +196,63 @@ namespace process_pipeline.Core
             }
 
             bool? dialogResult = AcadApp.ShowModalWindow(win);
-            return dialogResult == true || vm.DialogConfirmed;
+            bool confirmed = dialogResult == true || vm.DialogConfirmed;
+            if (confirmed && ShouldAutoAttachOverlayXrefs(targetDb))
+            {
+                TryEnsureOverlayXrefs(targetDb, ctx, includePrevious: true, includeSurvey: true, forceVisible: true);
+            }
+            return confirmed;
+        }
+
+        /// <summary>
+        /// 判断指定主图数据库在当前运行环境下是否应当自动挂载覆盖型外部参照底图（Stage 9 Commit 9.3）。
+        /// </summary>
+        public static bool ShouldAutoAttachOverlayXrefs(AcadDb.Database db)
+        {
+            if (db == null)
+                return false;
+            if (ForceAutoAttachOverlayXrefsForTesting)
+                return true;
+            if (ConfigManager.IsHeadlessOrSuppressedUi)
+                return false;
+
+            try
+            {
+                return WorkbenchXrefManager.IsSameDatabase(AcadApp.DocumentManager?.MdiActiveDocument?.Database, db);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 安全为指定规划主图按需挂载或刷新上版 B / 勘测 C 覆盖型外部参照（异常静默兜底，不阻断核查算法）。
+        /// </summary>
+        public static List<ManagedXrefInfo> TryEnsureOverlayXrefs(
+            AcadDb.Database planDb,
+            PipeDatasetContext datasetContext,
+            bool includePrevious,
+            bool includeSurvey,
+            bool forceVisible = false)
+        {
+            if (planDb == null || datasetContext == null || (!includePrevious && !includeSurvey))
+                return new List<ManagedXrefInfo>();
+
+            try
+            {
+                var xrefMgr = new WorkbenchXrefManager();
+                return xrefMgr.EnsureDataSourceOverlayXrefs(
+                    planDb,
+                    datasetContext,
+                    includePrevious: includePrevious,
+                    includeSurvey: includeSurvey,
+                    forceVisible: forceVisible);
+            }
+            catch
+            {
+                return new List<ManagedXrefInfo>();
+            }
         }
 
         /// <summary>
@@ -219,6 +292,10 @@ namespace process_pipeline.Core
                     needPreviousData ? ctx.PreviousDataSource : null,
                     needSurveyData ? ctx.SurveyDataSource : null,
                     saveImmediately: true);
+                if (ShouldAutoAttachOverlayXrefs(planDb))
+                {
+                    TryEnsureOverlayXrefs(planDb, ctx, includePrevious: needPreviousData, includeSurvey: needSurveyData, forceVisible: false);
+                }
                 return true;
             }
 
@@ -237,6 +314,10 @@ namespace process_pipeline.Core
 
             bool prevOk = !needPreviousData || (ctx.PreviousDataSource != null && ctx.PreviousDataSource.IsValid);
             bool surveyOk = !needSurveyData || (ctx.SurveyDataSource != null && ctx.SurveyDataSource.IsValid);
+            if (prevOk && surveyOk && ShouldAutoAttachOverlayXrefs(planDb))
+            {
+                TryEnsureOverlayXrefs(planDb, ctx, includePrevious: needPreviousData, includeSurvey: needSurveyData, forceVisible: false);
+            }
             return prevOk && surveyOk;
         }
 

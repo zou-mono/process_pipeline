@@ -107,7 +107,7 @@ namespace process_pipeline.Commands
             try
             {
                 isActiveMdiDoc = !ConfigManager.IsHeadlessOrSuppressedUi &&
-                                 ReferenceEquals(AcadApp.DocumentManager?.MdiActiveDocument?.Database, _db);
+                                 WorkbenchXrefManager.IsSameDatabase(AcadApp.DocumentManager?.MdiActiveDocument?.Database, _db);
             }
             catch
             {

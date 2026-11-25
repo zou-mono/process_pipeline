@@ -480,7 +480,7 @@ namespace process_pipeline.Core.DataSource
 
                 foreach (Document doc in docManager)
                 {
-                    if (doc?.Database == null || ReferenceEquals(doc.Database, activePlanDb))
+                    if (doc?.Database == null || Maintenance.WorkbenchXrefManager.IsSameDatabase(doc.Database, activePlanDb))
                         continue;
 
                     int count = CountCurveEntitiesOnLayers(doc.Database, pipeLayers, MinSameDrawingEntityCount);
