@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Geometry;
 using Autodesk.AutoCAD.Runtime;
 using NLog;
 using process_pipeline.Core;
@@ -517,6 +518,145 @@ namespace Cad.Plugin
                                 reeval?.PrimaryRecommendation?.CaseId == "CASE-05",
                                 $"[单条人工确认重评] 规划管 [{unconfirmedNoneItem.TargetHandle}] 确认无 B/C 后毫秒级重评进入待复核(CASE-05)");
                         }
+
+                        // 验证 Stage 10 Commit 10.3：实测样图中无标字同源管线自动消费上版挂接属性，零 E001 误报
+                        var inheritedOnRealItems = aggReport.AllReviewItems
+                            .Where(i => i.RulePayload is MaintenanceIssuePayload mp &&
+                                        mp.MatchContext?.PlanA?.Attributes != null &&
+                                        mp.MatchContext.PlanA.Attributes.TryGetValue("DIAMETER_SOURCE", out string ds) &&
+                                        string.Equals(ds, "INHERITED_B", StringComparison.OrdinalIgnoreCase))
+                            .ToList();
+                        bool noInheritedHitE001 = inheritedOnRealItems.All(i =>
+                            !(i.RulePayload is MaintenanceIssuePayload mp && mp.Evaluation?.ErrorCode == "E001"));
+
+                        AssertTrue(
+                            inheritedOnRealItems.Count > 0 && noInheritedHitE001,
+                            $"[实测样图继承属性消费] {inheritedOnRealItems.Count} 条无标字同源管线成功消费上版补全管径(INHERITED_B)，0 条误触发 E001");
+
+                        // 构造独立三图确定性沙盒验证 Stage 10 Commit 10.3 四类核心边界：
+                        // 1) 无标字存量现状管 A1(现状) == B1(现状 DN400) == C1(DN400) -> 自动继承 B1 管径进入待复核 ToRecheck (CASE-01，含 '继承B:DN400')
+                        // 2) 无标字存量规划新建管 A2(新建) == B2(规划新建 DN500)，无 C -> 自动继承 B2 管径进入待复核 ToRecheck (CASE-04，含 '继承B:DN500')
+                        // 3) 原现状改扩建防呆 A3(规划扩建，无标字) <-> B3(现状 DN400) -> 禁止静默继承旧管径，拦截为待核查 Pending (E001)
+                        // 4) 显式文字优先 A4(规划新建，显式标 'DN800') <-> B4(规划新建 DN500) -> 显式文字优先，进入待复核 ToRecheck (CASE-06 更新B: 500->800)
+                        string sbDir = Path.Combine(Path.GetTempPath(), $"maint_homo_rules_{Guid.NewGuid():N}");
+                        Directory.CreateDirectory(sbDir);
+                        try
+                        {
+                            string sbPathB = Path.Combine(sbDir, "Homo_B.dwg");
+                            string sbPathC = Path.Combine(sbDir, "Homo_C.dwg");
+                            var linkAdapter = new CadAttributeLinkAdapter();
+                            SpecialtyMaintenanceProfile wsProf = settings.GetSpecialtyProfile("ws");
+
+                            string hA1, hA2, hA3, hA4;
+                            Database prevW = HostApplicationServices.WorkingDatabase;
+                            try
+                            {
+                                using (var dbB = new Database(true, true))
+                                {
+                                    HostApplicationServices.WorkingDatabase = dbB;
+                                    linkAdapter.EnsureSpecialtyTemplateReady(dbB, prevDb, wsProf);
+                                    AddSbPipeWithWsBlock(dbB, linkAdapter, wsProf, 0, 100, "0污水-待补测现状管", "400", "待补测现状管", "上版现状");
+                                    AddSbPipeWithWsBlock(dbB, linkAdapter, wsProf, 0, 200, "0污水-规划新建", "500", "规划新建", "上版规划");
+                                    AddSbPipeWithWsBlock(dbB, linkAdapter, wsProf, 0, 300, "0污水-待补测现状管", "400", "待补测现状管", "上版现状");
+                                    AddSbPipeWithWsBlock(dbB, linkAdapter, wsProf, 0, 400, "0污水-规划新建", "500", "规划新建", "上版规划");
+                                    dbB.SaveAs(sbPathB, DwgVersion.Current);
+                                }
+
+                                using (var dbC = new Database(true, true))
+                                {
+                                    HostApplicationServices.WorkingDatabase = dbC;
+                                    AddSbSurveyPipe(dbC, 0, 100, 100, 100, "400");
+                                    dbC.SaveAs(sbPathC, DwgVersion.Current);
+                                }
+
+                                using (var dbA = new Database(true, true))
+                                using (var readB = new Database(false, true))
+                                using (var readC = new Database(false, true))
+                                {
+                                    HostApplicationServices.WorkingDatabase = dbA;
+                                    hA1 = AddSbPlanPipe(dbA, 0, 100, 100, 100, "3-污水管-现状", 5);
+                                    hA2 = AddSbPlanPipe(dbA, 0, 200, 100, 200, "3-污水管-2025新建", 1);
+                                    hA3 = AddSbPlanPipe(dbA, 0, 300, 100, 300, "3-污水管-规划扩建", 6);
+                                    hA4 = AddSbPlanPipe(dbA, 0, 400, 100, 400, "3-污水管-2025新建", 1);
+                                    AddSbPlanLabel(dbA, 50, 401.0, "DN800", "2-管线名称-2025");
+
+                                    readB.ReadDwgFile(sbPathB, FileOpenMode.OpenForReadAndAllShare, true, "");
+                                    readB.CloseInput(true);
+                                    readC.ReadDwgFile(sbPathC, FileOpenMode.OpenForReadAndAllShare, true, "");
+                                    readC.CloseInput(true);
+
+                                    PipeDatasetContext.ClearGlobalSurveyCache();
+                                    var sbCtx = new PipeDatasetContext
+                                    {
+                                        PreviousDataSource = new DataSourceDescriptor
+                                        {
+                                            Kind = DataSourceKind.ExternalDwgFile,
+                                            FilePath = sbPathB,
+                                            PipeLayers = new List<string>(wsProf.PreviousPipeLayers),
+                                            AttachmentLayers = new List<string> { wsProf.AttributeLayer }
+                                        },
+                                        SurveyDataSource = new DataSourceDescriptor
+                                        {
+                                            Kind = DataSourceKind.ExternalDwgFile,
+                                            FilePath = sbPathC,
+                                            PipeLayers = new List<string> { "勘测管" }
+                                        }
+                                    };
+
+                                    RouteAggregationReport sbAgg = matcher.AggregateAndEvaluate(
+                                        dbA,
+                                        sbCtx,
+                                        explicitPreviousDb: readB,
+                                        explicitSurveyDb: readC);
+
+                                    CheckIssueItem item1 = sbAgg.AllReviewItems.FirstOrDefault(x => x.TargetHandle == hA1);
+                                    CheckIssueItem item2 = sbAgg.AllReviewItems.FirstOrDefault(x => x.TargetHandle == hA2);
+                                    CheckIssueItem item3 = sbAgg.AllReviewItems.FirstOrDefault(x => x.TargetHandle == hA3);
+                                    CheckIssueItem item4 = sbAgg.AllReviewItems.FirstOrDefault(x => x.TargetHandle == hA4);
+
+                                    var p1 = item1?.RulePayload as MaintenanceIssuePayload;
+                                    var p2 = item2?.RulePayload as MaintenanceIssuePayload;
+                                    var p3 = item3?.RulePayload as MaintenanceIssuePayload;
+                                    var p4 = item4?.RulePayload as MaintenanceIssuePayload;
+
+                                    AssertTrue(
+                                        item1 != null &&
+                                        item1.Status == IssueReviewStatus.ToRecheck &&
+                                        p1?.SelectedCandidate?.CaseId == "CASE-01" &&
+                                        item1.Description.Contains("继承B:DN400"),
+                                        $"[CHKRULE 无标字同源现状管] A1 自动继承 B1(DN400) 进入待复核(ToRecheck, CASE-01)，描述={item1?.Description}");
+
+                                    AssertTrue(
+                                        item2 != null &&
+                                        item2.Status == IssueReviewStatus.ToRecheck &&
+                                        p2?.SelectedCandidate?.CaseId == "CASE-04" &&
+                                        item2.Description.Contains("继承B:DN500"),
+                                        $"[CHKRULE 无标字存量规划管] A2 自动继承 B2(DN500) 进入待复核(ToRecheck, CASE-04)，描述={item2?.Description}");
+
+                                    AssertTrue(
+                                        item3 != null &&
+                                        item3.Status == IssueReviewStatus.Pending &&
+                                        p3?.Evaluation?.ErrorCode == "E001",
+                                        $"[CHKRULE 原现状改扩建防呆] A3(原现状改画为规划扩建且漏标字) 严格保留为待核查(Pending, E001)");
+
+                                    // A4 显式标注 DN800 > B4(DN500) 且无 C -> 确认无 C 或未搜到 C 时 CASE-06 直接命中进入待复核(ToRecheck)
+                                    AssertTrue(
+                                        item4 != null &&
+                                        item4.Status == IssueReviewStatus.ToRecheck &&
+                                        p4?.SelectedCandidate?.CaseId == "CASE-06" &&
+                                        !item4.Description.Contains("继承B:"),
+                                        $"[CHKRULE 本图显式标注优先] A4 显式标注 'DN800' 优先于 B4(DN500)，准确命中 CASE-06(待复核)");
+                                }
+                            }
+                            finally
+                            {
+                                if (prevW != null) HostApplicationServices.WorkingDatabase = prevW;
+                            }
+                        }
+                        finally
+                        {
+                            try { Directory.Delete(sbDir, recursive: true); } catch { }
+                        }
                     }
                 }
             }
@@ -602,6 +742,176 @@ namespace Cad.Plugin
                 MatchModeC = modeC,
                 CandidatesC = matchedC != null ? new List<PipeFeature> { matchedC } : new List<PipeFeature>()
             };
+        }
+
+        private static string AddSbPlanPipe(Database db, double x1, double y1, double x2, double y2, string layerName, short aci)
+        {
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                LayerTable lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForWrite);
+                ObjectId lid;
+                if (!lt.Has(layerName))
+                {
+                    var ltr = new LayerTableRecord
+                    {
+                        Name = layerName,
+                        Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(Autodesk.AutoCAD.Colors.ColorMethod.ByAci, aci)
+                    };
+                    lid = lt.Add(ltr);
+                    tr.AddNewlyCreatedDBObject(ltr, true);
+                }
+                else
+                {
+                    lid = lt[layerName];
+                }
+
+                BlockTable bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                BlockTableRecord ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+                var pl = new Polyline(2);
+                pl.SetDatabaseDefaults(db);
+                pl.AddVertexAt(0, new Point2d(x1, y1), 0, 0, 0);
+                pl.AddVertexAt(1, new Point2d(x2, y2), 0, 0, 0);
+                pl.LayerId = lid;
+                ObjectId oid = ms.AppendEntity(pl);
+                tr.AddNewlyCreatedDBObject(pl, true);
+                tr.Commit();
+                return oid.Handle.ToString();
+            }
+        }
+
+        private static void AddSbPlanLabel(Database db, double x, double y, string text, string layerName)
+        {
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                LayerTable lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForWrite);
+                ObjectId lid;
+                if (!lt.Has(layerName))
+                {
+                    var ltr = new LayerTableRecord { Name = layerName };
+                    lid = lt.Add(ltr);
+                    tr.AddNewlyCreatedDBObject(ltr, true);
+                }
+                else
+                {
+                    lid = lt[layerName];
+                }
+
+                BlockTable bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                BlockTableRecord ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+                var txt = new DBText();
+                txt.SetDatabaseDefaults(db);
+                txt.Position = new Point3d(x, y, 0);
+                txt.Height = 2.5;
+                txt.TextString = text;
+                txt.LayerId = lid;
+                ms.AppendEntity(txt);
+                tr.AddNewlyCreatedDBObject(txt, true);
+                tr.Commit();
+            }
+        }
+
+        private static void AddSbPipeWithWsBlock(
+            Database db,
+            CadAttributeLinkAdapter adapter,
+            SpecialtyMaintenanceProfile profile,
+            double x1,
+            double y,
+            string pipeLayer,
+            string widthMm,
+            string ghzt,
+            string sjly)
+        {
+            string h = AddSbPlanPipe(db, x1, y, x1 + 100.0, y, pipeLayer, 7);
+            ObjectId pid = CadMaintenanceExecutor.TryResolveObjectIdByHandle(db, h);
+            var attrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["WIDTH"] = widthMm,
+                ["HEITH"] = "0",
+                ["GHZT"] = ghzt,
+                ["SJLY"] = sjly,
+                ["LEN"] = "100.00",
+                ["TYPE"] = "污水管渠",
+                ["SHAPE_TYPE"] = "LINE"
+            };
+            adapter.CreateAndBindAttributeBlock(db, pid, profile, new Point3d(x1 + 50.0, y, 0), attrs, out _);
+        }
+
+        private static void AddSbSurveyPipe(Database db, double x1, double y1, double x2, double y2, string widthMm)
+        {
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                LayerTable lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForWrite);
+                ObjectId lid;
+                if (!lt.Has("勘测管"))
+                {
+                    var ltr = new LayerTableRecord { Name = "勘测管" };
+                    lid = lt.Add(ltr);
+                    tr.AddNewlyCreatedDBObject(ltr, true);
+                }
+                else
+                {
+                    lid = lt["勘测管"];
+                }
+
+                BlockTable bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                ObjectId blkDefId;
+                if (!bt.Has("1"))
+                {
+                    bt.UpgradeOpen();
+                    var btr = new BlockTableRecord { Name = "1" };
+                    blkDefId = bt.Add(btr);
+                    tr.AddNewlyCreatedDBObject(btr, true);
+
+                    var adW = new AttributeDefinition(Point3d.Origin, widthMm, "WIDTH", "WIDTH", db.Textstyle);
+                    var adH = new AttributeDefinition(Point3d.Origin, "0", "HEITH", "HEITH", db.Textstyle);
+                    btr.AppendEntity(adW);
+                    tr.AddNewlyCreatedDBObject(adW, true);
+                    btr.AppendEntity(adH);
+                    tr.AddNewlyCreatedDBObject(adH, true);
+                }
+                else
+                {
+                    blkDefId = bt["1"];
+                }
+
+                BlockTableRecord ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+                var pl = new Polyline(2);
+                pl.SetDatabaseDefaults(db);
+                pl.AddVertexAt(0, new Point2d(x1, y1), 0, 0, 0);
+                pl.AddVertexAt(1, new Point2d(x2, y2), 0, 0, 0);
+                pl.LayerId = lid;
+                ObjectId pid = ms.AppendEntity(pl);
+                tr.AddNewlyCreatedDBObject(pl, true);
+
+                var br = new BlockReference(new Point3d((x1 + x2) * 0.5, (y1 + y2) * 0.5, 0), blkDefId);
+                br.SetDatabaseDefaults(db);
+                br.LayerId = lid;
+                ObjectId bid = ms.AppendEntity(br);
+                tr.AddNewlyCreatedDBObject(br, true);
+
+                BlockTableRecord defBtr = (BlockTableRecord)tr.GetObject(blkDefId, OpenMode.ForRead);
+                foreach (ObjectId eid in defBtr)
+                {
+                    if (tr.GetObject(eid, OpenMode.ForRead) is AttributeDefinition ad && !ad.Constant)
+                    {
+                        var ar = new AttributeReference();
+                        ar.SetAttributeFromBlock(ad, br.BlockTransform);
+                        ar.TextString = ad.Tag == "WIDTH" ? widthMm : "0";
+                        br.AttributeCollection.AppendAttribute(ar);
+                        tr.AddNewlyCreatedDBObject(ar, true);
+                    }
+                }
+
+                DBDictionary gd = (DBDictionary)tr.GetObject(db.GroupDictionaryId, OpenMode.ForWrite);
+                var grp = new Group("SURV_GRP", true);
+                gd.SetAt($"G_{pid.Handle}", grp);
+                tr.AddNewlyCreatedDBObject(grp, true);
+                grp.Append(new ObjectIdCollection(new[] { pid, bid }));
+
+                tr.Commit();
+            }
         }
     }
 }

@@ -244,6 +244,12 @@ namespace process_pipeline.Core.Maintenance.Rules
             string catText = a.PlanCategory == PlanPipeCategory.Existing
                 ? "现状"
                 : (a.PlanCategory == PlanPipeCategory.PlanNew ? "规划新建" : "规划改建");
+            bool isInheritedFromB = a.Attributes != null &&
+                a.Attributes.TryGetValue("DIAMETER_SOURCE", out string dSrc) &&
+                string.Equals(dSrc, "INHERITED_B", StringComparison.OrdinalIgnoreCase);
+            string aDiamText = isInheritedFromB
+                ? $"继承B:{a.Diameter?.FormatDisplayText()}"
+                : $"{a.Diameter?.FormatDisplayText()}";
             string bPart = ctx.HasResolvedSingleB && ctx.MatchedB != null
                 ? $"B[{ctx.MatchedB.Handle}]={ctx.MatchedB.Diameter?.FormatDisplayText()}"
                 : (ctx.IsConfirmedNoB ? "B=确认无" : "B=未配对");
@@ -251,7 +257,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                 ? $"C[{ctx.MatchedC.Handle}]={ctx.MatchedC.Diameter?.FormatDisplayText()}"
                 : (ctx.IsConfirmedNoC ? "C=确认无" : "C=未配对");
 
-            return $"A[{a.Handle}]({catText} {a.Diameter?.FormatDisplayText()}) | {bPart} | {cPart}";
+            return $"A[{a.Handle}]({catText} {aDiamText}) | {bPart} | {cPart}";
         }
 
         private static RuleEvaluationResult BuildPendingIssue(

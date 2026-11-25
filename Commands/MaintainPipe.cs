@@ -217,15 +217,146 @@ namespace process_pipeline.Commands
         public IEnumerable<ObjectId> GetAffectedTargetIds(DBObject changedObj)
         {
             var affected = new HashSet<ObjectId>();
-            if (changedObj is Entity ent && !ent.ObjectId.IsNull && !string.IsNullOrWhiteSpace(ent.Layer))
+            if (changedObj == null)
+                return affected;
+
+            var session = DocumentSessionManager.GetOrCreateSession(_db);
+            var datasetCtx = session?.DatasetContext;
+
+            try
             {
-                var planLayers = CadConfig.PlanningData.GetAllPipeLayers();
-                if ((ent is Polyline || ent is Line) && planLayers.Contains(ent.Layer.Trim()))
+                if (changedObj is Group)
                 {
-                    affected.Add(ent.ObjectId);
+                    datasetCtx?.InvalidatePreviousData();
+                    return affected;
+                }
+
+                if (changedObj is AttributeReference attrRef && !attrRef.OwnerId.IsNull && attrRef.OwnerId.IsValid)
+                {
+                    datasetCtx?.InvalidatePreviousData();
+                    string ownerBlockHandle = attrRef.OwnerId.Handle.ToString();
+                    if (datasetCtx?.PlanPipesById != null)
+                    {
+                        foreach (var pInfo in datasetCtx.PlanPipesById.Values)
+                        {
+                            if (pInfo == null || pInfo.PipeId.IsNull) continue;
+                            if (string.Equals(pInfo.HomologousPreviousBlockHandle, ownerBlockHandle, StringComparison.OrdinalIgnoreCase))
+                            {
+                                affected.Add(pInfo.PipeId);
+                            }
+                        }
+                    }
+
+                    if (affected.Count == 0 && datasetCtx?.PlanPipesById != null)
+                    {
+                        foreach (var pInfo in datasetCtx.PlanPipesById.Values)
+                        {
+                            if (pInfo != null && !pInfo.PipeId.IsNull)
+                            {
+                                affected.Add(pInfo.PipeId);
+                                break;
+                            }
+                        }
+                    }
+                    return affected;
+                }
+
+                if (changedObj is Entity ent && !string.IsNullOrWhiteSpace(ent.Layer))
+                {
+                    string layer = ent.Layer.Trim();
+                    string entHandle = !ent.ObjectId.IsNull && ent.ObjectId.IsValid
+                        ? ent.ObjectId.Handle.ToString()
+                        : (ent.Handle.Value != 0 ? ent.Handle.ToString() : string.Empty);
+
+                    var planPipeLayers = CadConfig.PlanningData.GetAllPipeLayers();
+                    var planTextLayers = CadConfig.PlanningData.GetAllTextLayers();
+                    var prevPipeLayers = new HashSet<string>(
+                        CadConfig.PreviousData.PipeLayers ?? new List<string>(),
+                        StringComparer.OrdinalIgnoreCase);
+                    var prevAttrLayers = new HashSet<string>(
+                        CadConfig.PreviousData.AttributeLayers ?? new List<string>(),
+                        StringComparer.OrdinalIgnoreCase);
+
+                    if ((ent is Polyline || ent is Line) && planPipeLayers.Contains(layer))
+                    {
+                        datasetCtx?.InvalidatePreviousData();
+                        if (!ent.ObjectId.IsNull)
+                            affected.Add(ent.ObjectId);
+                    }
+                    else if ((ent is DBText || ent is MText) && planTextLayers.Contains(layer))
+                    {
+                        AddAffectedPlanPipesNearEntity(ent, entHandle, datasetCtx, affected);
+                    }
+                    else if (((ent is Polyline || ent is Line) && prevPipeLayers.Contains(layer)) ||
+                             (ent is BlockReference && prevAttrLayers.Contains(layer)))
+                    {
+                        datasetCtx?.InvalidatePreviousData();
+                        AddAffectedPlanPipesNearEntity(ent, entHandle, datasetCtx, affected);
+                    }
                 }
             }
+            catch
+            {
+                // 忽略瞬态事务读取异常
+            }
+
             return affected;
+        }
+
+        private static void AddAffectedPlanPipesNearEntity(
+            Entity targetEnt,
+            string targetHandle,
+            PipeDatasetContext datasetCtx,
+            HashSet<ObjectId> affected)
+        {
+            if (datasetCtx?.PlanPipesById == null || datasetCtx.PlanPipesById.Count == 0)
+                return;
+
+            if (!string.IsNullOrWhiteSpace(targetHandle))
+            {
+                foreach (var pInfo in datasetCtx.PlanPipesById.Values)
+                {
+                    if (pInfo == null || pInfo.PipeId.IsNull) continue;
+                    if (string.Equals(pInfo.MatchedTextHandle, targetHandle, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(pInfo.HomologousPreviousBlockHandle, targetHandle, StringComparison.OrdinalIgnoreCase) ||
+                        (!string.IsNullOrWhiteSpace(pInfo.HomologousPreviousHandle) &&
+                         pInfo.HomologousPreviousHandle.Split(',').Any(h => string.Equals(h.Trim(), targetHandle, StringComparison.OrdinalIgnoreCase))))
+                    {
+                        affected.Add(pInfo.PipeId);
+                    }
+                }
+            }
+
+            try
+            {
+                Extents3d ext = targetEnt.GeometricExtents;
+                const double expand = 25.0;
+                var env = new NetTopologySuite.Geometries.Envelope(
+                    ext.MinPoint.X - expand,
+                    ext.MaxPoint.X + expand,
+                    ext.MinPoint.Y - expand,
+                    ext.MaxPoint.Y + expand);
+
+                foreach (var pInfo in datasetCtx.PlanPipesById.Values)
+                {
+                    if (pInfo?.Polyline?.Geometry == null || pInfo.PipeId.IsNull)
+                        continue;
+
+                    if (pInfo.Polyline.Geometry.EnvelopeInternal.Intersects(env))
+                    {
+                        affected.Add(pInfo.PipeId);
+                    }
+                }
+            }
+            catch
+            {
+                // 若新增/擦除图元暂无有效包围盒，回退放入首个有效管线触发增量重算
+                var fallback = datasetCtx.PlanPipesById.Values.FirstOrDefault(p => p != null && !p.PipeId.IsNull);
+                if (fallback != null)
+                {
+                    affected.Add(fallback.PipeId);
+                }
+            }
         }
 
         protected override void OnSuccess(Dictionary<ObjectId, CheckIssueItem> result, bool bOnlyUpdate = false)

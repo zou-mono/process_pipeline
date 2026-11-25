@@ -43,7 +43,8 @@ namespace process_pipeline.Core.DataSource
             Database planDb,
             PipeDatasetContext ctx,
             Database explicitPreviousDb = null,
-            bool forceRebind = false)
+            bool forceRebind = false,
+            IDictionary<string, AttributeLinkResolution> preloadedPreviousLinks = null)
         {
             if (planDb == null || ctx == null)
                 return 0;
@@ -70,6 +71,7 @@ namespace process_pipeline.Core.DataSource
 
             if (!forceRebind &&
                 explicitPreviousDb == null &&
+                preloadedPreviousLinks == null &&
                 ctx.IsPreviousDataCacheValid &&
                 ctx.IsHomologousBindingValid)
             {
@@ -77,7 +79,7 @@ namespace process_pipeline.Core.DataSource
             }
 
             // 2. 加载或复用上版数据多段线缓存与唯一属性块关联表
-            EnsurePreviousCacheAndLinksLoaded(ctx, explicitPreviousDb, gf, forceReload: forceRebind);
+            EnsurePreviousCacheAndLinksLoaded(ctx, explicitPreviousDb, gf, forceReload: forceRebind, preloadedLinks: preloadedPreviousLinks);
 
             ClearHomologousBindings(ctx);
 
@@ -293,8 +295,20 @@ namespace process_pipeline.Core.DataSource
             PipeDatasetContext ctx,
             Database explicitPreviousDb,
             GeometryFactory gf,
-            bool forceReload)
+            bool forceReload,
+            IDictionary<string, AttributeLinkResolution> preloadedLinks = null)
         {
+            if (preloadedLinks != null &&
+                ctx.IsPreviousDataCacheValid &&
+                ctx.PreviousPolylines != null &&
+                ctx.PreviousPolylines.Count > 0)
+            {
+                var linkDict = preloadedLinks as Dictionary<string, AttributeLinkResolution>
+                    ?? new Dictionary<string, AttributeLinkResolution>(preloadedLinks, StringComparer.OrdinalIgnoreCase);
+                ctx.UpdatePreviousDataset(ctx.PreviousPolylines, linkDict);
+                return;
+            }
+
             if (!forceReload &&
                 explicitPreviousDb == null &&
                 ctx.IsPreviousDataCacheValid &&

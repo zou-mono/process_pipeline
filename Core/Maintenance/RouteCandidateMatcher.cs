@@ -251,6 +251,15 @@ namespace process_pipeline.Core.Maintenance
                 return report;
             }
 
+            // 2.5 执行新版规划管线与上版数据的同源几何匹配及属性挂接补全（Stage 10 Commit 10.3），
+            // 确保后续勘测分段比对与业务规则推导均可直接消费存量管线的同源继承属性
+            HomologousPipeBinder.EnsureHomologousPreviousEnriched(
+                planDb,
+                ctx,
+                explicitPreviousDb: explicitPreviousDb,
+                forceRebind: true,
+                preloadedPreviousLinks: prevLinksByHandle.Count > 0 ? prevLinksByHandle : null);
+
             // 3. 调用 MatchPipeService 获取规划 A 与拓扑合并后勘测管 C 的分段匹配报告
             var matchPipeService = new MatchPipeService(planDb, null)
             {
@@ -510,7 +519,7 @@ namespace process_pipeline.Core.Maintenance
                     TargetHandle = planInfo.Handle,
                     LayerName = planInfo.LayerName,
                     Location = repLocation,
-                    Diameter = planFeature.Diameter?.WidthMm ?? planInfo.TextDiameter ?? 0.0,
+                    Diameter = planFeature.Diameter?.WidthMm ?? planInfo.EffectiveDiameter ?? 0.0,
                     Description = eval.ObjectiveDescription,
                     Remark = eval.ObjectiveDescription,
                     Solution = eval.HelpSolution,
@@ -652,12 +661,50 @@ namespace process_pipeline.Core.Maintenance
         private static PipeFeature BuildPlanPipeFeature(EnrichedPlanPipeInfo planInfo, string planDwgPath)
         {
             var attrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            // 若满足上版同源免标补全条件，先挂载高程/埋深/材质/坡度等工程背景属性（排除 SJLY/GHZT/LEN/WIDTH/YWIDTH 留给业务规则赋值）
+            if (planInfo.CanExemptMissingPlanAnnotation && planInfo.Inherited19Attributes != null)
+            {
+                foreach (var kvp in planInfo.Inherited19Attributes)
+                {
+                    if (string.IsNullOrWhiteSpace(kvp.Key) || string.IsNullOrWhiteSpace(kvp.Value))
+                        continue;
+
+                    if (string.Equals(kvp.Key, "SJLY", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(kvp.Key, "GHZT", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(kvp.Key, "LEN", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(kvp.Key, "WIDTH", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(kvp.Key, "YWIDTH", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    attrs[kvp.Key] = kvp.Value;
+                }
+            }
+
             if (planInfo.TextSlope.HasValue)
                 attrs["PD"] = $"{planInfo.TextSlope.Value:0.##}";
+            else if (planInfo.CanExemptMissingPlanAnnotation && planInfo.InheritedSlope.HasValue)
+                attrs["PD"] = $"{planInfo.InheritedSlope.Value:0.##}";
+
             if (planInfo.TextLength.HasValue)
                 attrs["LEN"] = $"{planInfo.TextLength.Value:0.##}";
+
             if (planInfo.IsFlowDirectionConsistent.HasValue)
+            {
                 attrs["LX"] = planInfo.IsFlowDirectionConsistent.Value ? "0" : "1";
+            }
+            else if (planInfo.HasHomologousPreviousMatch &&
+                     planInfo.Inherited19Attributes != null &&
+                     planInfo.Inherited19Attributes.TryGetValue("LX", out string prevLx) &&
+                     (prevLx == "0" || prevLx == "1"))
+            {
+                bool prevForward = prevLx == "0";
+                bool planForward = planInfo.IsSameDirectionAsHomologousPrevious ? prevForward : !prevForward;
+                attrs["LX"] = planForward ? "0" : "1";
+            }
+
             if (!string.IsNullOrWhiteSpace(planInfo.RawLabelText))
                 attrs["RAW_LABEL"] = planInfo.RawLabelText;
 
@@ -665,10 +712,31 @@ namespace process_pipeline.Core.Maintenance
             if (!string.IsNullOrWhiteSpace(planInfo.RawLabelText))
             {
                 normDiam = DiameterNormalizer.Normalize(planInfo.RawLabelText);
+                attrs["DIAMETER_SOURCE"] = "PLAN_TEXT";
             }
             else if (planInfo.TextDiameter.HasValue)
             {
                 normDiam = DiameterNormalizer.Normalize($"{planInfo.TextDiameter.Value:0}");
+                attrs["DIAMETER_SOURCE"] = "PLAN_TEXT";
+            }
+            else if (planInfo.CanExemptMissingPlanAnnotation && planInfo.InheritedDiameter.HasValue)
+            {
+                string inheritedW = $"{planInfo.InheritedDiameter.Value:0}";
+                string inheritedH = planInfo.InheritedHeight.HasValue && planInfo.InheritedHeight.Value > 1e-3
+                    ? $"{planInfo.InheritedHeight.Value:0}"
+                    : "0";
+                if (planInfo.Inherited19Attributes != null)
+                {
+                    if (planInfo.Inherited19Attributes.TryGetValue("WIDTH", out string rawW) && !string.IsNullOrWhiteSpace(rawW))
+                        inheritedW = rawW;
+                    if (planInfo.Inherited19Attributes.TryGetValue("HEITH", out string rawH) && !string.IsNullOrWhiteSpace(rawH))
+                        inheritedH = rawH;
+                }
+
+                normDiam = DiameterNormalizer.Normalize(inheritedW, inheritedH);
+                attrs["DIAMETER_SOURCE"] = "INHERITED_B";
+                if (!string.IsNullOrWhiteSpace(planInfo.HomologousPreviousHandle))
+                    attrs["HOMOLOGOUS_B_HANDLE"] = planInfo.HomologousPreviousHandle;
             }
             else
             {

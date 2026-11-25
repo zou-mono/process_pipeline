@@ -533,6 +533,9 @@ namespace Cad.Plugin
                             {
                                 linkAdapter.EnsureSpecialtyTemplateReady(dbB, tplDb, wsProfile);
                                 CreatePipeWithWsBlock(dbB, linkAdapter, wsProfile, 0, 0, "0污水-规划新建", "1000", "规划新建", "上版规划");
+                                // Stage 10 Commit 10.3 新增：1 条存量规划管 B(y=400, DN600) + 1 条原现状管 B(y=600, DN400)
+                                CreatePipeWithWsBlock(dbB, linkAdapter, wsProfile, 0, 400, "0污水-规划新建", "600", "规划新建", "上版规划");
+                                CreatePipeWithWsBlock(dbB, linkAdapter, wsProfile, 0, 600, "0污水-待补测现状管", "400", "待补测现状管", "上版现状");
                                 dbB.SaveAs(vmSandboxB, DwgVersion.Current);
                             }
 
@@ -547,10 +550,14 @@ namespace Cad.Plugin
                             {
                                 // 1 条 A(y=0): 规划扩建 d700，与 B(1000) 同路由且无 C -> 确认无 C 后命中 CASE-07（需二次确认）
                                 // 1 条 A(y=200): 规划新建 DN500，无 B 无 C -> 确认无 B 与 C 后命中 CASE-05
+                                // 1 条 A(y=400): 存量规划新建管（无文字标注！），与 B(y=400, DN600) 1:1 同源 -> 自动继承 DN600 命中 CASE-04 进入待复核！
+                                // 1 条 A(y=600): 原现状改画为规划扩建但漏标字 -> 防呆拦截为 Pending(E001)，补标 'd800' 增量重算后转入 ToRecheck(CASE-06)！
                                 CreatePlanPolyline(dbA, 0, 0, 100, 0, "3-污水管-规划扩建", layerColorAci: 6);
                                 AddPlanTextLabel(dbA, 50, 1.0, "d700", "3-标注-管线标注-规划扩建");
                                 CreatePlanPolyline(dbA, 0, 200, 100, 200, "3-污水管-2025新建", layerColorAci: 1);
                                 AddPlanTextLabel(dbA, 50, 201.0, "DN500", "2-管线名称-2025");
+                                CreatePlanPolyline(dbA, 0, 400, 100, 400, "3-污水管-2025新建", layerColorAci: 1);
+                                CreatePlanPolyline(dbA, 0, 600, 100, 600, "3-污水管-规划扩建", layerColorAci: 6);
                                 dbA.SaveAs(vmSandboxA, DwgVersion.Current);
                             }
                         }
@@ -594,12 +601,55 @@ namespace Cad.Plugin
 
                             mainVm.SelectedSingleRule = maintOption;
                             var checkItems = mainVm.ExecuteRunSingleCheck(vmDbA, null, showPalette: false);
-                            AssertTrue(checkItems.Count == 2 && mainVm.Rows.Count == 2,
-                                $"[MAINTAINPIPE 单项核查] 成功扫描并加载 2 条动态维护记录至主核查面板 (初始均为 Pending E002 待人工确认无对应项)");
+                            AssertTrue(checkItems.Count == 4 && mainVm.Rows.Count == 4,
+                                $"[CHKRULE 单项核查] 成功扫描并加载 4 条动态维护记录至主核查面板");
+
+                            // 0. 验证 Stage 10 Commit 10.3：
+                            // - y=400 的无标字存量规划新建管已自动继承 B(DN600) 命中 CASE-04 进入【待复核(ToRecheck)】！
+                            // - y=600 的原现状改扩建漏标管保留在【待核查(Pending, E001)】，补标 'd800' 并触发增量复核后自动升级进入【待复核(CASE-06)】！
+                            var rowHomoCase04 = mainVm.Rows.First(r =>
+                                r.SourceIssue.Status == IssueReviewStatus.ToRecheck &&
+                                r.SourceIssue.Description.Contains("CASE-04") &&
+                                r.SourceIssue.Description.Contains("继承B:DN600"));
+                            var rowUpgradedE001 = mainVm.Rows.First(r =>
+                                r.SourceIssue.Status == IssueReviewStatus.Pending &&
+                                r.SourceIssue.Description.Contains("[E001]"));
+
+                            AssertTrue(
+                                rowHomoCase04 != null && rowUpgradedE001 != null,
+                                "[CHKRULE 同源继承与防呆分流] 无标字存量管直接进入【待复核(CASE-04, 继承B:DN600)】，原现状改扩建漏标拦截为【待核查(E001)】");
+
+                            // 在主图 y=600 处补加文字标注 'd800'，验证 MaintainPipeService.GetAffectedTargetIds + CheckIncremental 实时刷新至 ToRecheck(CASE-06)
+                            AddPlanTextLabel(vmDbA, 50, 601.0, "d800", "3-标注-管线标注-规划扩建");
+                            var maintSvcForInc = session.ActiveRules.Values.OfType<process_pipeline.Commands.MaintainPipeService>().FirstOrDefault()
+                                ?? new process_pipeline.Commands.MaintainPipeService(vmDbA);
+                            using (OpenCloseTransaction trFindTxt = vmDbA.TransactionManager.StartOpenCloseTransaction())
+                            {
+                                BlockTable btT = (BlockTable)trFindTxt.GetObject(vmDbA.BlockTableId, OpenMode.ForRead);
+                                BlockTableRecord msT = (BlockTableRecord)trFindTxt.GetObject(btT[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+                                foreach (ObjectId oid in msT)
+                                {
+                                    if (trFindTxt.GetObject(oid, OpenMode.ForRead) is DBText dt && dt.TextString == "d800")
+                                    {
+                                        ObjectId[] affectedByTxt = maintSvcForInc.GetAffectedTargetIds(dt).ToArray();
+                                        AssertTrue(
+                                            affectedByTxt.Contains(rowUpgradedE001.SourceIssue.TargetObjectId),
+                                            "[CHKRULE 文字增量追踪] MaintainPipeService.GetAffectedTargetIds 准确追踪到补加文字 'd800' 影响的规划管");
+                                        break;
+                                    }
+                                }
+                            }
+                            maintSvcForInc.CheckIncremental(new List<ObjectId> { rowUpgradedE001.SourceIssue.TargetObjectId });
+                            mainVm.UpdateFromIssueItems(session.GetAllIssueItems(), isIncremental: true);
+                            var rowUpgradedCase06 = mainVm.Rows.First(r => r.SourceIssue.IssueId == rowUpgradedE001.SourceIssue.IssueId);
+                            AssertTrue(
+                                rowUpgradedCase06.SourceIssue.Status == IssueReviewStatus.ToRecheck &&
+                                rowUpgradedCase06.SourceIssue.Description.Contains("CASE-06"),
+                                "[CHKRULE 补标增量升级] 补齐规划扩建文字 'd800' 后，增量重算实时将 E001 待核查行升级为【待复核(CASE-06)】");
 
                             // 1. 选中无 B 无 C 的行，执行“确认无对应 B 与 C”，验证菜单上下文感知与状态自动转入 ToRecheck(CASE-05)
-                            var rowCase05 = mainVm.Rows.First(r => r.Type == "3-污水管-2025新建");
-                            var rowCase07 = mainVm.Rows.First(r => r.Type == "3-污水管-规划扩建");
+                            var rowCase05 = mainVm.Rows.First(r => r.Type == "3-污水管-2025新建" && r.SourceIssue.Status == IssueReviewStatus.Pending);
+                            var rowCase07 = mainVm.Rows.First(r => r.Type == "3-污水管-规划扩建" && r.SourceIssue.Status == IssueReviewStatus.Pending);
 
                             mainVm.SetSelectedRows(new[] { rowCase05 }, syncCadSelection: false);
                             AssertTrue(
@@ -639,19 +689,22 @@ namespace Cad.Plugin
                                 rowCase07.SourceIssue.Status == IssueReviewStatus.ToRecheck,
                                 "[二次确认取消保护] 包含 CASE-07/08 时触发二次确认弹窗，点击‘取消’后整批安全中止不改动任何数据");
 
-                            // 第二次模拟点击“确定”，验证多选批量一次执行 CASE-05 + CASE-07 双图落盘！
+                            // 第二次模拟点击“确定”，验证多选批量一次执行 CASE-04(同源无标字) + CASE-06(补标扩建) + CASE-05 + CASE-07 双图落盘！
                             mainVm.CustomMaintenanceConfirmationLauncher = (title, msg) =>
                             {
                                 secondaryPromptCount++;
                                 return true;
                             };
+                            mainVm.SetSelectedRows(new[] { rowHomoCase04, rowUpgradedCase06, rowCase05, rowCase07 }, syncCadSelection: false);
                             mainVm.ExecuteSelectedMaintenanceCommand.Execute(null);
 
                             AssertTrue(
                                 secondaryPromptCount == 2 &&
+                                rowHomoCase04.SourceIssue.Status == IssueReviewStatus.Resolved &&
+                                rowUpgradedCase06.SourceIssue.Status == IssueReviewStatus.Resolved &&
                                 rowCase05.SourceIssue.Status == IssueReviewStatus.Resolved &&
                                 rowCase07.SourceIssue.Status == IssueReviewStatus.Resolved,
-                                "[多选批量确认执行] 二次确认通过后，批量同步完成 A/B 双图修改并将 2 行归档至【已修复】");
+                                "[多选批量确认执行] 二次确认通过后，含无标字同源管(CASE-04)在内的全部 4 行同步完成 A/B 双图修改并归档至【已修复】");
 
                             // 4. 验证主面板触发成果质量与长度守恒核验 + 附加工作表报表导出
                             var vmQuality = mainVm.ExecuteVerifyMaintenanceQuality(vmDbA);
@@ -660,8 +713,9 @@ namespace Cad.Plugin
 
                             AssertTrue(
                                 vmQuality != null && vmQuality.IsAllPassed && vmQuality.IsLengthConserved &&
+                                Math.Abs(vmQuality.FourResultLayersTotalLengthMeters - 400.0) < 1e-4 &&
                                 vmExportOk && File.Exists(vmExportXlsx),
-                                "[面板质量核验与一键导出闭环] 主面板质量与长度守恒核验通过(200.00m == 200.00m)，并成功导出含维护审计页的完整工作簿");
+                                "[面板质量核验与一键导出闭环] 主面板质量与长度守恒核验通过(400.00m == 400.00m)，并成功导出含维护审计页的完整工作簿");
 
                             // =========================================================================
                             // 测试 13：验证 Stage 10 Commit 10.1 统一命令行关键字菜单入口 CHK(5项核心) + 后台保留 CHKSURV/CHKPREV + PT(3项)
