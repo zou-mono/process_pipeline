@@ -7,6 +7,7 @@ using Autodesk.AutoCAD.EditorInput;
 using Autodesk.AutoCAD.Geometry;
 using Autodesk.AutoCAD.Runtime;
 using process_pipeline.Core;
+using process_pipeline.Core.DataSource;
 using process_pipeline.Forms;
 using process_pipeline.Geometry;
 using process_pipeline.Models;
@@ -29,6 +30,16 @@ namespace process_pipeline.Commands
         public override void Execute()
         {
             if (Doc == null) return;
+
+            var session = DocumentSessionManager.GetOrCreateSession(Doc.Database);
+            if (session?.DatasetContext != null)
+            {
+                new DataSourceService().TryAutoResolveDataSources(
+                    Doc.Database,
+                    session.DatasetContext,
+                    needPreviousData: true,
+                    needSurveyData: false);
+            }
 
             var service = new MatchGroupService(Doc.Database, Doc.Editor);
             service.Run(CadConfig.TaskNames.MatchGroup, bOnlyUpdate: false);
@@ -140,6 +151,11 @@ namespace process_pipeline.Commands
             IsPlanningTextMode = isPlanTextMode;
 
             var session = DocumentSessionManager.GetOrCreateSession(_db);
+            if (isPlanTextMode && session?.DatasetContext != null)
+            {
+                HomologousPipeBinder.EnsureHomologousPreviousEnriched(_db, session.DatasetContext);
+            }
+
             var options = MatchOptions ?? PipeSpatialMatchOptions.FromConfig();
             PipeSpatialMatchSummary summary = isPlanTextMode
                 ? (PipeLayerNames != null && PipeLayerNames.Count > 0 && AttributeLayerNames != null && AttributeLayerNames.Count > 0
@@ -218,6 +234,10 @@ namespace process_pipeline.Commands
 
             ResolveTargetLayers(out HashSet<string> pipeLayers, out HashSet<string> attrLayers, out bool isPlanTextMode);
             IsPlanningTextMode = isPlanTextMode;
+            if (isPlanTextMode && session?.DatasetContext != null)
+            {
+                HomologousPipeBinder.EnsureHomologousPreviousEnriched(_db, session.DatasetContext, forceRebind: true);
+            }
 
             var options = MatchOptions ?? PipeSpatialMatchOptions.FromConfig();
             PipeSpatialMatchSummary latestSummary = isPlanTextMode
@@ -484,7 +504,10 @@ namespace process_pipeline.Commands
 
             if (result == null || result.Count == 0)
             {
-                Ed?.WriteMessage($"\n[{RuleName}] 检查通过：当前文档共 {LastSummary?.ValidGroupPairCount ?? 0} 组管线与属性要素均已 1:1 合法绑定 Group，无异常或未绑定项。\n");
+                string passMsg = IsPlanningTextMode
+                    ? $"\n[{RuleName}] 检查通过：当前文档全部规划管线均已合规配对文字标注或完成同源上版属性挂接，无异常或遗漏项。\n"
+                    : $"\n[{RuleName}] 检查通过：当前文档共 {LastSummary?.ValidGroupPairCount ?? 0} 组管线与属性要素均已 1:1 合法绑定 Group，无异常或未绑定项。\n";
+                Ed?.WriteMessage(passMsg);
                 if (session != null)
                 {
                     session.MergeRuleIssues(RuleId, new Dictionary<ObjectId, CheckIssueItem>(), isIncremental: false);
@@ -626,6 +649,9 @@ namespace process_pipeline.Commands
                 issues[pipeId] = issue;
             }
 
+            var session = DocumentSessionManager.GetOrCreateSession(_db);
+            var planDatasetCtx = session?.DatasetContext;
+
             // 3. 未找到专属 1:1 配对的管线（含多段共标与缺标管段，多段共标时附带指向相邻共享标注的辅助连线）
             foreach (PipeAttachmentMatchItem unmatched in summary.UnmatchedPipes)
             {
@@ -634,6 +660,17 @@ namespace process_pipeline.Commands
                     continue;
 
                 ObjectId pipeId = unmatched.Pipe.PipeId;
+
+                // Stage 10 Commit 10.2：在规划文字模式下，若该管线本图无专属文字标注，但与上版数据严格满足 1:1 几何同源且可自动补全属性，则直接视为合规通过
+                if (IsPlanningTextMode &&
+                    planDatasetCtx != null &&
+                    planDatasetCtx.PlanPipesById.TryGetValue(pipeId, out EnrichedPlanPipeInfo homoPlanInfo) &&
+                    homoPlanInfo != null &&
+                    homoPlanInfo.CanExemptMissingPlanAnnotation)
+                {
+                    continue;
+                }
+
                 ExtractDiameterAndHeight(unmatched.MatchedAttachment?.Attributes, out double uDiam, out double uHeight);
 
                 var relatedIds = new List<ObjectId>();
@@ -708,8 +745,10 @@ namespace process_pipeline.Commands
                 issues[attId] = issue;
             }
 
-            // 5. 空间或 XData 1:1 唯一匹配成功但尚未建立 CAD Group 的管线（列入 ToRecheck 待复核，支持查看连线与一键成组）
-            if (IncludeUnboundUniqueMatches)
+            // 5. 空间或 XData 1:1 唯一匹配成功但尚未建立 CAD Group 的管线：
+            //    - 在上版/勘测属性块图纸模式下（!IsPlanningTextMode），列入 ToRecheck 待复核以支持查看连线与一键成组；
+            //    - Stage 10 Commit 10.2：在规划文字标注图纸模式下（IsPlanningTextMode == true），1:1 正常配对且格式规范的管线直接视为合规通过，既不列为异常也不列入待复核
+            if (IncludeUnboundUniqueMatches && !IsPlanningTextMode)
             {
                 foreach (PipeAttachmentMatchItem unique in summary.UniqueMatches)
                 {

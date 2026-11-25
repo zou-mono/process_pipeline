@@ -5,6 +5,7 @@ using System.Linq;
 using Autodesk.AutoCAD.DatabaseServices;
 using NetTopologySuite.Geometries;
 using NetTopologySuite.Index.Strtree;
+using process_pipeline.Core.Maintenance;
 using process_pipeline.Geometry;
 using process_pipeline.Models;
 
@@ -205,12 +206,65 @@ namespace process_pipeline.Core.DataSource
         public string FlowDirectionText { get; set; } = string.Empty;
 
         /// <summary>
+        /// 是否与上版数据中的某条有效管线满足严格的 1:1 等长共线几何同源关系（Stage 10 Commit 10.2）。
+        /// </summary>
+        public bool HasHomologousPreviousMatch { get; set; }
+
+        /// <summary>
+        /// 当本图缺少显式文字标注时，是否允许直接沿用上版 1:1 同源管线属性并豁免基础核查缺标报错
+        /// （排除“上版原为现状管、新版改画为规划新建/改扩建管却漏标新规格”的防呆情形）。
+        /// </summary>
+        public bool CanExemptMissingPlanAnnotation { get; set; }
+
+        /// <summary>
+        /// 1:1 几何同源匹配到的上版管线句柄（未匹配时为空）。
+        /// </summary>
+        public string HomologousPreviousHandle { get; set; } = string.Empty;
+
+        /// <summary>
+        /// 1:1 几何同源匹配到的上版属性块句柄。
+        /// </summary>
+        public string HomologousPreviousBlockHandle { get; set; } = string.Empty;
+
+        /// <summary>
+        /// 当前规划管线起终点走向是否与 1:1 同源上版管线起终点同向。
+        /// </summary>
+        public bool IsSameDirectionAsHomologousPrevious { get; set; } = true;
+
+        /// <summary>
+        /// 从 1:1 同源上版管线自动挂接补全的管径 WIDTH（毫米）。
+        /// </summary>
+        public double? InheritedDiameter { get; set; }
+
+        /// <summary>
+        /// 从 1:1 同源上版管线自动挂接补全的断面高度 HEITH（毫米，圆管为 0）。
+        /// </summary>
+        public double? InheritedHeight { get; set; }
+
+        /// <summary>
+        /// 从 1:1 同源上版管线自动挂接补全的坡度 PD。
+        /// </summary>
+        public double? InheritedSlope { get; set; }
+
+        /// <summary>
+        /// 从 1:1 同源上版管线提取的 19 项标准属性字典。
+        /// </summary>
+        public Dictionary<string, string> Inherited19Attributes { get; set; } =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// 综合本图显式文字标注与上版 1:1 同源补全后的有效管径（本图显式标注优先）。
+        /// </summary>
+        public double? EffectiveDiameter =>
+            TextDiameter ?? (CanExemptMissingPlanAnnotation ? InheritedDiameter : null);
+
+        /// <summary>
         /// 对应的几何与属性包装对象。
         /// </summary>
         public CadPolyline Polyline { get; set; }
 
         /// <summary>
-        /// 将富化提取到的属性同步写入 Polyline.Attributes 字典（供 MatchPipe / CompareSegment 统一读取）。
+        /// 将提取与同源补全得到的属性同步写入 Polyline.Attributes 字典（供下游核查与规则引擎统一读取）。
         /// </summary>
         public void SyncToPolylineAttributes()
         {
@@ -226,17 +280,46 @@ namespace process_pipeline.Core.DataSource
             if (!string.IsNullOrWhiteSpace(ResolvedCategoryName))
                 Polyline.Attributes["GHZT"] = ResolvedCategoryName;
 
-            if (TextDiameter.HasValue)
-                Polyline.Attributes["WIDTH"] = TextDiameter.Value;
+            if (HasHomologousPreviousMatch && !string.IsNullOrWhiteSpace(HomologousPreviousHandle))
+            {
+                Polyline.Attributes["HOMOLOGOUS_PREV_HANDLE"] = HomologousPreviousHandle;
+                if (Inherited19Attributes != null)
+                {
+                    foreach (var kvp in Inherited19Attributes)
+                    {
+                        Polyline.Attributes[$"PREV_{kvp.Key}"] = kvp.Value;
+                    }
+                }
+            }
+            else
+            {
+                Polyline.Attributes.Remove("HOMOLOGOUS_PREV_HANDLE");
+            }
+
+            double? effectiveWidth = EffectiveDiameter;
+            if (effectiveWidth.HasValue)
+            {
+                Polyline.Attributes["WIDTH"] = effectiveWidth.Value;
+                Polyline.Attributes["WIDTH_SOURCE"] = TextDiameter.HasValue ? "PLAN_TEXT" : "INHERITED_PREV_B";
+            }
+            else
+            {
+                Polyline.Attributes.Remove("WIDTH");
+                Polyline.Attributes.Remove("WIDTH_SOURCE");
+            }
 
             if (TextSlope.HasValue)
                 Polyline.Attributes["PD"] = TextSlope.Value;
+            else if (CanExemptMissingPlanAnnotation && InheritedSlope.HasValue)
+                Polyline.Attributes["PD"] = InheritedSlope.Value;
 
             if (TextLength.HasValue)
                 Polyline.Attributes["LEN"] = TextLength.Value;
 
             if (!string.IsNullOrWhiteSpace(RawLabelText))
                 Polyline.Attributes["RAW_LABEL"] = RawLabelText;
+            else
+                Polyline.Attributes.Remove("RAW_LABEL");
 
             if (FlowDirectionAngle.HasValue)
                 Polyline.Attributes["LX_ANGLE"] = FlowDirectionAngle.Value;
@@ -370,6 +453,16 @@ namespace process_pipeline.Core.DataSource
         public bool IsPreviousDataCacheValid { get; private set; }
 
         /// <summary>
+        /// 新版规划管线与上版数据的 1:1 几何同源属性挂接结果是否有效。
+        /// </summary>
+        public bool IsHomologousBindingValid { get; private set; }
+
+        /// <summary>
+        /// 上版数据管线唯一属性块关联校验结果缓存（按上版管线 Handle 索引）。
+        /// </summary>
+        public Dictionary<string, AttributeLinkResolution> PreviousAttributeLinksByHandle { get; private set; }
+
+        /// <summary>
         /// 上版数据多段线列表（含 Group 属性）。
         /// </summary>
         public List<CadPolyline> PreviousPolylines { get; private set; } = new List<CadPolyline>();
@@ -393,9 +486,15 @@ namespace process_pipeline.Core.DataSource
         /// <summary>
         /// 使用最新读取的上版多段线集合刷新动态缓存与 STRtree 空间索引。
         /// </summary>
-        public void UpdatePreviousDataset(List<CadPolyline> polylines)
+        public void UpdatePreviousDataset(
+            List<CadPolyline> polylines,
+            Dictionary<string, AttributeLinkResolution> attributeLinks = null)
         {
             PreviousPolylines = polylines ?? new List<CadPolyline>();
+            if (attributeLinks != null)
+            {
+                PreviousAttributeLinksByHandle = attributeLinks;
+            }
             PreviousPolylinesByHandle.Clear();
 
             var polyTree = new STRtree<CadPolyline>();
@@ -437,6 +536,15 @@ namespace process_pipeline.Core.DataSource
             PreviousPolylineIndex = polyTree;
             PreviousSegmentIndex = segTree;
             IsPreviousDataCacheValid = true;
+            IsHomologousBindingValid = false;
+        }
+
+        /// <summary>
+        /// 标记当前 1:1 几何同源属性挂接结果已完成同步。
+        /// </summary>
+        public void MarkHomologousBindingValid()
+        {
+            IsHomologousBindingValid = true;
         }
 
         /// <summary>
@@ -445,6 +553,8 @@ namespace process_pipeline.Core.DataSource
         public void InvalidatePreviousData()
         {
             IsPreviousDataCacheValid = false;
+            IsHomologousBindingValid = false;
+            PreviousAttributeLinksByHandle = null;
         }
 
         /// <summary>
@@ -574,7 +684,9 @@ namespace process_pipeline.Core.DataSource
             PreviousPolylinesByHandle.Clear();
             PreviousPolylineIndex = new STRtree<CadPolyline>();
             PreviousSegmentIndex = new STRtree<CadSegment>();
+            PreviousAttributeLinksByHandle = null;
             IsPreviousDataCacheValid = false;
+            IsHomologousBindingValid = false;
         }
     }
 }

@@ -35,6 +35,16 @@ namespace process_pipeline.Commands
         {
             if (Doc == null) return;
 
+            var session = DocumentSessionManager.GetOrCreateSession(Doc.Database);
+            if (session?.DatasetContext != null)
+            {
+                new DataSourceService().TryAutoResolveDataSources(
+                    Doc.Database,
+                    session.DatasetContext,
+                    needPreviousData: true,
+                    needSurveyData: false);
+            }
+
             // 1. 直接 new 服务，填参数
             var service = new FlowArrowService(Doc.Database, Doc.Editor, false)
             {
@@ -130,6 +140,12 @@ namespace process_pipeline.Commands
             if (preCheckReport == null || preCheckReport.HasBlockingIssues || arrowData == null || pipeIds == null)
             {
                 return null;
+            }
+
+            var session = DocumentSessionManager.GetOrCreateSession(_db);
+            if (session?.DatasetContext != null)
+            {
+                HomologousPipeBinder.EnsureHomologousPreviousEnriched(_db, session.DatasetContext);
             }
 
             return _RunChecker(pipeIds.ToArray(), arrowData, context);
@@ -373,6 +389,16 @@ namespace process_pipeline.Commands
 
             if (candidates.Count == 0)
             {
+                if (IsExemptMissingArrowByHomologousPrevious(pipeId))
+                {
+                    if (problems.ContainsKey(pipeId))
+                    {
+                        problems[pipeId].IsFixed = true;
+                    }
+                    SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, null, null, false, "同源上版免箭头");
+                    return;
+                }
+
                 problems[pipeId] = new ProblemItem
                 {
                     PipeId = pipeId,
@@ -451,6 +477,16 @@ namespace process_pipeline.Commands
             // 如果没有一个可能匹配的箭头
             if (possibleMatches.Count == 0)
             {
+                if (IsExemptMissingArrowByHomologousPrevious(pipeId))
+                {
+                    if (problems.ContainsKey(pipeId))
+                    {
+                        problems[pipeId].IsFixed = true;
+                    }
+                    SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, null, null, false, "同源上版免箭头");
+                    return;
+                }
+
                 problems[pipeId] = new ProblemItem
                 {
                     PipeId = pipeId,
@@ -544,6 +580,21 @@ namespace process_pipeline.Commands
                     SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, closestArrow, flowAngleOpt, true, "流向一致");
                 }
             }
+        }
+
+        private bool IsExemptMissingArrowByHomologousPrevious(ObjectId pipeId)
+        {
+            if (pipeId.IsNull)
+                return false;
+
+            var session = DocumentSessionManager.GetOrCreateSession(_db);
+            var ctx = session?.DatasetContext;
+            if (ctx == null)
+                return false;
+
+            return ctx.PlanPipesById.TryGetValue(pipeId, out EnrichedPlanPipeInfo info) &&
+                   info != null &&
+                   info.HasHomologousPreviousMatch;
         }
 
         /// <summary>
@@ -704,6 +755,11 @@ namespace process_pipeline.Commands
 
             if (targetIds == null || targetIds.Count == 0)
                 return mergedIssues;
+
+            if (session?.DatasetContext != null)
+            {
+                HomologousPipeBinder.EnsureHomologousPreviousEnriched(_db, session.DatasetContext, forceRebind: true);
+            }
 
             Dictionary<ObjectId, ArrowCacheInfo> arrowData = ArrowCacheManager.GetOrBuildCache(_db);
             if (arrowData == null || arrowData.Count == 0)

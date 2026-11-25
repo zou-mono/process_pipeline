@@ -993,6 +993,18 @@ namespace process_pipeline.Geometry
 
             if (datasetContext != null)
             {
+                // 先重置当期文字提取字段，确保删除或解绑文字后增量重算不会残留旧文字管径
+                foreach (EnrichedPlanPipeInfo existingInfo in datasetContext.PlanPipesById.Values)
+                {
+                    if (existingInfo == null) continue;
+                    existingInfo.TextDiameter = null;
+                    existingInfo.TextSlope = null;
+                    existingInfo.TextLength = null;
+                    existingInfo.RawLabelText = string.Empty;
+                    existingInfo.MatchedTextHandle = string.Empty;
+                    existingInfo.SyncToPolylineAttributes();
+                }
+
                 // 将唯一匹配与有首选候选的歧义项同步写入 PipeDatasetContext
                 var matchedItems = summary.UniqueMatches.Concat(summary.ConflictMatches);
                 foreach (PipeAttachmentMatchItem item in matchedItems)

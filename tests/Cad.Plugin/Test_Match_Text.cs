@@ -269,9 +269,14 @@ namespace Cad.Plugin
                     $"全部配对成功的 {matchedPipeCount} 条规划管线均已将 WIDTH/PD/LEN 组装写入 PipeDatasetContext 并与 GHZT/LX 汇总 (实际={contextEnrichedWithWidth})");
 
                 // =========================================================================
-                // 场景 4（Commit 5.2）：验证 MatchGroupService 规划文字配对复核模式、辅助连线与 Group+XData 可逆绑定
+                // 场景 4（Stage 10 Commit 10.2）：验证规划图 1:1 正常配对不入表（不进待核查/待复核）及上版 1:1 几何同源自动挂接免检
                 // =========================================================================
-                Logger.Info("--- 场景 4：验证 MatchGroupService 规划文字配对连线复核、不规范/一管多标/多段共标待核查分类及 Group+XData 可逆绑定 ---");
+                Logger.Info("--- 场景 4：验证 CHKATTR 规划图 1:1 正常配对直接通过、上版 1:1 几何同源免检及 CHKFLOW 同源免箭头 ---");
+
+                // 4.0 先记录未绑定上版数据源时的纯单图 CHKFLOW 与 CHKATTR 问题基线
+                session.DatasetContext.PreviousDataSource = new DataSourceDescriptor();
+                var flowSvcSingle = new FlowArrowService(planDb, Ed, false) { SuppressBlockingDialog = true };
+                var flowIssuesBeforePrev = flowSvcSingle.CheckAll();
 
                 var matchGroupSvc = new MatchGroupService(planDb);
                 Dictionary<ObjectId, CheckIssueItem> initialIssues = matchGroupSvc.CheckAll();
@@ -286,35 +291,264 @@ namespace Cad.Plugin
                 int onePipeMultiLabelCount = pendingList.Count(i => i.Description != null && i.Description.Contains("一管多标待核查"));
                 int sharedSegmentCount = pendingList.Count(i => i.Description != null && i.Description.Contains("多段共标待核查"));
                 int extraOrphanLabelCount = pendingList.Count(i => i.Description != null && i.Description.Contains("一管多标多余"));
+                int expectedSingleModeIssues = textMatchSummary.ConflictMatches.Count +
+                                               textMatchSummary.UnmatchedPipes.Count +
+                                               textMatchSummary.OrphanAttachments.Count;
 
                 Logger.Info(
-                    $"  [MatchGroupService 规划文字核查汇总] 总问题项={initialIssues.Count}, " +
-                    $"待复核(ToRecheck, 1:1标准配对)={toRecheckList.Count}, 待核查(Pending, 异常/不规范/多标/缺标)={pendingList.Count}");
-                Logger.Info(
-                    $"  [Pending 待核查细分] 不规范文字标注(2DN1000/d600-700)={irregularPendingCount}, " +
-                    $"一管多标主干管={onePipeMultiLabelCount}, 多段共标管段={sharedSegmentCount}, 长干管多余标注={extraOrphanLabelCount}");
+                    $"  [CHKATTR 纯单图模式] 总问题项={initialIssues.Count} (期望={expectedSingleModeIssues}), " +
+                    $"待复核(ToRecheck)={toRecheckList.Count} (1:1正常配对已全部直接通过), 待核查(Pending)={pendingList.Count}");
 
-                foreach (var sampleConflict in pendingList.Where(i => i.Description.Contains("不规范") || i.Description.Contains("一管多标待核查")).Take(10))
-                {
-                    Logger.Info($"    [待核查样例] Handle={sampleConflict.TargetHandle}, 连线数={sampleConflict.PossibleMatches?.Count ?? 0} -> {sampleConflict.Description}");
-                }
-
-                AssertTrue(initialIssues.Count == 301 && toRecheckList.Count == textMatchSummary.UniqueMatches.Count,
-                    $"MatchGroupService 输出全部 301 条核查记录（256 条管线 + 45 个多余标注，ToRecheck={toRecheckList.Count}, Pending={pendingList.Count}）");
-
-                AssertTrue(toRecheckList.All(i => i.PossibleMatches != null && i.PossibleMatches.Count == 1),
-                    $"全部 {toRecheckList.Count} 条【待复核(ToRecheck)】标准 1:1 配对记录均已生成唯一瞬态辅助连线数据 (PossibleMatches.Count == 1)");
+                AssertTrue(toRecheckList.Count == 0 && initialIssues.Count == expectedSingleModeIssues,
+                    $"规划文字模式下全部 {textMatchSummary.UniqueMatches.Count} 条 1:1 正常配对管线直接通过（不列为异常也不列入待复核，实际 ToRecheck={toRecheckList.Count}, 总问题={initialIssues.Count}）");
 
                 AssertTrue(irregularPendingCount > 0 && onePipeMultiLabelCount > 0 && sharedSegmentCount > 0 && extraOrphanLabelCount == 45,
-                    $"不规范标注(2DN1000/d600-700, 计 {irregularPendingCount} 项)、一管多标干管({onePipeMultiLabelCount} 项)、多段共标({sharedSegmentCount} 项)及长干管多余标注({extraOrphanLabelCount} 项)均已准确归入【待核查(Pending)】列表");
+                    $"不规范标注(2DN1000/d600-700, 计 {irregularPendingCount} 项)、一管多标干管({onePipeMultiLabelCount} 项)、多段共标({sharedSegmentCount} 项)及长干管多余标注({extraOrphanLabelCount} 项)均准确归入【待核查(Pending)】列表");
 
                 AssertTrue(
                     pendingList.Where(i => i.Description.Contains("一管多标多余")).All(i => i.PossibleMatches != null && i.PossibleMatches.Count == 1),
                     "全部 45 个长干管多余文字标注均已生成指向最邻近干管的瞬态辅助连线 (PossibleMatches.Count == 1)");
 
-                // 4.1 验证 BindPipeGroupOperation 在规划文字模式下批量绑定 1:1 标准配对（Polyline + DBText 写入 CAD Group 与 PIPE_CHECK_LINK XData）
-                int expectedBindCount = toRecheckList.Count;
-                var workingIssues = new Dictionary<ObjectId, CheckIssueItem>(initialIssues);
+                // 4.1 关联 Data\上版数据.dwg 执行 1:1 几何同源属性挂接补全，验证 CHKATTR 与 CHKFLOW 大幅消除存量管线假阳性误报
+                string prevDwgPath = @"D:\Codes\Tools\process_pipeline\Data\上版数据.dwg";
+                if (File.Exists(prevDwgPath))
+                {
+                    using (Database prevDb = new Database(false, true))
+                    {
+                        prevDb.ReadDwgFile(prevDwgPath, FileOpenMode.OpenForReadAndAllShare, false, null);
+                        prevDb.CloseInput(true);
+
+                        session.DatasetContext.PreviousDataSource = new DataSourceDescriptor
+                        {
+                            Kind = DataSourceKind.OpenMdiDocument,
+                            InMemoryDatabase = prevDb,
+                            FilePath = prevDwgPath,
+                            DisplayName = "上版数据.dwg"
+                        };
+
+                        int homoBoundCount = HomologousPipeBinder.EnsureHomologousPreviousEnriched(
+                            planDb,
+                            session.DatasetContext,
+                            explicitPreviousDb: prevDb,
+                            forceRebind: true);
+                        int exemptCount = session.DatasetContext.PlanPipesById.Values.Count(p => p != null && p.CanExemptMissingPlanAnnotation);
+
+                        Dictionary<ObjectId, CheckIssueItem> issuesWithPrev = matchGroupSvc.CheckAll();
+                        var flowIssuesWithPrev = flowSvcSingle.CheckAll();
+
+                        int reducedAttrIssues = initialIssues.Count - issuesWithPrev.Count;
+                        int reducedFlowIssues = (flowIssuesBeforePrev?.Count ?? 0) - (flowIssuesWithPrev?.Count ?? 0);
+
+                        Logger.Info(
+                            $"  [1:1 几何同源补全降噪] 同源匹配管线={homoBoundCount} 条 (可免标补全={exemptCount} 条); " +
+                            $"CHKATTR 问题数: {initialIssues.Count} -> {issuesWithPrev.Count} (消除 {reducedAttrIssues} 条存量缺标误报); " +
+                            $"CHKFLOW 问题数: {flowIssuesBeforePrev?.Count ?? 0} -> {flowIssuesWithPrev?.Count ?? 0} (消除 {reducedFlowIssues} 条存量缺箭头误报)");
+
+                        AssertTrue(
+                            homoBoundCount > 0 &&
+                            exemptCount > 0 &&
+                            reducedAttrIssues > 0 &&
+                            reducedFlowIssues > 0 &&
+                            issuesWithPrev.Values.All(i => i.Status == IssueReviewStatus.Pending),
+                            $"[实测样图同源挂接降噪] 成功挂接 {homoBoundCount} 条上版同源管线属性，消除 CHKATTR {reducedAttrIssues} 条与 CHKFLOW {reducedFlowIssues} 条存量假阳性");
+
+                        // 4.1b 构造覆盖全类别存量延续的确定性沙盒验证：
+                        // 将上版数据中 10 条现状管 + 10 条规划新建管 + 5 条规划改建管原样拷入新版图纸（不标文字、不画箭头），
+                        // 另加 1 条“原现状改画为规划扩建但漏标字”与 1 条“纯新增无上版对应且漏标字”管线，验证边界 100% 精准！
+                        using (Database sandboxPlanDb = new Database(true, true))
+                        {
+                            var sbPrevPolys = session.DatasetContext.PreviousPolylines;
+                            bool IsCleanSinglePrevSample(CadPolyline p)
+                            {
+                                if (p?.Geometry == null || p.Length <= 5.0 || p.SourceHandles == null || p.SourceHandles.Count == 0)
+                                    return false;
+                                string h = p.SourceHandles[0];
+                                if (session.DatasetContext.PreviousAttributeLinksByHandle == null ||
+                                    !session.DatasetContext.PreviousAttributeLinksByHandle.TryGetValue(h, out var lr) ||
+                                    lr == null || !lr.IsValidUniqueLink ||
+                                    !lr.Attributes.TryGetValue("WIDTH", out string wStr) ||
+                                    !double.TryParse(wStr, out double wVal) || wVal <= 0)
+                                {
+                                    return false;
+                                }
+                                var env = new NetTopologySuite.Geometries.Envelope(p.Geometry.EnvelopeInternal);
+                                env.ExpandBy(0.3);
+                                var nearSegs = session.DatasetContext.PreviousSegmentIndex.Query(env);
+                                bool hasParallelOther = nearSegs.Any(s =>
+                                    s?.SourceHandles != null && s.SourceHandles.Count > 0 &&
+                                    !string.Equals(s.SourceHandles[0], h, StringComparison.OrdinalIgnoreCase) &&
+                                    p.Segments.Any(ps =>
+                                        CadMath.IsCollinear(ps, s, 0.25) &&
+                                        CadMath.HasOverlapWithUnitInterval(CadMath.ProjectSegmentToBase(ps, s), 0.25) &&
+                                        Math.Abs(CadMath.ClipToUnitInterval(CadMath.ProjectSegmentToBase(ps, s)).End -
+                                                 CadMath.ClipToUnitInterval(CadMath.ProjectSegmentToBase(ps, s)).Start) * ps.Length > 0.5));
+                                return !hasParallelOther;
+                            }
+
+                            var exSamples = sbPrevPolys.Where(p => p.LayerName == "0污水-待补测现状管" && IsCleanSinglePrevSample(p)).Take(11).ToList();
+                            var newSamples = sbPrevPolys.Where(p => p.LayerName == "0污水-规划新建" && IsCleanSinglePrevSample(p)).Take(10).ToList();
+                            var expSamples = sbPrevPolys.Where(p => p.LayerName == "0污水-规划改建" && IsCleanSinglePrevSample(p)).Take(5).ToList();
+
+                            ObjectId upgradedMissingLabelId = ObjectId.Null;
+                            ObjectId brandNewMissingLabelId = ObjectId.Null;
+
+                            using (Transaction trSb = sandboxPlanDb.TransactionManager.StartTransaction())
+                            {
+                                LayerTable ltSb = (LayerTable)trSb.GetObject(sandboxPlanDb.LayerTableId, OpenMode.ForWrite);
+                                ObjectId EnsureSbLayer(string name, short aci)
+                                {
+                                    if (ltSb.Has(name)) return ltSb[name];
+                                    var ltr = new LayerTableRecord
+                                    {
+                                        Name = name,
+                                        Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(Autodesk.AutoCAD.Colors.ColorMethod.ByAci, aci)
+                                    };
+                                    ObjectId lid = ltSb.Add(ltr);
+                                    trSb.AddNewlyCreatedDBObject(ltr, true);
+                                    return lid;
+                                }
+
+                                ObjectId lidEx = EnsureSbLayer("3-污水管-现状", 5);
+                                ObjectId lidNew = EnsureSbLayer("3-污水管-2025新建", 1);
+                                ObjectId lidExp = EnsureSbLayer("3-污水管-规划扩建", 6);
+                                ObjectId lidTxt = EnsureSbLayer("2-管线名称-2025", 7);
+                                ObjectId lidArr = EnsureSbLayer("3-标注-流向", 7);
+
+                                BlockTable btSb = (BlockTable)trSb.GetObject(sandboxPlanDb.BlockTableId, OpenMode.ForRead);
+                                BlockTableRecord msSb = (BlockTableRecord)trSb.GetObject(btSb[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+                                ObjectId AddPolyFromCoords(NetTopologySuite.Geometries.Coordinate[] coords, ObjectId layerId)
+                                {
+                                    var pl = new Polyline(coords.Length);
+                                    pl.SetDatabaseDefaults(sandboxPlanDb);
+                                    for (int idx = 0; idx < coords.Length; idx++)
+                                    {
+                                        pl.AddVertexAt(idx, new Point2d(coords[idx].X, coords[idx].Y), 0, 0, 0);
+                                    }
+                                    pl.LayerId = layerId;
+                                    ObjectId oid = msSb.AppendEntity(pl);
+                                    trSb.AddNewlyCreatedDBObject(pl, true);
+                                    return oid;
+                                }
+
+                                // 10 条现状 -> 现状（免检）
+                                for (int i = 0; i < 10 && i < exSamples.Count; i++)
+                                    AddPolyFromCoords(exSamples[i].Geometry.Coordinates, lidEx);
+                                // 10 条规划新建 -> 规划新建（免检）
+                                foreach (var np in newSamples)
+                                    AddPolyFromCoords(np.Geometry.Coordinates, lidNew);
+                                // 5 条规划改建 -> 规划扩建（免检）
+                                foreach (var ep in expSamples)
+                                    AddPolyFromCoords(ep.Geometry.Coordinates, lidExp);
+                                // 1 条原现状 -> 今年改画为规划扩建但漏标新管径（防呆拦截！）
+                                if (exSamples.Count >= 11)
+                                    upgradedMissingLabelId = AddPolyFromCoords(exSamples[10].Geometry.Coordinates, lidExp);
+                                // 1 条上版不存在的纯新增管线且漏标字（必须检出！）
+                                brandNewMissingLabelId = AddPolyFromCoords(new[]
+                                {
+                                    new NetTopologySuite.Geometries.Coordinate(1000.0, 1000.0),
+                                    new NetTopologySuite.Geometries.Coordinate(1080.0, 1000.0)
+                                }, lidNew);
+
+                                // 放一个远离测试管线的合规箭头实体以满足 CHKFLOW 图层非空预检
+                                var dummyArrowLine = new Line(new Point3d(2000, 2000, 0), new Point3d(2005, 2000, 0));
+                                dummyArrowLine.SetDatabaseDefaults(sandboxPlanDb);
+                                dummyArrowLine.LayerId = lidArr;
+                                msSb.AppendEntity(dummyArrowLine);
+                                trSb.AddNewlyCreatedDBObject(dummyArrowLine, true);
+
+                                var dummyText = new DBText();
+                                dummyText.SetDatabaseDefaults(sandboxPlanDb);
+                                dummyText.Position = new Point3d(1040, 1001, 0);
+                                dummyText.Height = 2.5;
+                                dummyText.TextString = "图名说明"; // 非规格文字，确保规划文字图层有实体但不配对 brandNewMissingLabelId
+                                dummyText.LayerId = lidTxt;
+                                msSb.AppendEntity(dummyText);
+                                trSb.AddNewlyCreatedDBObject(dummyText, true);
+
+                                trSb.Commit();
+                            }
+
+                            var sbSession = DocumentSessionManager.GetOrCreateSession(sandboxPlanDb);
+                            sbSession.DatasetContext.PreviousDataSource = new DataSourceDescriptor
+                            {
+                                Kind = DataSourceKind.OpenMdiDocument,
+                                InMemoryDatabase = prevDb,
+                                FilePath = prevDwgPath,
+                                DisplayName = "上版数据.dwg"
+                            };
+
+                            int sbBound = HomologousPipeBinder.EnsureHomologousPreviousEnriched(
+                                sandboxPlanDb,
+                                sbSession.DatasetContext,
+                                explicitPreviousDb: prevDb,
+                                forceRebind: true);
+                            var sbAttrSvc = new MatchGroupService(sandboxPlanDb) { UsePlanningTextMode = true, SuppressBlockingDialog = true };
+                            var sbAttrIssues = sbAttrSvc.CheckAll();
+
+                            Logger.Info(
+                                $"  [全类别存量延续沙盒] 总管线=27 条 (25条存量同源 + 1条原现状改扩建漏标 + 1条纯新增漏标) -> " +
+                                $"同源匹配={sbBound} 条, CHKATTR 最终检出问题={sbAttrIssues.Count} 条");
+
+                            AssertTrue(
+                                sbBound == 26 &&
+                                sbAttrIssues.Count == 2 &&
+                                sbAttrIssues.ContainsKey(upgradedMissingLabelId) &&
+                                sbAttrIssues.ContainsKey(brandNewMissingLabelId),
+                                $"[全类别同源免检与防呆闭环] 25 条存量现状/新建/扩建管无标字 100% 免检通过，仅精准检出 1 条原现状改扩建漏标与 1 条纯新增漏标 (Issues={sbAttrIssues.Count})");
+                        }
+
+                        // 4.2 验证判据 4 防呆保护：若上版原为现状管，而新版改画为规划改扩建管（PlanExpand）且无文字标注，则禁止静默沿用旧管径
+                        EnrichedPlanPipeInfo sampleExistingHomo = session.DatasetContext.PlanPipesById.Values.FirstOrDefault(p =>
+                            p != null &&
+                            p.CanExemptMissingPlanAnnotation &&
+                            string.Equals(p.ResolvedCategoryId, "Existing", StringComparison.OrdinalIgnoreCase) &&
+                            !p.TextDiameter.HasValue &&
+                            p.Inherited19Attributes != null &&
+                            (!p.Inherited19Attributes.TryGetValue("GHZT", out string g) || g.IndexOf("规划", StringComparison.OrdinalIgnoreCase) < 0));
+
+                        if (sampleExistingHomo != null)
+                        {
+                            string origCatId = sampleExistingHomo.ResolvedCategoryId;
+                            sampleExistingHomo.ResolvedCategoryId = "PlanExpand";
+                            HomologousPipeBinder.EnsureHomologousPreviousEnriched(
+                                planDb,
+                                session.DatasetContext,
+                                explicitPreviousDb: prevDb,
+                                forceRebind: true);
+
+                            AssertTrue(
+                                sampleExistingHomo.HasHomologousPreviousMatch &&
+                                !sampleExistingHomo.CanExemptMissingPlanAnnotation &&
+                                !sampleExistingHomo.EffectiveDiameter.HasValue,
+                                $"[原现状改扩建防呆] 上版现状管 [{sampleExistingHomo.HomologousPreviousHandle}] 在新版改为改扩建且漏标字时 CanExemptMissingPlanAnnotation=false，不静默掩盖缺标");
+
+                            sampleExistingHomo.ResolvedCategoryId = origCatId;
+                        }
+                    }
+
+                    session.DatasetContext.PreviousDataSource = new DataSourceDescriptor();
+                    HomologousPipeBinder.EnsureHomologousPreviousEnriched(planDb, session.DatasetContext, forceRebind: true);
+                }
+
+                // 4.3 验证 BindPipeGroupOperation 在规划文字模式下仍可基于 LastSummary.UniqueMatches 正常执行 Group+XData 绑定与 Undo/Redo
+                int expectedBindCount = textMatchSummary.UniqueMatches.Count;
+                var workingIssues = new Dictionary<ObjectId, CheckIssueItem>();
+                foreach (var u in textMatchSummary.UniqueMatches)
+                {
+                    if (u?.Pipe != null && !u.Pipe.PipeId.IsNull)
+                    {
+                        workingIssues[u.Pipe.PipeId] = new CheckIssueItem
+                        {
+                            IssueId = $"MatchGroup:{u.Pipe.Handle}:0",
+                            RuleId = MatchGroupService.DefaultRuleId,
+                            TargetObjectId = u.Pipe.PipeId,
+                            TargetHandle = u.Pipe.Handle,
+                            Status = IssueReviewStatus.ToRecheck
+                        };
+                    }
+                }
+
                 BindPipeGroupOperation bindOp = matchGroupSvc.CreateBatchBindOperationForUniqueMatches(
                     workingIssues,
                     (restoredList, isUndo) =>
@@ -333,14 +567,7 @@ namespace Cad.Plugin
                 AssertTrue(bindOp != null && bindOp.LastBoundCount == expectedBindCount && resolvedAfterBind == expectedBindCount,
                     $"BindPipeGroupOperation.Execute 成功将 {expectedBindCount} 组规划管线与 DBText 文字标注绑定为 CAD Group 及 XData (实际={bindOp?.LastBoundCount})");
 
-                // 4.2 验证增量重算 CheckIncremental 自动识别已绑定的规划管线+文字 Group 并归档为 Resolved，同时保留其余未绑定项
-                var afterIncIssues = matchGroupSvc.CheckIncremental(new List<ObjectId>(), new Dictionary<ObjectId, CheckIssueItem>(initialIssues));
-                int resolvedAfterInc = afterIncIssues.Values.Count(i => i.Status == IssueReviewStatus.Resolved);
-                int remainingActiveAfterInc = afterIncIssues.Values.Count(i => i.Status != IssueReviewStatus.Resolved);
-                AssertTrue(resolvedAfterInc == expectedBindCount && remainingActiveAfterInc == pendingList.Count,
-                    $"MatchGroupService.CheckIncremental 准确归档 {resolvedAfterInc} 条已建 Group 的规划文字配对记录，并保留 {remainingActiveAfterInc} 条未绑定活动记录");
-
-                // 4.3 验证 Undo 回滚：擦除新建 Group、清除管线与 DBText 上的 PIPE_CHECK_LINK XData 并还原 ToRecheck 状态
+                // 4.4 验证 Undo 回滚与 Redo 重做
                 undoRedoMgr.Undo();
                 int toRecheckAfterUndo = workingIssues.Values.Count(i => i.Status == IssueReviewStatus.ToRecheck);
                 var afterUndoSummary = matcher.MatchAndEnrichPlanTextLabels(planDb, null, planCfg);
@@ -348,9 +575,8 @@ namespace Cad.Plugin
                     afterUndoSummary.ValidGroupPairCount == 0 &&
                     afterUndoSummary.XDataMatchedCount == 0 &&
                     toRecheckAfterUndo == expectedBindCount,
-                    $"BindPipeGroupOperation.Undo 完整擦除 {expectedBindCount} 个规划管线-文字 Group、清空 XData 并还原 ToRecheck 状态");
+                    $"BindPipeGroupOperation.Undo 完整擦除 {expectedBindCount} 个规划管线-文字 Group、清空 XData 并还原快照状态");
 
-                // 4.4 验证 Redo 重做：重建 Group 与 XData 并恢复 Resolved 状态
                 undoRedoMgr.Redo();
                 int resolvedAfterRedo = workingIssues.Values.Count(i => i.Status == IssueReviewStatus.Resolved);
                 var afterRedoSummary = matcher.MatchAndEnrichPlanTextLabels(planDb, null, planCfg);

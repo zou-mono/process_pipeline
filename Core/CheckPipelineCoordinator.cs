@@ -437,6 +437,26 @@ namespace process_pipeline.Core
                     ed?.WriteMessage($"\n[{ruleId}] 数据源未就绪，已跳过该跨图核查规则。\n");
                     return session?.GetAllIssueItems() ?? Array.Empty<CheckIssueItem>();
                 }
+
+                if (!needPrev &&
+                    string.Equals(ruleId, MatchPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
+                {
+                    new DataSourceService().TryAutoResolveDataSources(db, ctx, needPreviousData: true, needSurveyData: false);
+                }
+            }
+            else if (string.Equals(ruleId, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(ruleId, FlowArrowRuleId, StringComparison.OrdinalIgnoreCase))
+            {
+                // Stage 10 Commit 10.2：单独执行图属标注或流向箭头核查时，静默尝试嗅探已配置的上版数据以完成 1:1 同源属性补全（不弹窗阻塞）
+                bool silentPrevReady = new DataSourceService().TryAutoResolveDataSources(
+                    db,
+                    ctx,
+                    needPreviousData: true,
+                    needSurveyData: false);
+                if (silentPrevReady && ShouldAutoAttachOverlayXrefs(db))
+                {
+                    TryEnsureOverlayXrefs(db, ctx, includePrevious: true, includeSurvey: false, forceVisible: false);
+                }
             }
 
             ICheckRule rule = CreateRuleInstance(ruleId, db, ed, suppressBlockingDialog: false);

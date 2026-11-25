@@ -313,6 +313,31 @@ namespace Cad.Plugin
                         AssertTrue(isRestoredPending,
                             $"将规划文字标注还原为 '{originalText}' 后，CheckIncremental 准确将 [{targetIssueId}] 恢复为 Pending（待核查）状态");
                     }
+
+                    // =========================================================================
+                    // 场景 4（Stage 10 Commit 10.2）：验证后台 CHKSURV 关联上版数据时优先采用 EffectiveDiameter，消除同源管缺标注误报
+                    // =========================================================================
+                    string prevDwgPath = Path.Combine(projectRoot, "Data", "上版数据.dwg");
+                    if (File.Exists(prevDwgPath) && report != null)
+                    {
+                        int missingLabelBeforePrev = report.MissingPlanLabelOnMatchedItems.Count;
+                        datasetContext.PreviousDataSource = new DataSourceDescriptor
+                        {
+                            Kind = DataSourceKind.ExternalDwgFile,
+                            FilePath = prevDwgPath,
+                            DisplayName = "上版数据.dwg"
+                        };
+
+                        matchPipeSvc.CheckAll();
+                        MatchPipeCheckReport reportWithPrev = matchPipeSvc.LastReport;
+                        int missingLabelAfterPrev = reportWithPrev?.MissingPlanLabelOnMatchedItems.Count ?? missingLabelBeforePrev;
+                        Logger.Info(
+                            $"  [CHKSURV 联动上版同源管径] 匹配段缺规划管径标注数: {missingLabelBeforePrev} -> {missingLabelAfterPrev} (消除 {missingLabelBeforePrev - missingLabelAfterPrev} 处误报)");
+
+                        AssertTrue(
+                            reportWithPrev != null && missingLabelAfterPrev < missingLabelBeforePrev,
+                            $"[CHKSURV 同源管径补全] 关联上版数据后缺规划管径标注分段从 {missingLabelBeforePrev} 降至 {missingLabelAfterPrev}");
+                    }
                 }
             }
             catch (System.Exception ex)

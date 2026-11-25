@@ -54,6 +54,15 @@ namespace process_pipeline.Commands
                 return;
             }
 
+            if (session?.DatasetContext != null)
+            {
+                new DataSourceService().TryAutoResolveDataSources(
+                    Doc.Database,
+                    session.DatasetContext,
+                    needPreviousData: true,
+                    needSurveyData: false);
+            }
+
             var service = new MatchPipeService(Doc.Database, Doc.Editor);
             service.Run(MatchPipeService.DefaultRuleName, bOnlyUpdate: false);
         }
@@ -483,6 +492,11 @@ namespace process_pipeline.Commands
 
             RebuildTextToPlanPipeMap(textMatchSummary);
 
+            if (ctx.PreviousDataSource != null && ctx.PreviousDataSource.IsValid)
+            {
+                HomologousPipeBinder.EnsureHomologousPreviousEnriched(_db, ctx);
+            }
+
             // 2. 获取或构建只读勘测数据静态缓存（RawPolylines + 按 WIDTH 合并后的 MergedPolylines + MergedPolylineIndex）
             SurveyDatasetCacheEntry surveyCache = ResolveAndGetSurveyCache(ctx, explicitSurveyDb);
             if (surveyCache == null)
@@ -530,9 +544,13 @@ namespace process_pipeline.Commands
                 report.PlanCountByCategory[catId]++;
 
                 CadPolyline targetPoly = planInfo.Polyline;
-                double? planWidth = planInfo.TextDiameter ?? targetPoly.GetAttributeDouble("WIDTH");
+                double? planWidth = planInfo.EffectiveDiameter ?? targetPoly.GetAttributeDouble("WIDTH");
                 double? planWidthMax = targetPoly.GetAttributeDouble("WIDTH_MAX");
-                string rawLabel = planInfo.RawLabelText ?? targetPoly.GetAttributeString("RAW_LABEL") ?? string.Empty;
+                string rawLabel = !string.IsNullOrWhiteSpace(planInfo.RawLabelText)
+                    ? planInfo.RawLabelText
+                    : (planInfo.CanExemptMissingPlanAnnotation && planInfo.InheritedDiameter.HasValue
+                        ? $"继承上版B[{planInfo.HomologousPreviousHandle}]"
+                        : (targetPoly.GetAttributeString("RAW_LABEL") ?? string.Empty));
 
                 // 利用已构建好的勘测管静态 STRtree 索引直接查询分段匹配
                 List<CompareResult> segMatches = FindSegmentMatchesForTarget(
