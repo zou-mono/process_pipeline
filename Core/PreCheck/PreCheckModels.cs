@@ -50,7 +50,12 @@ namespace process_pipeline.Core.PreCheck
         /// <summary>
         /// 退化几何图元（如长度为 0 的退化闭合多段线 Handle=184，或有效顶点数不足 2）。
         /// </summary>
-        DegenerateGeometry = 2
+        DegenerateGeometry = 2,
+
+        /// <summary>
+        /// 图层名称不合规（图层名包含当前专业关键字，但不属于标准规划管线/标注/箭头图层或 0{专业}-* 维护图层）。
+        /// </summary>
+        NonStandardLayer = 3
     }
 
     /// <summary>
@@ -121,7 +126,7 @@ namespace process_pipeline.Core.PreCheck
             {
                 IssueId = $"{ruleId}:{handle}:{subIndex}",
                 RuleId = ruleId,
-                RuleName = "图层颜色核查",
+                RuleName = PlanDataCheckService.DefaultRuleName,
                 TargetObjectId = TargetObjectId,
                 TargetHandle = handle,
                 LayerName = LayerName,
@@ -361,11 +366,17 @@ namespace process_pipeline.Core.PreCheck
         public List<PreCheckItem> DegenerateGeometryItems { get; } = new List<PreCheckItem>();
 
         /// <summary>
-        /// 汇总所有待核查预核查项（ColorLayerMismatch + DegenerateGeometry）。
+        /// 图层名称不合规（含当前专业关键字但非标准规划/维护图层）的待核查问题项列表（Stage 10 Commit 10.1）。
+        /// </summary>
+        public List<PreCheckItem> NonStandardLayerItems { get; } = new List<PreCheckItem>();
+
+        /// <summary>
+        /// 汇总所有待核查预核查项（ColorLayerMismatch + DegenerateGeometry + NonStandardLayer）。
         /// </summary>
         public IReadOnlyList<PreCheckItem> AllReviewableItems =>
             ColorLayerMismatchItems
                 .Concat(DegenerateGeometryItems)
+                .Concat(NonStandardLayerItems)
                 .ToList();
 
         /// <summary>

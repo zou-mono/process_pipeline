@@ -404,6 +404,106 @@ namespace Cad.Plugin
                     $"FlowArrowService 核查完成后将全部 256 条有效规划管线的流向属性(LX/LX_VALID)同步写入 PipeDatasetContext 且过滤退化线 (实际={enrichedWithBoth}/256, 顺向={consistentFlowPipes})");
             }
 
+            // =========================================================================
+            // 场景 6：验证 Stage 10 Commit 10.1 CHKCUR（新版数据核查）含专业关键字的非标图层名称检查与增量修复
+            // =========================================================================
+            Logger.Info("--- 场景 6：验证 CHKCUR（新版数据核查）非标专业图层名称检查及设施图层免误报 ---");
+            using (Database nonStdDb = new Database(false, true))
+            {
+                nonStdDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, false, null);
+                nonStdDb.CloseInput(true);
+
+                ObjectId misnamedPipeId = ObjectId.Null;
+                ObjectId pumpStationPolyId = ObjectId.Null;
+
+                using (Transaction trAdd = nonStdDb.TransactionManager.StartTransaction())
+                {
+                    LayerTable lt = (LayerTable)trAdd.GetObject(nonStdDb.LayerTableId, OpenMode.ForWrite);
+                    ObjectId misnamedLayerId;
+                    if (!lt.Has("3-污水管-新建"))
+                    {
+                        var misnamedLtr = new LayerTableRecord
+                        {
+                            Name = "3-污水管-新建",
+                            Color = Color.FromColorIndex(ColorMethod.ByAci, 1)
+                        };
+                        misnamedLayerId = lt.Add(misnamedLtr);
+                        trAdd.AddNewlyCreatedDBObject(misnamedLtr, true);
+                    }
+                    else
+                    {
+                        misnamedLayerId = lt["3-污水管-新建"];
+                    }
+
+                    ObjectId facilityLayerId;
+                    if (!lt.Has("污水提升泵站"))
+                    {
+                        var facilityLtr = new LayerTableRecord
+                        {
+                            Name = "污水提升泵站",
+                            Color = Color.FromColorIndex(ColorMethod.ByAci, 7)
+                        };
+                        facilityLayerId = lt.Add(facilityLtr);
+                        trAdd.AddNewlyCreatedDBObject(facilityLtr, true);
+                    }
+                    else
+                    {
+                        facilityLayerId = lt["污水提升泵站"];
+                    }
+
+                    BlockTable bt = (BlockTable)trAdd.GetObject(nonStdDb.BlockTableId, OpenMode.ForRead);
+                    BlockTableRecord ms = (BlockTableRecord)trAdd.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+                    var misnamedPl = new Polyline(2);
+                    misnamedPl.SetDatabaseDefaults(nonStdDb);
+                    misnamedPl.AddVertexAt(0, new Autodesk.AutoCAD.Geometry.Point2d(100, 100), 0, 0, 0);
+                    misnamedPl.AddVertexAt(1, new Autodesk.AutoCAD.Geometry.Point2d(150, 100), 0, 0, 0);
+                    misnamedPl.LayerId = misnamedLayerId;
+                    misnamedPipeId = ms.AppendEntity(misnamedPl);
+                    trAdd.AddNewlyCreatedDBObject(misnamedPl, true);
+
+                    var pumpPl = new Polyline(2);
+                    pumpPl.SetDatabaseDefaults(nonStdDb);
+                    pumpPl.AddVertexAt(0, new Autodesk.AutoCAD.Geometry.Point2d(200, 200), 0, 0, 0);
+                    pumpPl.AddVertexAt(1, new Autodesk.AutoCAD.Geometry.Point2d(220, 200), 0, 0, 0);
+                    pumpPl.LayerId = facilityLayerId;
+                    pumpStationPolyId = ms.AppendEntity(pumpPl);
+                    trAdd.AddNewlyCreatedDBObject(pumpPl, true);
+
+                    trAdd.Commit();
+                }
+
+                var nonStdSession = DocumentSessionManager.GetOrCreateSession(nonStdDb);
+                var chkCurSvc = new PlanDataCheckService(nonStdDb);
+                Dictionary<ObjectId, CheckIssueItem> chkCurIssues = chkCurSvc.CheckAll();
+
+                AssertTrue(
+                    chkCurSvc.RuleName == "新版数据核查" &&
+                    chkCurSvc.LastReport.NonStandardLayerItems.Count == 1 &&
+                    chkCurIssues.TryGetValue(misnamedPipeId, out CheckIssueItem nonStdIssue) &&
+                    nonStdIssue.RuleName == "新版数据核查" &&
+                    nonStdIssue.Description.Contains("3-污水管-新建") &&
+                    nonStdIssue.GetEffectiveSolution().Contains("移至标准规划图层") &&
+                    !chkCurIssues.ContainsKey(pumpStationPolyId),
+                    "[CHKCUR 非标专业图层检查] 准确检出非标图层 '3-污水管-新建' 上的管线并豁免 '污水提升泵站' 等设施底图图层");
+
+                // 将非标图层管线移入标准图层 3-污水管-2025新建 并赋红色 ACI=1，验证增量修复为 Resolved
+                using (Transaction trFixLayer = nonStdDb.TransactionManager.StartTransaction())
+                {
+                    LayerTable ltFix = (LayerTable)trFixLayer.GetObject(nonStdDb.LayerTableId, OpenMode.ForRead);
+                    var plFix = (Entity)trFixLayer.GetObject(misnamedPipeId, OpenMode.ForWrite);
+                    plFix.LayerId = ltFix["3-污水管-2025新建"];
+                    plFix.Color = Color.FromColorIndex(ColorMethod.ByAci, 1);
+                    trFixLayer.Commit();
+                }
+
+                var afterFixLayer = chkCurSvc.CheckIncremental(new List<ObjectId> { misnamedPipeId }, chkCurIssues);
+                AssertTrue(
+                    afterFixLayer.TryGetValue(misnamedPipeId, out CheckIssueItem resolvedNonStd) &&
+                    resolvedNonStd.Status == IssueReviewStatus.Resolved,
+                    "[CHKCUR 增量修复] 将非标图层管线移至标准图层 '3-污水管-2025新建' 后自动归档为 Resolved");
+            }
+
             string finalSummary = $"[test_check_plan] 测试完成：通过 {passedChecks} 项，失败 {failedChecks} 项。";
             if (failedChecks == 0)
             {

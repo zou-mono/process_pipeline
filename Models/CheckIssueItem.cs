@@ -235,7 +235,7 @@ namespace process_pipeline.Models
                 case "MatchGroup":
                     return "图属标注核查";
                 case "CheckPlan":
-                    return "图层颜色核查";
+                    return "新版数据核查";
                 case "MatchPipe":
                     return "勘测管径核查";
                 case "CompareSegment":
@@ -302,6 +302,9 @@ namespace process_pipeline.Models
             {
                 if (desc.Contains("退化") || desc.Contains("零长度"))
                     return "双击行可定位到该退化图元，需人工核查和编辑（确认后在图面直接删除清理）";
+
+                if (desc.Contains("图层名称不合规") || desc.Contains("非标准专业图层"))
+                    return "双击行可定位到该管段，需人工核查和编辑（确认是否为本专业管线，移至标准规划图层后再核查）";
 
                 if (desc.Contains("颜色与图层不一致"))
                     return "双击行可定位到该管段，需人工核查和编辑（将管线移至匹配图层或将颜色改为随层 ByLayer）";

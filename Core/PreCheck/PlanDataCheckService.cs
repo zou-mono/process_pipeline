@@ -33,7 +33,7 @@ namespace process_pipeline.Core.PreCheck
     public class PlanDataCheckService : CadBase<Dictionary<ObjectId, CheckIssueItem>>, ICheckRule
     {
         public const string DefaultRuleId = "CheckPlan";
-        public const string DefaultRuleName = "图层颜色核查";
+        public const string DefaultRuleName = "新版数据核查";
 
         /// <summary>
         /// 判定退化零长度管线的长度阈值（米）。
@@ -123,7 +123,7 @@ namespace process_pipeline.Core.PreCheck
                     var planLayers = (Settings ?? CadConfig.PlanningData)?.GetAllPipeLayers() ?? new HashSet<string>();
                     CadDialogService.ShowMessage(
                         "[Title]当前文档未找到可核查的规划管线数据。\n\n" +
-                        "[Hint]CHECKPLAN 命令针对当前激活文档核查规划管线颜色/图层一致性与退化几何：\n" +
+                        "[Hint]CHKCUR 命令针对当前激活文档核查新版规划管线图层名称、颜色一致性与退化几何：\n" +
                         $"1.Entity类型必须是Line或者Polyline;\n" +
                         $"2.规划管线图层名称：{string.Join("、", planLayers)}.",
                         type: MessageBoxType.Warning);
@@ -173,8 +173,9 @@ namespace process_pipeline.Core.PreCheck
 
             int colorMismatchCount = LastReport?.ColorLayerMismatchItems.Count ?? 0;
             int degenerateCount = LastReport?.DegenerateGeometryItems.Count ?? 0;
+            int nonStdLayerCount = LastReport?.NonStandardLayerItems.Count ?? 0;
             Ed?.WriteMessage(
-                $"\n[{RuleName}] 核查完成：共检出 {result.Count} 项待核查问题（颜色与图层冲突：{colorMismatchCount} 项，退化零长度几何：{degenerateCount} 项）。\n");
+                $"\n[{RuleName}] 核查完成：共检出 {result.Count} 项待核查问题（颜色与图层冲突：{colorMismatchCount} 项，图层名称不合规：{nonStdLayerCount} 项，退化零长度几何：{degenerateCount} 项）。\n");
 
             var mergedAll = session != null
                 ? session.MergeRuleIssues(RuleId, result, isIncremental: false)
@@ -205,6 +206,9 @@ namespace process_pipeline.Core.PreCheck
             var layerToRule = new Dictionary<string, PlanPipeCategoryRule>(StringComparer.OrdinalIgnoreCase);
             var aciToRule = new Dictionary<short, PlanPipeCategoryRule>();
             var rgbToRule = new Dictionary<string, PlanPipeCategoryRule>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> whitelistedKnownLayers = BuildWhitelistedKnownLayers(cfg);
+            List<string> specialtyKeywords = ResolveSpecialtyKeywords(cfg);
+            string allowedPipeLayerHint = string.Join("、", cfg.GetAllPipeLayers());
 
             if (cfg.Categories != null)
             {
@@ -400,6 +404,30 @@ namespace process_pipeline.Core.PreCheck
 
                                 report.EnrichedPipes[objId] = enriched;
                             }
+                            else if (ent is Curve nonStdCurve &&
+                                     IsNonStandardSpecialtyPipeLayer(layerName, whitelistedKnownLayers, specialtyKeywords))
+                            {
+                                // Stage 10 Commit 10.1：识别包含当前专业关键字（如“污水”）但不属于标准规划/标注/箭头/维护/外部参照图层的曲线图元
+                                short effectiveAci = ResolveEffectiveColor(ent, layerColorMap, out _);
+                                Point3d basePt = GetEntityRepresentativePoint(ent);
+                                PreCheckService.TryGetCurveLength(nonStdCurve, out double nonStdLen);
+
+                                var nonStdItem = new PreCheckItem
+                                {
+                                    Code = "PLAN_NONSTANDARD_LAYER",
+                                    Severity = PreCheckSeverity.Reviewable,
+                                    PlanIssueKind = PlanIssueKind.NonStandardLayer,
+                                    Title = "图层名称不合规",
+                                    Description = $"管线图层名称不合规：曲线图元 [{handle}] (L={nonStdLen:F2}m) 位于非标准专业图层 [{layerName}]（标准规划管线图层要求：{allowedPipeLayerHint}）。",
+                                    TargetObjectId = objId,
+                                    TargetHandle = handle,
+                                    LayerName = layerName,
+                                    EffectiveColorAci = effectiveAci,
+                                    Location = basePt
+                                };
+                                report.NonStandardLayerItems.Add(nonStdItem);
+                                AddToIssueMapWithHistory(report.IssueMap, nonStdItem, existingSameRuleIssues);
+                            }
                         }
                     }
                 }
@@ -473,8 +501,8 @@ namespace process_pipeline.Core.PreCheck
                 if (!currentAbnormalIds.Contains(oldId))
                 {
                     oldItem.Status = IssueReviewStatus.Resolved;
-                    oldItem.Description = "已修复：规划管线颜色与图层已合规";
-                    oldItem.Remark = "颜色与图层已合规（已修复）";
+                    oldItem.Description = "已修复：新版规划管线图层与颜色已合规";
+                    oldItem.Remark = "图层与颜色已合规（已修复）";
                     oldItem.PossibleMatches?.Clear();
                 }
             }
@@ -501,7 +529,137 @@ namespace process_pipeline.Core.PreCheck
                 return false;
 
             string layer = ent.Layer.Trim();
-            return cfg.GetAllPipeLayers().Contains(layer);
+            if (cfg.GetAllPipeLayers().Contains(layer))
+                return true;
+
+            if (ent is Curve)
+            {
+                var whitelisted = BuildWhitelistedKnownLayers(cfg);
+                var keywords = ResolveSpecialtyKeywords(cfg);
+                return IsNonStandardSpecialtyPipeLayer(layer, whitelisted, keywords);
+            }
+
+            return false;
+        }
+
+        private static readonly string[] NonPipeFacilityOrAnnotationTokens =
+        {
+            "厂", "泵", "井", "站", "池", "口", "范围", "分区", "汇水", "纳污",
+            "标注", "文字", "名称", "规格", "流向", "箭头", "图框", "图例", "表格", "高程", "坐标"
+        };
+
+        private static HashSet<string> BuildWhitelistedKnownLayers(PlanningDataSettings planSettings)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "0", "Defpoints" };
+            if (planSettings != null)
+            {
+                foreach (string l in planSettings.GetAllPipeLayers()) set.Add(l);
+                foreach (string l in planSettings.GetAllTextLayers()) set.Add(l);
+                foreach (string l in planSettings.GetArrowLayersSet()) set.Add(l);
+            }
+
+            if (CadConfig.PreviousData?.PipeLayers != null)
+            {
+                foreach (string l in CadConfig.PreviousData.PipeLayers)
+                    if (!string.IsNullOrWhiteSpace(l)) set.Add(l.Trim());
+            }
+
+            if (CadConfig.PreviousData?.AttributeLayers != null)
+            {
+                foreach (string l in CadConfig.PreviousData.AttributeLayers)
+                    if (!string.IsNullOrWhiteSpace(l)) set.Add(l.Trim());
+            }
+
+            if (CadConfig.SurveyData?.PipeLayers != null)
+            {
+                foreach (string l in CadConfig.SurveyData.PipeLayers)
+                    if (!string.IsNullOrWhiteSpace(l)) set.Add(l.Trim());
+            }
+
+            if (CadConfig.SurveyData?.AttributeLayers != null)
+            {
+                foreach (string l in CadConfig.SurveyData.AttributeLayers)
+                    if (!string.IsNullOrWhiteSpace(l)) set.Add(l.Trim());
+            }
+
+            return set;
+        }
+
+        private static List<string> ResolveSpecialtyKeywords(PlanningDataSettings planSettings)
+        {
+            var keywords = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            SpecialtyMaintenanceProfile activeProfile = CadConfig.Maintenance?.GetSpecialtyProfile();
+            if (!string.IsNullOrWhiteSpace(activeProfile?.SpecialtyName))
+            {
+                keywords.Add(activeProfile.SpecialtyName.Trim());
+            }
+
+            if (keywords.Count == 0 && planSettings?.Categories != null)
+            {
+                string[] commonSpecialties = { "污水", "给水", "雨水", "再生水", "电力", "通信", "燃气", "管廊" };
+                foreach (string layer in planSettings.GetAllPipeLayers())
+                {
+                    foreach (string sp in commonSpecialties)
+                    {
+                        if (layer.IndexOf(sp, StringComparison.OrdinalIgnoreCase) >= 0)
+                            keywords.Add(sp);
+                    }
+                }
+            }
+
+            if (keywords.Count == 0)
+            {
+                keywords.Add("污水");
+            }
+
+            return keywords.ToList();
+        }
+
+        private static bool IsNonStandardSpecialtyPipeLayer(
+            string layerName,
+            HashSet<string> whitelistedLayers,
+            List<string> specialtyKeywords)
+        {
+            if (string.IsNullOrWhiteSpace(layerName))
+                return false;
+
+            string trimmed = layerName.Trim();
+
+            // 1. 排除外部参照依赖图层（含 '|' 或 REF_ 前缀）
+            if (trimmed.IndexOf('|') >= 0 || trimmed.StartsWith("REF_", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            // 2. 排除所有已配置的标准规划/上版/勘测白名单图层
+            if (whitelistedLayers != null && whitelistedLayers.Contains(trimmed))
+                return false;
+
+            // 3. 排除 0{专业}-* 动态维护成果图层（如 0污水-已核实无调整 等）
+            if (specialtyKeywords != null)
+            {
+                foreach (string kw in specialtyKeywords)
+                {
+                    if (trimmed.StartsWith("0" + kw, StringComparison.OrdinalIgnoreCase))
+                        return false;
+                }
+            }
+
+            // 4. 必须包含当前专业关键字（如“污水”）
+            bool matchesSpecialty = specialtyKeywords != null &&
+                                    specialtyKeywords.Any(kw =>
+                                        !string.IsNullOrWhiteSpace(kw) &&
+                                        trimmed.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0);
+            if (!matchesSpecialty)
+                return false;
+
+            // 5. 排除污水处理厂、泵站、检查井、汇水范围、标注文字等非管线辅助底图图层
+            foreach (string token in NonPipeFacilityOrAnnotationTokens)
+            {
+                if (trimmed.IndexOf(token, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return false;
+            }
+
+            return true;
         }
 
         /// <summary>

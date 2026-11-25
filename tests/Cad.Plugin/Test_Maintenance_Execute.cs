@@ -578,12 +578,19 @@ namespace Cad.Plugin
 
                             var mainVm = new process_pipeline.Forms.MainCheckWindowViewModel();
                             var maintOption = mainVm.AvailableSingleRules.FirstOrDefault(r => r.RuleId == "MaintainPipe");
+                            var curOption = mainVm.AvailableSingleRules.FirstOrDefault(r => r.RuleId == "CheckPlan");
+                            bool noSurvPrevInUi = !mainVm.AvailableSingleRules.Any(r => r.RuleId == "MatchPipe" || r.RuleId == "CompareSegment");
                             AssertTrue(
+                                mainVm.AvailableSingleRules.Count == 4 &&
+                                noSurvPrevInUi &&
+                                curOption != null &&
+                                curOption.CommandName == "CHKCUR" &&
+                                curOption.DisplayName == "新版数据核查 (CHKCUR)" &&
                                 maintOption != null &&
                                 maintOption.CommandName == "CHKRULE" &&
                                 maintOption.DisplayName == "业务规则核查 (CHKRULE)" &&
                                 !maintOption.IncludeInFullCheck,
-                                "[规则注册] CheckPipelineCoordinator 已注册 '业务规则核查 (CHKRULE)' 单项核查选项并与 CHKALL 解耦");
+                                "[规则注册与UI精简] 工具栏下拉框精简为 4 项 (CHKCUR/CHKATTR/CHKFLOW/CHKRULE)，移出 CHKSURV/CHKPREV 并与 CHKBASE 解耦");
 
                             mainVm.SelectedSingleRule = maintOption;
                             var checkItems = mainVm.ExecuteRunSingleCheck(vmDbA, null, showPalette: false);
@@ -657,21 +664,21 @@ namespace Cad.Plugin
                                 "[面板质量核验与一键导出闭环] 主面板质量与长度守恒核验通过(200.00m == 200.00m)，并成功导出含维护审计页的完整工作簿");
 
                             // =========================================================================
-                            // 测试 13：验证 Stage 9 Commit 9.2 统一命令行关键字菜单入口 CHK(7项) 与 PT(3项+预选集透传)
+                            // 测试 13：验证 Stage 10 Commit 10.1 统一命令行关键字菜单入口 CHK(5项核心) + 后台保留 CHKSURV/CHKPREV + PT(3项)
                             // =========================================================================
                             var chkOpts = process_pipeline.Commands.UnifiedMenuCommands.CreateCheckKeywordOptions("Rule");
                             string chkDisplay = chkOpts.Keywords.GetDisplayString(true);
                             AssertTrue(
-                                chkOpts.Keywords.Count == 7 &&
+                                chkOpts.Keywords.Count == 5 &&
                                 chkOpts.Keywords.Default == "Rule" &&
-                                chkDisplay.Contains("全量核查(A)") &&
+                                chkDisplay.Contains("基础核查(B)") &&
                                 chkDisplay.Contains("业务规则(R)") &&
-                                chkDisplay.Contains("图层颜色(L)") &&
+                                chkDisplay.Contains("新版数据(C)") &&
                                 chkDisplay.Contains("图属标注(T)") &&
                                 chkDisplay.Contains("流向箭头(F)") &&
-                                chkDisplay.Contains("勘测管径(S)") &&
-                                chkDisplay.Contains("上版管线(P)"),
-                                $"[CHK 统一核查菜单] 成功构建 7 项原生关键字菜单且记忆默认项 'Rule' ({chkDisplay})");
+                                !chkDisplay.Contains("勘测管径") &&
+                                !chkDisplay.Contains("上版管线"),
+                                $"[CHK 统一核查菜单] 成功构建 5 项核心原生关键字菜单且记忆默认项 'Rule' ({chkDisplay})");
 
                             var ptOpts = process_pipeline.Commands.UnifiedMenuCommands.CreateToolKeywordOptions("Flip");
                             string ptDisplay = ptOpts.Keywords.GetDisplayString(true);
@@ -683,17 +690,31 @@ namespace Cad.Plugin
                                 ptDisplay.Contains("清空图层(C)"),
                                 $"[PT 统一工具菜单] 成功构建 3 项原生关键字菜单且记忆默认项 'Flip' ({ptDisplay})");
 
-                            // 验证 CHK 路由分发（单字母 'L' -> CHKLAYER 图层颜色核查）
+                            // 验证 CHK 路由分发（单字母 'C' -> CHKCUR 新版数据核查）及后台命令 CHKSURV / CHKPREV 命令行保留
                             string flipTestHandle = CreatePlanPolyline(vmDbA, 500, 0, 620, 0, "3-污水管-2025新建", 1);
                             ObjectId flipTestId = CadMaintenanceExecutor.TryResolveObjectIdByHandle(vmDbA, flipTestHandle);
                             var dispatchedLayerIssues = process_pipeline.Commands.UnifiedMenuCommands.DispatchCheckKeyword(
-                                vmDbA, null, "L", allowInteractiveDialog: false, showPalette: false);
+                                vmDbA, null, "C", allowInteractiveDialog: false, showPalette: false);
+                            bool hasCliChkSurv = typeof(process_pipeline.Commands.MatchPipe).GetMethods()
+                                .SelectMany(m => m.GetCustomAttributes(typeof(CommandMethodAttribute), false).Cast<CommandMethodAttribute>())
+                                .Any(a => string.Equals(a.GlobalName, "CHKSURV", StringComparison.OrdinalIgnoreCase));
+                            bool hasCliChkPrev = typeof(process_pipeline.Commands.CompareSegment).GetMethods()
+                                .SelectMany(m => m.GetCustomAttributes(typeof(CommandMethodAttribute), false).Cast<CommandMethodAttribute>())
+                                .Any(a => string.Equals(a.GlobalName, "CHKPREV", StringComparison.OrdinalIgnoreCase));
+                            bool hasCliChkBase = typeof(process_pipeline.Commands.CheckPipeCommands).GetMethods()
+                                .SelectMany(m => m.GetCustomAttributes(typeof(CommandMethodAttribute), false).Cast<CommandMethodAttribute>())
+                                .Any(a => string.Equals(a.GlobalName, "CHKBASE", StringComparison.OrdinalIgnoreCase));
+                            bool hasCliChkCur = typeof(process_pipeline.Commands.CheckPlanDataCommands).GetMethods()
+                                .SelectMany(m => m.GetCustomAttributes(typeof(CommandMethodAttribute), false).Cast<CommandMethodAttribute>())
+                                .Any(a => string.Equals(a.GlobalName, "CHKCUR", StringComparison.OrdinalIgnoreCase));
                             AssertTrue(
                                 dispatchedLayerIssues != null &&
+                                hasCliChkBase && hasCliChkCur && hasCliChkSurv && hasCliChkPrev &&
+                                process_pipeline.Commands.UnifiedMenuCommands.ResolveRuleIdFromCheckKeyword("C") == "CheckPlan" &&
                                 process_pipeline.Commands.UnifiedMenuCommands.ResolveRuleIdFromCheckKeyword("R") == "MaintainPipe" &&
                                 process_pipeline.Commands.UnifiedMenuCommands.ResolveRuleIdFromCheckKeyword("S") == "MatchPipe" &&
                                 process_pipeline.Commands.UnifiedMenuCommands.ResolveRuleIdFromCheckKeyword("P") == "CompareSegment",
-                                "[CHK 路由分发] 单字母快捷键 A/R/L/T/F/S/P 准确映射并调度对应核查服务");
+                                "[CHK 路由与后台命令保留] 快捷键 B/R/C/T/F 准确分发，且命令行保留 CHKBASE/CHKCUR/CHKSURV/CHKPREV 直达入口");
 
                             // 验证 PT -> 反转管线(F) 预选集透传（无需二次框选直接反转多段线起终点）
                             Point3d beforeStart, beforeEnd, afterStart, afterEnd;

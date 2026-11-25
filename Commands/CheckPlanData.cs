@@ -16,7 +16,7 @@ namespace process_pipeline.Commands
     /// </summary>
     public class CheckPlanDataCommands : CadCommandBase
     {
-        [CommandMethod("CHKLAYER", CommandFlags.Modal | CommandFlags.NoUndoMarker)]
+        [CommandMethod("CHKCUR", CommandFlags.Modal | CommandFlags.NoUndoMarker)]
         public override void Execute()
         {
             if (Doc == null) return;

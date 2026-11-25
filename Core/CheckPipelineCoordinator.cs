@@ -72,8 +72,8 @@ namespace process_pipeline.Core
             new CheckRuleOptionItem
             {
                 RuleId = PlanDataCheckService.DefaultRuleId,
-                DisplayName = "图层颜色核查 (CHKLAYER)",
-                CommandName = "CHKLAYER",
+                DisplayName = "新版数据核查 (CHKCUR)",
+                CommandName = "CHKCUR",
                 RequiresPreviousData = false,
                 RequiresSurveyData = false,
                 IncludeInFullCheck = true
@@ -93,24 +93,6 @@ namespace process_pipeline.Core
                 DisplayName = "流向箭头核查 (CHKFLOW)",
                 CommandName = "CHKFLOW",
                 RequiresPreviousData = false,
-                RequiresSurveyData = false,
-                IncludeInFullCheck = true
-            },
-            new CheckRuleOptionItem
-            {
-                RuleId = MatchPipeService.DefaultRuleId,
-                DisplayName = "勘测管径核查 (CHKSURV)",
-                CommandName = "CHKSURV",
-                RequiresPreviousData = false,
-                RequiresSurveyData = true,
-                IncludeInFullCheck = true
-            },
-            new CheckRuleOptionItem
-            {
-                RuleId = CompareSegmentService.DefaultRuleId,
-                DisplayName = "上版管线核查 (CHKPREV)",
-                CommandName = "CHKPREV",
-                RequiresPreviousData = true,
                 RequiresSurveyData = false,
                 IncludeInFullCheck = true
             },
@@ -554,29 +536,37 @@ namespace process_pipeline.Core
                 }
                 sw.Stop();
                 summary.ElapsedMilliseconds = sw.ElapsedMilliseconds;
-                ed?.WriteMessage("\n[一键全量核查] 当前图纸未检测到合规的规划管线数据，已中止核查。\n");
+                ed?.WriteMessage("\n[一键基础核查] 当前图纸未检测到合规的规划管线数据，已中止核查。\n");
                 return summary;
             }
 
-            // 1. 先执行跨图数据源三级智能嗅探，无法确定时按需弹出数据源设置窗口
-            bool dataSourcesReady = EnsureDataSourcesReady(
-                db,
-                ctx,
-                needPreviousData: true,
-                needSurveyData: true,
-                out bool dialogShown,
-                allowInteractiveDialog: allowInteractiveDialog,
-                customDialogLauncher: customDialogLauncher);
+            // 1. 静默嗅探已配置的上版数据与勘测数据并按需挂载参考底图（Stage 10 Commit 10.1：未配置外部源亦不弹模态框阻断基础体检）
+            var dataSourceSvc = new DataSourceService();
+            bool prevReady = dataSourceSvc.TryAutoResolveDataSources(db, ctx, needPreviousData: true, needSurveyData: false);
+            bool surveyReady = dataSourceSvc.TryAutoResolveDataSources(db, ctx, needPreviousData: false, needSurveyData: true);
 
-            summary.DataSourcesReady = dataSourcesReady;
-            summary.DialogShown = dialogShown;
+            if (prevReady || surveyReady)
+            {
+                dataSourceSvc.RememberDataSourcePaths(
+                    prevReady ? ctx.PreviousDataSource : null,
+                    surveyReady ? ctx.SurveyDataSource : null,
+                    saveImmediately: true);
+
+                if (ShouldAutoAttachOverlayXrefs(db))
+                {
+                    TryEnsureOverlayXrefs(db, ctx, includePrevious: prevReady, includeSurvey: surveyReady, forceVisible: false);
+                }
+            }
+
+            summary.DataSourcesReady = prevReady || surveyReady;
+            summary.DialogShown = false;
             summary.PreviousDataSource = ctx.PreviousDataSource;
             summary.SurveyDataSource = ctx.SurveyDataSource;
 
-            // 2. 依次调度各纯质检核查规则并合并至当前文档会话（子规则启用 suppressBlockingDialog = true，避免批量中途重复弹窗）
+            // 2. 依次调度三项纯基础核查规则（CHKCUR 新版数据 + CHKATTR 图属标注 + CHKFLOW 流向箭头）并合并至当前文档会话
             var fullCheckOptions = _ruleOptions.Where(o => o.IncludeInFullCheck).ToList();
             using (ProgressContext ownedProgress = progress == null
-                ? ProgressContext.StartScope("正在执行一键全量核查")
+                ? ProgressContext.StartScope("正在执行一键基础核查")
                 : null)
             {
                 ProgressContext activeProgress = progress ?? ownedProgress;
@@ -587,19 +577,19 @@ namespace process_pipeline.Core
                     CheckRuleOptionItem opt = fullCheckOptions[ruleIdx];
                     if (activeProgress != null && activeProgress.IsCancelled)
                     {
-                        ed?.WriteMessage("\n*** [一键全量核查] 已由用户中途取消 ***\n");
+                        ed?.WriteMessage("\n*** [一键基础核查] 已由用户中途取消 ***\n");
                         break;
                     }
 
                     if (opt.RequiresSurveyData && (ctx.SurveyDataSource == null || !ctx.SurveyDataSource.IsValid))
                     {
-                        ed?.WriteMessage($"\n[一键全量核查] 勘测数据源未就绪，已跳过 [{opt.DisplayName}]。");
+                        ed?.WriteMessage($"\n[一键基础核查] 勘测数据源未就绪，已跳过 [{opt.DisplayName}]。");
                         continue;
                     }
 
                     if (opt.RequiresPreviousData && (ctx.PreviousDataSource == null || !ctx.PreviousDataSource.IsValid))
                     {
-                        ed?.WriteMessage($"\n[一键全量核查] 上版数据源未就绪，已跳过 [{opt.DisplayName}]。");
+                        ed?.WriteMessage($"\n[一键基础核查] 上版数据源未就绪，已跳过 [{opt.DisplayName}]。");
                         continue;
                     }
 
@@ -607,7 +597,7 @@ namespace process_pipeline.Core
                     if (rule == null)
                         continue;
 
-                    activeProgress?.SetStage($"正在执行全量核查 ({ruleIdx + 1}/{totalRuleCount}): {opt.DisplayName}");
+                    activeProgress?.SetStage($"正在执行基础核查 ({ruleIdx + 1}/{totalRuleCount}): {opt.DisplayName}");
 
                     Dictionary<ObjectId, CheckIssueItem> ruleResult;
                     try
@@ -616,13 +606,13 @@ namespace process_pipeline.Core
                     }
                     catch (OperationCanceledException)
                     {
-                        ed?.WriteMessage("\n*** [一键全量核查] 已由用户中途取消 ***\n");
+                        ed?.WriteMessage("\n*** [一键基础核查] 已由用户中途取消 ***\n");
                         break;
                     }
 
                     if (activeProgress != null && activeProgress.IsCancelled)
                     {
-                        ed?.WriteMessage("\n*** [一键全量核查] 已由用户中途取消 ***\n");
+                        ed?.WriteMessage("\n*** [一键基础核查] 已由用户中途取消 ***\n");
                         break;
                     }
 
@@ -651,8 +641,8 @@ namespace process_pipeline.Core
             summary.ElapsedMilliseconds = sw.ElapsedMilliseconds;
 
             ed?.WriteMessage(
-                $"\n[一键全量核查] 执行完成（耗时 {summary.ElapsedMilliseconds} ms）：" +
-                $"共运行 {summary.ExecutedRuleIds.Count} 项规则，累计检出核查条目 {summary.AllMergedIssues.Count} 项。\n");
+                $"\n[一键基础核查] 执行完成（耗时 {summary.ElapsedMilliseconds} ms）：" +
+                $"共运行 {summary.ExecutedRuleIds.Count} 项基础规则，累计检出核查条目 {summary.AllMergedIssues.Count} 项。\n");
 
             if (showPalette && !ConfigManager.IsHeadlessOrSuppressedUi)
             {

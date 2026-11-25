@@ -16,13 +16,13 @@ namespace process_pipeline.Commands
 {
     public class CheckPipeCommands : CadCommandBase
     {
-        [CommandMethod("CHKALL", CommandFlags.Modal | CommandFlags.NoUndoMarker)]
+        [CommandMethod("CHKBASE", CommandFlags.Modal | CommandFlags.NoUndoMarker)]
         public override void Execute()
         {
             if (Doc == null) return;
 
-            // Stage 6 Commit 6.3：通过 CheckPipelineCoordinator 统一执行三级数据源智能嗅探、
-            // 按需弹出数据源设置窗口，并一键调度全量五项核查规则汇聚展示至 ucMainCheckWindow。
+            // Stage 10 Commit 10.1：一键基础核查（CHKBASE），静默嗅探并挂载参考底图，
+            // 串联执行 CHKCUR（新版数据）+ CHKATTR（图属标注）+ CHKFLOW（流向箭头）三项纯基础核查。
             CheckPipelineCoordinator.ExecuteFullPipelineCheck(
                 Doc.Database,
                 Doc.Editor,

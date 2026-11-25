@@ -710,7 +710,7 @@
       </ToggleButton>
       <Button Style="{StaticResource CadToolbarIconButtonStyle}"
               Command="{Binding RunFullCheckCommand}"
-              ToolTip="一键全量核查 (CHKALL)&#x0a;按顺序执行全部五项基础质检核查（图层颜色、图属标注、流向箭头、勘测管径、上版管线），并自动挂载关联参考底图。">
+              ToolTip="一键基础核查 (CHKBASE)&#x0a;按顺序执行三项基础核查（新版数据、图属标注、流向箭头），自动挂载关联参考底图辅助修补图面错漏。">
         <ContentControl Template="{StaticResource IconTemplate.FullCheck}" Width="20" Height="20" Focusable="False"/>
       </Button>
       <Border Style="{StaticResource CadToolbarSeparatorStyle}"/>

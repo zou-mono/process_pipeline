@@ -689,7 +689,7 @@ namespace process_pipeline.Forms
             // Stage 6 Commit 6.6：移除初始化时的 Mock 假数据（PL001~PL003），保持初始空状态干净（Rows.Count == 0）
             RebuildNavigationTreeNodes();
             RefreshDataSourceSummaryText();
-            StatusText = "当前文档尚未执行核查，请点击工具栏【一键全量核查】或【单项核查】";
+            StatusText = "当前文档尚未执行核查，请点击工具栏【一键基础核查】或【单项核查】";
         }
 
         private void InitializeMockData()
@@ -2030,7 +2030,7 @@ namespace process_pipeline.Forms
 
             if (!hasExecutedRules)
             {
-                StatusText = "当前文档尚未执行核查，请点击工具栏【一键全量核查】或【单项核查】";
+                StatusText = "当前文档尚未执行核查，请点击工具栏【一键基础核查】或【单项核查】";
             }
             else
             {
@@ -2349,7 +2349,7 @@ namespace process_pipeline.Forms
                 };
                 TreeNodes.Add(emptyPlaceholderNode);
                 SelectedTreeNode = emptyPlaceholderNode;
-                StatusText = "当前文档尚未执行核查，请点击工具栏【一键全量核查】或【单项核查】";
+                StatusText = "当前文档尚未执行核查，请点击工具栏【一键基础核查】或【单项核查】";
                 return;
             }
 
@@ -3819,7 +3819,7 @@ namespace process_pipeline.Forms
         }
 
         /// <summary>
-        /// 响应工具栏 `[一键全量核查]` 按钮：先智能嗅探数据源（无法确定时弹窗），再顺序执行全部五项规则并汇聚展示（Stage 6 Commit 6.3）。
+        /// 响应工具栏 `[一键基础核查]` 按钮（CHKBASE）：静默嗅探数据源并顺序执行三项基础核查规则汇聚展示（Stage 10 Commit 10.1）。
         /// </summary>
         public FullPipelineCheckSummary ExecuteRunFullCheck(AcadDb.Database targetDb = null, Editor targetEd = null, bool showPalette = false)
         {
@@ -3828,7 +3828,7 @@ namespace process_pipeline.Forms
             var ed = targetEd ?? doc?.Editor;
             if (db == null)
             {
-                StatusText = "当前无活动 CAD 文档，无法执行全量核查";
+                StatusText = "当前无活动 CAD 文档，无法执行基础核查";
                 return new FullPipelineCheckSummary();
             }
 
@@ -3845,13 +3845,13 @@ namespace process_pipeline.Forms
             {
                 UpdateFromIssueItems(Array.Empty<CheckIssueItem>(), isIncremental: false);
                 RefreshDataSourceSummaryText(db);
-                StatusText = "当前图纸未检测到合规的规划管线数据，已中止全量核查";
+                StatusText = "当前图纸未检测到合规的规划管线数据，已中止基础核查";
                 return summary;
             }
 
             UpdateFromIssueItems(summary.AllMergedIssues, isIncremental: false);
             RefreshDataSourceSummaryText(db);
-            StatusText = $"一键全量核查完成：共执行 {summary.ExecutedRuleIds.Count} 项规则，检出 {Rows.Count} 条记录（{summary.ElapsedMilliseconds}ms）";
+            StatusText = $"一键基础核查完成：共执行 {summary.ExecutedRuleIds.Count} 项基础规则，检出 {Rows.Count} 条记录（{summary.ElapsedMilliseconds}ms）";
             return summary;
         }
 
@@ -4066,7 +4066,7 @@ namespace process_pipeline.Forms
             IReadOnlyList<CheckReportSheetData> sheets = BuildExportSheetDataList();
             if (sheets.Count == 0)
             {
-                StatusText = "当前文档尚未执行核查，暂无可导出的核查记录，请先点击工具栏【一键全量核查】或【单项核查】";
+                StatusText = "当前文档尚未执行核查，暂无可导出的核查记录，请先点击工具栏【一键基础核查】或【单项核查】";
                 return false;
             }
 

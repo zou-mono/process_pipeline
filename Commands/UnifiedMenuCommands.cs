@@ -9,16 +9,16 @@ using AcadDb = Autodesk.AutoCAD.DatabaseServices;
 namespace process_pipeline.Commands
 {
     /// <summary>
-    /// 统一命令行关键字菜单入口（Stage 9 Commit 9.2）：
-    /// 1. <c>CHK</c>：管线核查统一入口（全量核查 / 业务规则 / 图层颜色 / 图属标注 / 流向箭头 / 勘测管径 / 上版管线）；
+    /// 统一命令行关键字菜单入口（Stage 9 Commit 9.2 &amp; Stage 10 Commit 10.1）：
+    /// 1. <c>CHK</c>：管线核查统一入口（基础核查 / 业务规则 / 新版数据 / 图属标注 / 流向箭头）；
     /// 2. <c>PT</c> ：管线辅助工具统一入口（反转管线 / 句柄定位 / 清空图层，完整支持 UsePickSet 预选集透传）。
-    /// 在保留各独立子命令（CHKALL、CHKRULE、PTFLIP 等）直达能力的同时，实现“只记 CHK 和 PT 两个短命令即可点选/单字母触发全部功能”。
+    /// 在保留各独立子命令（CHKBASE、CHKRULE、CHKCUR、CHKSURV、CHKPREV、PTFLIP 等）直达能力的同时，实现“只记 CHK 和 PT 两个短命令即可点选/单字母触发核心功能”。
     /// </summary>
     public class UnifiedMenuCommands : CadCommandBase
     {
-        public const string KeyAll = "All";
+        public const string KeyBase = "Base";
         public const string KeyRule = "Rule";
-        public const string KeyLayer = "Layer";
+        public const string KeyCur = "Cur";
         public const string KeyAttr = "Attr";
         public const string KeyFlow = "Flow";
         public const string KeySurv = "Surv";
@@ -28,7 +28,7 @@ namespace process_pipeline.Commands
         public const string KeyHandle = "Handle";
         public const string KeyClear = "Clear";
 
-        private static string _lastCheckKeyword = KeyAll;
+        private static string _lastCheckKeyword = KeyBase;
         private static string _lastToolKeyword = KeyFlip;
 
         /// <summary>
@@ -37,7 +37,7 @@ namespace process_pipeline.Commands
         public static string LastCheckKeyword
         {
             get => _lastCheckKeyword;
-            set => _lastCheckKeyword = NormalizeCheckKeyword(value) ?? KeyAll;
+            set => _lastCheckKeyword = NormalizeCheckKeyword(value) ?? KeyBase;
         }
 
         /// <summary>
@@ -126,11 +126,16 @@ namespace process_pipeline.Commands
         }
 
         /// <summary>
-        /// 构建 CHK 统一核查菜单的原生关键字选项集合。
+        /// 构建 CHK 统一核查菜单的原生关键字选项集合（精简为 5 个两阶段核心核查入口；CHKSURV/CHKPREV 仅保留命令行直达）。
         /// </summary>
-        public static PromptKeywordOptions CreateCheckKeywordOptions(string defaultKeyword = KeyAll)
+        public static PromptKeywordOptions CreateCheckKeywordOptions(string defaultKeyword = KeyBase)
         {
-            string validDefault = NormalizeCheckKeyword(defaultKeyword) ?? KeyAll;
+            string normalized = NormalizeCheckKeyword(defaultKeyword);
+            string validDefault = (normalized == KeyBase || normalized == KeyRule || normalized == KeyCur ||
+                                   normalized == KeyAttr || normalized == KeyFlow)
+                ? normalized
+                : KeyBase;
+
             var pko = new PromptKeywordOptions("\n[管线核查] 请选择核查功能 ")
             {
                 AllowNone = true,
@@ -138,13 +143,11 @@ namespace process_pipeline.Commands
                 AllowArbitraryInput = false
             };
 
-            pko.Keywords.Add(KeyAll,   "A", "全量核查(A)");
-            pko.Keywords.Add(KeyRule,  "R", "业务规则(R)");
-            pko.Keywords.Add(KeyLayer, "L", "图层颜色(L)");
-            pko.Keywords.Add(KeyAttr,  "T", "图属标注(T)");
-            pko.Keywords.Add(KeyFlow,  "F", "流向箭头(F)");
-            pko.Keywords.Add(KeySurv,  "S", "勘测管径(S)");
-            pko.Keywords.Add(KeyPrev,  "P", "上版管线(P)");
+            pko.Keywords.Add(KeyBase, "B", "基础核查(B)");
+            pko.Keywords.Add(KeyRule, "R", "业务规则(R)");
+            pko.Keywords.Add(KeyCur,  "C", "新版数据(C)");
+            pko.Keywords.Add(KeyAttr, "T", "图属标注(T)");
+            pko.Keywords.Add(KeyFlow, "F", "流向箭头(F)");
             pko.Keywords.Default = validDefault;
 
             return pko;
@@ -188,7 +191,7 @@ namespace process_pipeline.Commands
             if (string.IsNullOrEmpty(normalized))
                 return Array.Empty<Models.CheckIssueItem>();
 
-            if (string.Equals(normalized, KeyAll, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(normalized, KeyBase, StringComparison.OrdinalIgnoreCase))
             {
                 FullPipelineCheckSummary summary = CheckPipelineCoordinator.ExecuteFullPipelineCheck(
                     db,
@@ -260,7 +263,7 @@ namespace process_pipeline.Commands
             {
                 case KeyRule:
                     return MaintainPipeService.DefaultRuleId;
-                case KeyLayer:
+                case KeyCur:
                     return Core.PreCheck.PlanDataCheckService.DefaultRuleId;
                 case KeyAttr:
                     return MatchGroupService.DefaultRuleId;
@@ -282,18 +285,24 @@ namespace process_pipeline.Commands
 
             switch (input.Trim().ToUpperInvariant())
             {
+                case "B":
+                case "BASE":
+                case "CHKBASE":
                 case "A":
                 case "ALL":
                 case "CHKALL":
-                    return KeyAll;
+                    return KeyBase;
                 case "R":
                 case "RULE":
                 case "CHKRULE":
                     return KeyRule;
+                case "C":
+                case "CUR":
+                case "CHKCUR":
                 case "L":
                 case "LAYER":
                 case "CHKLAYER":
-                    return KeyLayer;
+                    return KeyCur;
                 case "T":
                 case "ATTR":
                 case "CHKATTR":

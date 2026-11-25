@@ -427,18 +427,18 @@ namespace Cad.Plugin
                             singleRuleIssues != null && checkPlanCountInSingleRun == 7 && singleRuleIssues.Count > 7,
                             $"[ucMainCheckWindow 工具栏] 执行 [单项核查 - 规划数据自检] 成功合入 {checkPlanCountInSingleRun} 条自检记录并保留原会话共 {singleRuleIssues?.Count ?? 0} 条记录");
 
-                        // 测试 [一键全量核查]：顺序执行全部 5 项纯质检规则并汇总展示（与 CHKRULE 业务规则合图阶段解耦）
+                        // 测试 [一键基础核查 (CHKBASE)]：顺序执行 3 项纯基础核查规则（CHKCUR + CHKATTR + CHKFLOW），同时保留会话已有 CompareSegment 记录
                         var fullSummary = mainVm.ExecuteRunFullCheck(planDb, null, showPalette: false);
                         Logger.Info(
-                            $"  [一键全量核查汇总] 执行规则数={fullSummary.ExecutedRuleIds.Count} ({string.Join(", ", fullSummary.ExecutedRuleIds)}), " +
+                            $"  [一键基础核查汇总] 执行规则数={fullSummary.ExecutedRuleIds.Count} ({string.Join(", ", fullSummary.ExecutedRuleIds)}), " +
                             $"总问题条目数={fullSummary.AllMergedIssues.Count}, 面板表格行数={mainVm.Rows.Count}, 耗时={fullSummary.ElapsedMilliseconds}ms");
 
                         AssertTrue(
-                            fullSummary.ExecutedRuleIds.Count == 5 &&
-                            session.ActiveRules.Count == 5 &&
+                            fullSummary.ExecutedRuleIds.Count == 3 &&
+                            session.ActiveRules.Count == 3 &&
                             mainVm.Rows.Count == fullSummary.AllMergedIssues.Count &&
-                            mainVm.Rows.Count > 1000,
-                            $"[ucMainCheckWindow 工具栏] 执行 [一键全量核查] 成功串联全部 5 项纯质检规则并汇聚 {mainVm.Rows.Count} 条记录至主核查面板");
+                            mainVm.Rows.Count > 100,
+                            $"[ucMainCheckWindow 工具栏] 执行 [一键基础核查 (CHKBASE)] 成功串联全部 3 项纯基础核查规则并汇聚 {mainVm.Rows.Count} 条记录至主核查面板");
 
                         int fullRowCountBeforeCheckPlan = mainVm.Rows.Count;
                         var planCheckCmdSvc = new PlanDataCheckService(planDb, null) { SuppressBlockingDialog = true };
@@ -449,7 +449,7 @@ namespace Cad.Plugin
                         AssertTrue(
                             mainVm.Rows.Count == fullRowCountBeforeCheckPlan &&
                             string.Equals(mainVm.SelectedTreeNode?.RuleNameFilter, PlanDataCheckService.DefaultRuleName, StringComparison.OrdinalIgnoreCase),
-                            $"[多规则并存保护] 全量核查后再单独执行 CHKLAYER，全表 {mainVm.Rows.Count} 条多折线段与缺失段记录 100% 完整保留，且导航树自动聚焦 [{mainVm.SelectedTreeNode?.Name}]");
+                            $"[多规则并存保护] 基础核查后再单独执行 CHKCUR，全表 {mainVm.Rows.Count} 条记录 100% 完整保留，且导航树自动聚焦 [{mainVm.SelectedTreeNode?.Name}]");
 
                         // 9.4 验证多规则并存时单管线增量重算隔离（Case 5：修复管线 139 颜色合规后 CheckPlan:139:0 自动归档为 Resolved，同时不覆盖 139 的 CompareSegment 记录、不伪造 FlowArrow:139:0）
                         ObjectId pipe139Id = ObjectId.Null;
@@ -523,7 +523,7 @@ namespace Cad.Plugin
                                 mainVm.TreeNodes.Count == 1 &&
                                 mainVm.TreeNodes[0].Name == "暂未执行核查" &&
                                 mainVm.TreeNodes[0].Children.Count == 0 &&
-                                mainVm.StatusText == "当前文档尚未执行核查，请点击工具栏【一键全量核查】或【单项核查】",
+                                mainVm.StatusText == "当前文档尚未执行核查，请点击工具栏【一键基础核查】或【单项核查】",
                                 $"[多文档切换未核查占位状态] 切换至未执行过核查的图纸时，左侧树仅显示单行无子节点占位项 [{mainVm.TreeNodes.FirstOrDefault()?.Name}] (TreeNodes.Count={mainVm.TreeNodes.Count})，状态栏提示={mainVm.StatusText}");
 
                             mainVm.RefreshByRule(emptyDb);

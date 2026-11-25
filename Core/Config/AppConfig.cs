@@ -82,8 +82,8 @@ namespace process_pipeline.Core.Config
     {
         public string FlowArrow { get; set; } = "流向箭头核查";
         public string ReversePolyline { get; set; } = "反转管线方向";
-        public string CheckPipe { get; set; } = "一键全量核查";
-        public string CheckPlan { get; set; } = "图层颜色核查";
+        public string CheckPipe { get; set; } = "一键基础核查";
+        public string CheckPlan { get; set; } = "新版数据核查";
         public string MatchGroup { get; set; } = "图属标注核查";
         public string MatchPipe { get; set; } = "勘测管径核查";
         public string CompareSegment { get; set; } = "上版管线核查";
