@@ -585,10 +585,11 @@ namespace Cad.Plugin
 
                             var mainVm = new process_pipeline.Forms.MainCheckWindowViewModel();
                             var maintOption = mainVm.AvailableSingleRules.FirstOrDefault(r => r.RuleId == "MaintainPipe");
+                            var qualOption = mainVm.AvailableSingleRules.FirstOrDefault(r => r.RuleId == "CheckQuality");
                             var curOption = mainVm.AvailableSingleRules.FirstOrDefault(r => r.RuleId == "CheckPlan");
                             bool noSurvPrevInUi = !mainVm.AvailableSingleRules.Any(r => r.RuleId == "MatchPipe" || r.RuleId == "CompareSegment");
                             AssertTrue(
-                                mainVm.AvailableSingleRules.Count == 4 &&
+                                mainVm.AvailableSingleRules.Count == 5 &&
                                 noSurvPrevInUi &&
                                 curOption != null &&
                                 curOption.CommandName == "CHKCUR" &&
@@ -596,8 +597,12 @@ namespace Cad.Plugin
                                 maintOption != null &&
                                 maintOption.CommandName == "CHKRULE" &&
                                 maintOption.DisplayName == "业务规则核查 (CHKRULE)" &&
-                                !maintOption.IncludeInFullCheck,
-                                "[规则注册与UI精简] 工具栏下拉框精简为 4 项 (CHKCUR/CHKATTR/CHKFLOW/CHKRULE)，移出 CHKSURV/CHKPREV 并与 CHKBASE 解耦");
+                                !maintOption.IncludeInFullCheck &&
+                                qualOption != null &&
+                                qualOption.CommandName == "CHKQUAL" &&
+                                qualOption.DisplayName == "成果质量核验 (CHKQUAL)" &&
+                                !qualOption.IncludeInFullCheck,
+                                "[规则注册与UI精简] 工具栏下拉框包含 5 项 (CHKCUR/CHKATTR/CHKFLOW/CHKRULE/CHKQUAL)，移出 CHKSURV/CHKPREV 并与 CHKBASE 解耦");
 
                             mainVm.SelectedSingleRule = maintOption;
                             var checkItems = mainVm.ExecuteRunSingleCheck(vmDbA, null, showPalette: false);
@@ -718,21 +723,22 @@ namespace Cad.Plugin
                                 "[面板质量核验与一键导出闭环] 主面板质量与长度守恒核验通过(400.00m == 400.00m)，并成功导出含维护审计页的完整工作簿");
 
                             // =========================================================================
-                            // 测试 13：验证 Stage 10 Commit 10.1 统一命令行关键字菜单入口 CHK(5项核心) + 后台保留 CHKSURV/CHKPREV + PT(3项)
+                            // 测试 13：验证 Stage 10 & Stage 11 统一命令行关键字菜单入口 CHK(6项核心含成果核验Q) + 后台保留 CHKSURV/CHKPREV + PT(3项)
                             // =========================================================================
                             var chkOpts = process_pipeline.Commands.UnifiedMenuCommands.CreateCheckKeywordOptions("Rule");
                             string chkDisplay = chkOpts.Keywords.GetDisplayString(true);
                             AssertTrue(
-                                chkOpts.Keywords.Count == 5 &&
+                                chkOpts.Keywords.Count == 6 &&
                                 chkOpts.Keywords.Default == "Rule" &&
                                 chkDisplay.Contains("基础核查(B)") &&
                                 chkDisplay.Contains("业务规则(R)") &&
+                                chkDisplay.Contains("成果核验(Q)") &&
                                 chkDisplay.Contains("新版数据(C)") &&
                                 chkDisplay.Contains("图属标注(T)") &&
                                 chkDisplay.Contains("流向箭头(F)") &&
                                 !chkDisplay.Contains("勘测管径") &&
                                 !chkDisplay.Contains("上版管线"),
-                                $"[CHK 统一核查菜单] 成功构建 5 项核心原生关键字菜单且记忆默认项 'Rule' ({chkDisplay})");
+                                $"[CHK 统一核查菜单] 成功构建 6 项核心原生关键字菜单且记忆默认项 'Rule' ({chkDisplay})");
 
                             var ptOpts = process_pipeline.Commands.UnifiedMenuCommands.CreateToolKeywordOptions("Flip");
                             string ptDisplay = ptOpts.Keywords.GetDisplayString(true);
@@ -1294,6 +1300,102 @@ namespace Cad.Plugin
                                         reopenReport.PrimaryErrorCode == "E007" &&
                                         reopenReport.LengthAnomalyHandles.Any(x => x.StartsWith(hA3Stretch, StringComparison.OrdinalIgnoreCase)),
                                         "[XData入库基准持久化] 重开图纸免内存状态完整还原 CommittedLengthMeters 与上版B占用锁，并精准捕获入库后拉伸漂移(E007)");
+
+                                    // =========================================================================
+                                    // Stage 11 Commit 11.2 专项验证：CHKQUAL 命令前置拦截、重开直跑与异常列表化定位闭环
+                                    // =========================================================================
+                                    Logger.Info("--- 验证 [Commit 11.2]：CHKQUAL 命令未执行前置拦截与异常列表化定位闭环 ---");
+                                    bool hasCliChkQual = typeof(process_pipeline.Commands.CheckQualityCommands).GetMethods()
+                                        .SelectMany(m => m.GetCustomAttributes(typeof(CommandMethodAttribute), false).Cast<CommandMethodAttribute>())
+                                        .Any(a => string.Equals(a.GlobalName, "CHKQUAL", StringComparison.OrdinalIgnoreCase));
+                                    AssertTrue(
+                                        hasCliChkQual &&
+                                        process_pipeline.Commands.UnifiedMenuCommands.ResolveRuleIdFromCheckKeyword("Q") == "CheckQuality" &&
+                                        process_pipeline.Commands.UnifiedMenuCommands.NormalizeCheckKeyword("CHKQUAL") == "Qual",
+                                        "[CHKQUAL 命令注册与路由] 命令行保留 CHKQUAL 且 CHK 菜单快捷键 Q 精准路由至 CheckQuality");
+
+                                    // 1. 未执行 CHKRULE 的全新规划图直接执行 CHKQUAL -> 前置拦截不假报通过、零模态弹窗
+                                    using (var unstartedDb = new Database(true, true))
+                                    {
+                                        CreatePlanPolyline(unstartedDb, 0, 0, 100, 0, "3-污水管-2025新建", layerColorAci: 1);
+                                        var unstartedSession = DocumentSessionManager.GetOrCreateSession(unstartedDb);
+                                        unstartedSession.ClearAll();
+
+                                        var unstartedVm = new process_pipeline.Forms.MainCheckWindowViewModel();
+                                        unstartedVm.SelectedSingleRule = unstartedVm.AvailableSingleRules.First(r => r.RuleId == "CheckQuality");
+                                        unstartedVm.ExecuteRunSingleCheck(unstartedDb, null, showPalette: false);
+
+                                        AssertTrue(
+                                            unstartedSession.LastMaintenanceQualityReport != null &&
+                                            !unstartedSession.LastMaintenanceQualityReport.IsMaintenanceStarted &&
+                                            !unstartedSession.LastMaintenanceQualityReport.IsAllPassed &&
+                                            unstartedVm.Rows.Count == 0 &&
+                                            unstartedVm.StatusText.Contains("尚未执行【业务规则核查 (CHKRULE)】"),
+                                            "[CHKQUAL 未执行前置拦截] 未跑 CHKRULE 时精准拦截至状态栏引导，杜绝 0m==0m 假通过且零模态弹窗");
+                                    }
+
+                                    // 2. 在重开图纸 reopenedDb 上（含入库后拽长至165m的 A3），再补加 1 条未入库管线 + 1 条结果层打断裸线（缺 ws 块），直接跑 CHKQUAL
+                                    string hUnprocQual = CreatePlanPolyline(reopenedDb, 0, 900, 80, 900, "3-污水管-2025新建", layerColorAci: 1);
+                                    string hBareSplitQual = CreatePlanPolyline(reopenedDb, 0, 1100, 60, 1100, "0污水-已核实需新增", layerColorAci: 7);
+
+                                    var reopenSession = DocumentSessionManager.GetOrCreateSession(reopenedDb);
+                                    reopenSession.ClearAll();
+                                    reopenSession.DatasetContext.PreviousDataSource = new process_pipeline.Core.DataSource.DataSourceDescriptor
+                                    {
+                                        Kind = process_pipeline.Core.DataSource.DataSourceKind.ExternalDwgFile,
+                                        FilePath = s11SandboxB,
+                                        PipeLayers = new List<string>(wsProfile.PreviousPipeLayers),
+                                        AttachmentLayers = new List<string> { wsProfile.AttributeLayer }
+                                    };
+
+                                    var qualVm = new process_pipeline.Forms.MainCheckWindowViewModel();
+                                    qualVm.SelectedSingleRule = qualVm.AvailableSingleRules.First(r => r.RuleId == "CheckQuality");
+                                    qualVm.ExecuteRunSingleCheck(reopenedDb, null, showPalette: false);
+
+                                    bool foundUnprocIssue = qualVm.Rows.Any(r => r.SourceIssue.IssueId == $"CheckQuality:{hUnprocQual}:UNPROC" && !r.SourceIssue.TargetObjectId.IsNull);
+                                    bool foundLenDriftIssue = qualVm.Rows.Any(r => r.SourceIssue.IssueId == $"CheckQuality:{hA3Stretch}:LEN_DRIFT" && !r.SourceIssue.TargetObjectId.IsNull);
+                                    bool foundBareLinkIssue = qualVm.Rows.Any(r => r.SourceIssue.IssueId == $"CheckQuality:{hBareSplitQual}:LINK" && !r.SourceIssue.TargetObjectId.IsNull);
+
+                                    AssertTrue(
+                                        foundUnprocIssue && foundLenDriftIssue && foundBareLinkIssue && qualVm.Rows.Count == 3,
+                                        $"[CHKQUAL 异常列表化定位] 免重跑 CHKRULE 精准检出未入库(UNPROC)+入库后漂移(LEN_DRIFT)+缺块裸线(LINK)共 {qualVm.Rows.Count} 项结构化问题行");
+
+                                    // 3. 修复全部 3 项异常后，验证增量自动归档与全量复检 0 问题通过提示
+                                    prevW = HostApplicationServices.WorkingDatabase;
+                                    try
+                                    {
+                                        HostApplicationServices.WorkingDatabase = reopenedDb;
+                                        using (Transaction trFixQual = reopenedDb.TransactionManager.StartTransaction())
+                                        {
+                                            var plFixA3 = (Polyline)trFixQual.GetObject(reOidA3, OpenMode.ForWrite);
+                                            plFixA3.SetPointAt(1, new Point2d(140.0, 300.0));
+
+                                            ObjectId oidUnprocFix = CadMaintenanceExecutor.TryResolveObjectIdByHandle(reopenedDb, hUnprocQual);
+                                            ((Entity)trFixQual.GetObject(oidUnprocFix, OpenMode.ForWrite)).Erase(true);
+
+                                            ObjectId oidBareFix = CadMaintenanceExecutor.TryResolveObjectIdByHandle(reopenedDb, hBareSplitQual);
+                                            ((Entity)trFixQual.GetObject(oidBareFix, OpenMode.ForWrite)).Erase(true);
+                                            trFixQual.Commit();
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        if (prevW != null) HostApplicationServices.WorkingDatabase = prevW;
+                                    }
+
+                                    var qualSvcInc = reopenSession.ActiveRules.Values.OfType<process_pipeline.Commands.QualityCheckService>().First();
+                                    qualSvcInc.CheckIncremental(new List<ObjectId> { reOidA3 });
+                                    bool all3ResolvedOnInc = reopenSession.IssuesById.Values
+                                        .Where(i => i.RuleId == "CheckQuality")
+                                        .All(i => i.Status == IssueReviewStatus.Resolved);
+
+                                    qualVm.ExecuteRunSingleCheck(reopenedDb, null, showPalette: false);
+                                    AssertTrue(
+                                        all3ResolvedOnInc &&
+                                        qualVm.Rows.Count == 0 &&
+                                        reopenSession.LastMaintenanceQualityReport.IsAllPassed &&
+                                        qualVm.StatusText.Contains("成果质量核验全部通过"),
+                                        "[CHKQUAL 修复增量归档与全绿通过] 修复 3 项异常后增量归档为 Resolved，复检 0 问题并更新状态栏全绿通过摘要");
                                 }
                             }
                         }

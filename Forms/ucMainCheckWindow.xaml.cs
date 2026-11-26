@@ -3910,6 +3910,7 @@ namespace process_pipeline.Forms
 
             RefreshDataSourceSummaryText(db);
 
+            var sessionAfterRun = DocumentSessionManager.GetOrCreateSession(db);
             if (ruleExecuted)
             {
                 UpdateFromIssueItems(mergedIssues ?? Array.Empty<CheckIssueItem>(), isIncremental: false);
@@ -3917,7 +3918,18 @@ namespace process_pipeline.Forms
                 int ruleIssueCount = Rows.Count(r =>
                     r?.SourceIssue != null &&
                     string.Equals(r.SourceIssue.RuleId, ruleOption.RuleId, StringComparison.OrdinalIgnoreCase));
-                StatusText = $"单项核查 [{ruleOption.DisplayName}] 完成：共 {ruleIssueCount} 条记录（当前文档总计 {Rows.Count} 条）";
+
+                if (string.Equals(ruleOption.RuleId, QualityCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                    sessionAfterRun?.LastMaintenanceQualityReport != null &&
+                    ruleIssueCount == 0 &&
+                    sessionAfterRun.LastMaintenanceQualityReport.IsAllPassed)
+                {
+                    StatusText = sessionAfterRun.LastMaintenanceQualityReport.SummaryMessage;
+                }
+                else
+                {
+                    StatusText = $"单项核查 [{ruleOption.DisplayName}] 完成：共 {ruleIssueCount} 条记录（当前文档总计 {Rows.Count} 条）";
+                }
             }
             else
             {
@@ -3925,7 +3937,17 @@ namespace process_pipeline.Forms
                 {
                     UpdateFromIssueItems(mergedIssues, isIncremental: false);
                 }
-                StatusText = $"当前图纸未满足 [{ruleOption.DisplayName}] 的前置数据条件，已中止执行";
+
+                if (string.Equals(ruleOption.RuleId, QualityCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                    sessionAfterRun?.LastMaintenanceQualityReport != null &&
+                    !sessionAfterRun.LastMaintenanceQualityReport.IsMaintenanceStarted)
+                {
+                    StatusText = sessionAfterRun.LastMaintenanceQualityReport.SummaryMessage;
+                }
+                else
+                {
+                    StatusText = $"当前图纸未满足 [{ruleOption.DisplayName}] 的前置数据条件，已中止执行";
+                }
             }
             return mergedIssues;
         }

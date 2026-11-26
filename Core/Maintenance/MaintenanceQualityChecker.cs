@@ -1,9 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Geometry;
 using process_pipeline.Core.Config;
+using process_pipeline.Models;
+using process_pipeline.Utils;
 using Database = Autodesk.AutoCAD.DatabaseServices.Database;
 
 namespace process_pipeline.Core.Maintenance
@@ -27,11 +31,24 @@ namespace process_pipeline.Core.Maintenance
     public class MaintenanceQualityReport
     {
         public bool IsAllPassed =>
+            IsMaintenanceStarted &&
             IsAllPlanAttributed &&
             IsLengthConserved &&
             IsAttributeLinkValid &&
             AreAttributeValuesValid &&
-            NoConflictingEditsOnSameB;
+            NoConflictingEditsOnSameB &&
+            StructuredIssues.Count == 0;
+
+        /// <summary>
+        /// 当前图纸是否已开展过动态维护（CHKRULE 会话记录、已入库结果层管线或 PIPE_MAINT_ROLE XData）。
+        /// 为 false 时说明工序倒置（未先执行 CHKRULE），应前置友好拦截，严禁假报通过。
+        /// </summary>
+        public bool IsMaintenanceStarted { get; set; } = true;
+
+        /// <summary>
+        /// 面向主核查面板与左侧树的结构化问题行清单（摒弃模态报错弹窗，支持单击高亮与双击定位修复）。
+        /// </summary>
+        public List<CheckIssueItem> StructuredIssues { get; } = new List<CheckIssueItem>();
 
         public string PrimaryErrorCode { get; set; } = string.Empty;
 
@@ -100,6 +117,542 @@ namespace process_pipeline.Core.Maintenance
         {
             _settings = settings ?? CadConfig.Maintenance ?? new MaintenanceRuleSettings();
             _linkAdapter = linkAdapter ?? new CadAttributeLinkAdapter();
+        }
+
+        /// <summary>
+        /// 检测当前主图是否已开展过动态维护（是否执行过 CHKRULE、存在四类结果层管线或 PIPE_MAINT_ROLE 持久化标记）。
+        /// 用于 CHKQUAL 前置判断：避免未执行 CHKRULE 时因受控管线为 0 误报“核验通过”。
+        /// </summary>
+        public static bool HasMaintenanceFootprint(
+            Database planDb,
+            DocumentCheckSession session = null,
+            SpecialtyMaintenanceProfile profile = null)
+        {
+            if (planDb == null)
+                return false;
+
+            if (session != null)
+            {
+                if (session.CommittedPlanHandles.Count > 0 ||
+                    session.ExecutedMaintenanceReceipts.Any(r => r != null && r.Succeeded && !r.SkippedAsAlreadyExecuted) ||
+                    session.ActiveRules.ContainsKey(Commands.MaintainPipeService.DefaultRuleId))
+                {
+                    return true;
+                }
+            }
+
+            SpecialtyMaintenanceProfile resolvedProfile = profile ?? (CadConfig.Maintenance ?? new MaintenanceRuleSettings()).GetSpecialtyProfile();
+            var resultLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                resolvedProfile.ResultNoChangeLayer,
+                resolvedProfile.ResultAdjustedLayer,
+                resolvedProfile.ResultNewlyAddedLayer,
+                resolvedProfile.ResultImplementedLayer
+            };
+
+            try
+            {
+                using (OpenCloseTransaction tr = planDb.TransactionManager.StartOpenCloseTransaction())
+                {
+                    BlockTable bt = tr.GetObject(planDb.BlockTableId, OpenMode.ForRead) as BlockTable;
+                    if (bt == null)
+                        return false;
+
+                    BlockTableRecord ms = tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead) as BlockTableRecord;
+                    if (ms == null)
+                        return false;
+
+                    foreach (ObjectId oid in ms)
+                    {
+                        if (oid.IsNull || oid.IsErased)
+                            continue;
+
+                        if (!(tr.GetObject(oid, OpenMode.ForRead, false) is Entity ent))
+                            continue;
+
+                        SourceRoleRecord rec = SourceRoleRegistry.ReadRoleFromXData(ent);
+                        if (rec != null && rec.Role == PipeSourceRole.PlanA &&
+                            (rec.CommittedLengthMeters.HasValue || !string.IsNullOrWhiteSpace(rec.CommittedCaseId)))
+                        {
+                            return true;
+                        }
+
+                        if ((ent is Polyline || ent is Line) &&
+                            !string.IsNullOrWhiteSpace(ent.Layer) &&
+                            resultLayers.Contains(ent.Layer.Trim()) &&
+                            ReadCurveLength(ent) > 1e-3)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore transient read errors
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// 面向正式命令 CHKQUAL 的完整成果质量核验入口（Stage 11 Commit 11.2）：
+        /// 1. 未执行 CHKRULE 时前置返回 IsMaintenanceStarted = false，杜绝 0m == 0m 假通过；
+        /// 2. 检出未入库遗留管线、入库后几何漂移/误删/与属性块 LEN 脱节、结果层缺 1:1 属性块及字段不合规时，
+        ///    全部结构化转化为 CheckIssueItem 写入 report.StructuredIssues（不弹模态报错窗，支持列表点击定位）。
+        /// </summary>
+        public MaintenanceQualityReport VerifyOutcomesWithIssues(
+            Database planDb,
+            DocumentCheckSession session = null,
+            Database explicitPreviousDb = null,
+            string specialtyCode = null)
+        {
+            if (planDb == null)
+                throw new ArgumentNullException(nameof(planDb));
+
+            SpecialtyMaintenanceProfile profile = _settings.GetSpecialtyProfile(specialtyCode);
+            if (!HasMaintenanceFootprint(planDb, session, profile))
+            {
+                return new MaintenanceQualityReport
+                {
+                    IsMaintenanceStarted = false,
+                    SummaryMessage = "当前图纸尚未执行【业务规则核查 (CHKRULE)】及入库维护，请先完成业务规则核查后再运行成果质量核验。"
+                };
+            }
+
+            double tol = _settings.LengthConservationToleranceMeters > 0
+                ? _settings.LengthConservationToleranceMeters
+                : 0.05;
+
+            var committedFromDb = SourceRoleRegistry.CollectCommittedPlanRecordsFromDatabase(planDb);
+            var trackedLengths = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+
+            if (session?.InitialPlanLengthsByHandle != null)
+            {
+                foreach (var kvp in session.InitialPlanLengthsByHandle)
+                {
+                    trackedLengths[kvp.Key] = kvp.Value;
+                }
+            }
+
+            foreach (var kvp in committedFromDb)
+            {
+                if (kvp.Value.CommittedLengthMeters.HasValue && kvp.Value.CommittedLengthMeters.Value > 0)
+                {
+                    trackedLengths[kvp.Key] = kvp.Value.CommittedLengthMeters.Value;
+                }
+            }
+
+            var planLayers = CadConfig.PlanningData.GetAllPipeLayers();
+            var resultLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                profile.ResultNoChangeLayer,
+                profile.ResultAdjustedLayer,
+                profile.ResultNewlyAddedLayer,
+                profile.ResultImplementedLayer
+            };
+
+            var liveUnprocessedEntities = new List<(ObjectId Id, string Handle, string Layer, double Length, Point3d MidPt)>();
+            var liveResultEntities = new List<(ObjectId Id, string Handle, string Layer, double Length, Point3d MidPt)>();
+
+            using (OpenCloseTransaction tr = planDb.TransactionManager.StartOpenCloseTransaction())
+            {
+                BlockTable bt = (BlockTable)tr.GetObject(planDb.BlockTableId, OpenMode.ForRead);
+                BlockTableRecord ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+                foreach (ObjectId oid in ms)
+                {
+                    if (oid.IsNull || oid.IsErased) continue;
+                    if (!(tr.GetObject(oid, OpenMode.ForRead, false) is Entity ent) || !(ent is Polyline || ent is Line))
+                        continue;
+
+                    double len = ReadCurveLength(ent);
+                    if (len <= 1e-3)
+                        continue;
+
+                    string h = oid.Handle.ToString();
+                    string layer = (ent.Layer ?? string.Empty).Trim();
+                    Point3d mid = ReadCurveMidPoint(ent);
+
+                    if (planLayers.Contains(layer))
+                    {
+                        liveUnprocessedEntities.Add((oid, h, layer, len, mid));
+                        if (!trackedLengths.ContainsKey(h))
+                        {
+                            trackedLengths[h] = len;
+                        }
+                    }
+                    else if (resultLayers.Contains(layer))
+                    {
+                        liveResultEntities.Add((oid, h, layer, len, mid));
+                        if (!trackedLengths.ContainsKey(h))
+                        {
+                            trackedLengths[h] = len;
+                        }
+                    }
+                }
+            }
+
+            string prevPath = session?.DatasetContext?.PreviousDataSource?.FilePath;
+            var receipts = session?.ExecutedMaintenanceReceipts;
+            MaintenanceQualityReport report = VerifyOutcomes(
+                planDb,
+                trackedLengths,
+                receipts,
+                prevPath,
+                explicitPreviousDb,
+                specialtyCode);
+
+            var ignoredMaintHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (session?.IssuesById != null)
+            {
+                foreach (CheckIssueItem item in session.IssuesById.Values)
+                {
+                    if (item != null &&
+                        string.Equals(item.RuleId, Commands.MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                        item.Status == IssueReviewStatus.Ignored &&
+                        !string.IsNullOrWhiteSpace(item.TargetHandle))
+                    {
+                        ignoredMaintHandles.Add(item.TargetHandle.Trim());
+                    }
+                }
+            }
+
+            const string qualRuleId = Commands.QualityCheckService.DefaultRuleId;
+            const string qualRuleName = Commands.QualityCheckService.DefaultRuleName;
+
+            int unprocIssueCount = 0;
+            int lenIssueCount = 0;
+            int attrIssueCount = 0;
+
+            // 1. 仍在原规划图层尚未执行入库的遗留管线（排除已显式忽略的项）
+            foreach (var up in liveUnprocessedEntities.OrderBy(x => x.Handle, StringComparer.OrdinalIgnoreCase))
+            {
+                if (ignoredMaintHandles.Contains(up.Handle))
+                    continue;
+
+                unprocIssueCount++;
+                report.StructuredIssues.Add(new CheckIssueItem
+                {
+                    IssueId = $"{qualRuleId}:{up.Handle}:UNPROC",
+                    RuleId = qualRuleId,
+                    RuleName = qualRuleName,
+                    Type = ProblemType.NoAdjacentItems,
+                    Level = ProblemLevel.Warning,
+                    Status = IssueReviewStatus.Pending,
+                    TargetObjectId = up.Id,
+                    TargetHandle = up.Handle,
+                    LayerName = up.Layer,
+                    Location = up.MidPt,
+                    Description = $"规划管 [{up.Handle}] (图层={up.Layer}, L={up.Length:F2}m) 尚未完成业务规则入库维护，仍停留在原规划图层",
+                    Remark = $"规划管 [{up.Handle}] (图层={up.Layer}, L={up.Length:F2}m) 尚未完成业务规则入库维护，仍停留在原规划图层",
+                    Solution = "双击定位该管线，回到【业务规则核查】完成确认并执行入库，或人工判定为已忽略后重新核验"
+                });
+            }
+
+            // 2. 入库后误删丢失管线（E007，支持按持久化的原坐标定位）
+            foreach (string missingH in report.MissingOrUnaccountedHandles)
+            {
+                lenIssueCount++;
+                double expLen = trackedLengths.TryGetValue(missingH, out double el) ? el : 0.0;
+                Point3d savedLoc = Point3d.Origin;
+                if (session?.CommittedPlanLocationsByHandle != null &&
+                    session.CommittedPlanLocationsByHandle.TryGetValue(missingH, out var locTuple))
+                {
+                    savedLoc = new Point3d(locTuple.X, locTuple.Y, 0.0);
+                }
+
+                string desc = $"[{ErrorLengthConservationFailed}] 已入库管线 [{missingH}] (原锁定长度={expLen:F2}m) 已从图纸中丢失或被误删";
+                report.StructuredIssues.Add(new CheckIssueItem
+                {
+                    IssueId = $"{qualRuleId}:{missingH}:MISSING",
+                    RuleId = qualRuleId,
+                    RuleName = qualRuleName,
+                    Type = ProblemType.DirectionConflict,
+                    Level = ProblemLevel.Error,
+                    Status = IssueReviewStatus.Pending,
+                    TargetObjectId = ObjectId.Null,
+                    TargetHandle = missingH,
+                    LayerName = "已丢失管线",
+                    Location = savedLoc,
+                    Description = desc,
+                    Remark = desc,
+                    Solution = "双击定位至该管线原位置核实是否误删；若为误删请按 Ctrl+Z 撤销或补画后重新核查入库"
+                });
+            }
+
+            // 3. 结果图层管线：入库后几何漂移、与 ws 块 LEN 脱节、缺少 1:1 ws 属性块及核心字段不合规
+            var planLinks = _linkAdapter.ResolveAndValidateDatabaseLinks(
+                planDb,
+                new[] { profile.ResultNewlyAddedLayer, profile.ResultAdjustedLayer },
+                new[] { profile.AttributeLayer });
+
+            var case06Handles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (receipts != null)
+            {
+                foreach (var r in receipts)
+                {
+                    if (r != null && r.Succeeded && !r.SkippedAsAlreadyExecuted &&
+                        string.Equals(r.ExecutedCaseId, "CASE-06", StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(r.PlanAHandle))
+                    {
+                        case06Handles.Add(r.PlanAHandle.Trim());
+                    }
+                }
+            }
+            foreach (var kvp in committedFromDb)
+            {
+                if (string.Equals(kvp.Value?.CommittedCaseId, "CASE-06", StringComparison.OrdinalIgnoreCase))
+                {
+                    case06Handles.Add(kvp.Key);
+                }
+            }
+
+            var validGhztSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                _settings.GhztValues.PlanNew,
+                _settings.GhztValues.PlanExpand,
+                _settings.GhztValues.PendingExisting
+            };
+            var validSjlySet = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                _settings.SjlyCodes.NoChange,
+                _settings.SjlyCodes.Adjusted,
+                _settings.SjlyCodes.NewlyAdded
+            };
+
+            foreach (var resEnt in liveResultEntities.OrderBy(x => x.Handle, StringComparer.OrdinalIgnoreCase))
+            {
+                double expectedLen = trackedLengths.TryGetValue(resEnt.Handle, out double exp) ? exp : resEnt.Length;
+                bool hasLenDrift = Math.Abs(resEnt.Length - expectedLen) > tol;
+
+                bool needsPlanBlock =
+                    (string.Equals(resEnt.Layer, profile.ResultNewlyAddedLayer, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(resEnt.Layer, profile.ResultAdjustedLayer, StringComparison.OrdinalIgnoreCase)) &&
+                    !case06Handles.Contains(resEnt.Handle);
+
+                planLinks.TryGetValue(resEnt.Handle, out AttributeLinkResolution linkRes);
+
+                double? blockLenVal = null;
+                if (linkRes != null && linkRes.IsValidUniqueLink && linkRes.Attributes != null &&
+                    linkRes.Attributes.TryGetValue("LEN", out string lenStr) &&
+                    double.TryParse(lenStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedBLen) &&
+                    parsedBLen > 0)
+                {
+                    blockLenVal = parsedBLen;
+                }
+
+                bool hasBlockLenMismatch = blockLenVal.HasValue && Math.Abs(resEnt.Length - blockLenVal.Value) > Math.Max(tol, 0.05);
+
+                if (hasLenDrift || hasBlockLenMismatch)
+                {
+                    lenIssueCount++;
+                    report.IsLengthConserved = false;
+                    if (string.IsNullOrEmpty(report.PrimaryErrorCode))
+                        report.PrimaryErrorCode = ErrorLengthConservationFailed;
+
+                    string driftDetail = hasLenDrift
+                        ? $"当前={resEnt.Length:F2}m，入库基准={expectedLen:F2}m，偏差={resEnt.Length - expectedLen:+0.00;-0.00;0.00}m"
+                        : $"当前图形={resEnt.Length:F2}m，关联 ws 属性块 LEN={blockLenVal.Value:F2}m";
+                    string desc = $"[{ErrorLengthConservationFailed}] 已入库管线 [{resEnt.Handle}] 入库后几何长度发生变更（{driftDetail}）";
+
+                    var driftIssue = new CheckIssueItem
+                    {
+                        IssueId = $"{qualRuleId}:{resEnt.Handle}:LEN_DRIFT",
+                        RuleId = qualRuleId,
+                        RuleName = qualRuleName,
+                        Type = ProblemType.DirectionConflict,
+                        Level = ProblemLevel.Error,
+                        Status = IssueReviewStatus.Pending,
+                        TargetObjectId = resEnt.Id,
+                        TargetHandle = resEnt.Handle,
+                        LayerName = resEnt.Layer,
+                        Location = resEnt.MidPt,
+                        Description = desc,
+                        Remark = desc,
+                        Solution = "双击定位核实该管线是否在入库后被误拉动、裁剪或打断；请恢复原几何或同步更新关联 ws 属性块 LEN 字段后再核验"
+                    };
+                    if (linkRes != null && !linkRes.BlockId.IsNull)
+                    {
+                        driftIssue.RelatedObjectIds.Add(linkRes.BlockId);
+                    }
+                    report.StructuredIssues.Add(driftIssue);
+                }
+
+                if (needsPlanBlock)
+                {
+                    if (linkRes == null || !linkRes.IsValidUniqueLink)
+                    {
+                        attrIssueCount++;
+                        report.IsAttributeLinkValid = false;
+                        string diag = linkRes?.DiagnosticMessage ?? "未检测到唯一关联 ws 属性块";
+                        string desc = $"[{CadAttributeLinkAdapter.ErrorInvalidAttributeLink}] 结果图层管线 [{resEnt.Handle}] 缺少唯一合法的 ws 属性块关联：{diag}";
+                        report.StructuredIssues.Add(new CheckIssueItem
+                        {
+                            IssueId = $"{qualRuleId}:{resEnt.Handle}:LINK",
+                            RuleId = qualRuleId,
+                            RuleName = qualRuleName,
+                            Type = ProblemType.NoAdjacentItems,
+                            Level = ProblemLevel.Error,
+                            Status = IssueReviewStatus.Pending,
+                            TargetObjectId = resEnt.Id,
+                            TargetHandle = resEnt.Handle,
+                            LayerName = resEnt.Layer,
+                            Location = resEnt.MidPt,
+                            Description = desc,
+                            Remark = desc,
+                            Solution = "双击定位核实该管线及周边 ws 属性块（可能为入库后打断产生的裸线或属性块丢失），补建并绑定 1:1 CAD Group 后再核验"
+                        });
+                    }
+                    else
+                    {
+                        var valErrors = CollectBlockAttributeValueErrors(linkRes.Attributes, validGhztSet, validSjlySet);
+                        if (valErrors.Count > 0)
+                        {
+                            attrIssueCount++;
+                            report.AreAttributeValuesValid = false;
+                            string desc = $"结果图层管线 [{resEnt.Handle}] 关联 ws 属性块字段不合规：{string.Join("；", valErrors)}";
+                            var attrIssue = new CheckIssueItem
+                            {
+                                IssueId = $"{qualRuleId}:{resEnt.Handle}:ATTR",
+                                RuleId = qualRuleId,
+                                RuleName = qualRuleName,
+                                Type = ProblemType.DirectionConflict,
+                                Level = ProblemLevel.Error,
+                                Status = IssueReviewStatus.Pending,
+                                TargetObjectId = resEnt.Id,
+                                TargetHandle = resEnt.Handle,
+                                LayerName = resEnt.Layer,
+                                Location = resEnt.MidPt,
+                                Description = desc,
+                                Remark = desc,
+                                Solution = "双击定位并编辑关联的 ws 属性块，修正 WIDTH（正数）、GHZT（标准中文）或 SJLY（数字代码 1/2/3）后再核验"
+                            };
+                            if (!linkRes.BlockId.IsNull)
+                            {
+                                attrIssue.RelatedObjectIds.Add(linkRes.BlockId);
+                            }
+                            report.StructuredIssues.Add(attrIssue);
+                        }
+                    }
+                }
+            }
+
+            // 4. 上版 B.dwg 图属异常与同一 B 冲突修改
+            int prevLinkIdx = 0;
+            foreach (string msg in report.InvalidLinkMessages)
+            {
+                if (string.IsNullOrWhiteSpace(msg) || !msg.StartsWith("B[", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                attrIssueCount++;
+                string bh = ExtractBracketToken(msg) ?? $"PREV_{prevLinkIdx++}";
+                report.StructuredIssues.Add(new CheckIssueItem
+                {
+                    IssueId = $"{qualRuleId}:B_{bh}:PREV_LINK",
+                    RuleId = qualRuleId,
+                    RuleName = qualRuleName,
+                    Type = ProblemType.NoAdjacentItems,
+                    Level = ProblemLevel.Error,
+                    Status = IssueReviewStatus.Pending,
+                    TargetObjectId = ObjectId.Null,
+                    TargetHandle = bh,
+                    LayerName = "上版数据",
+                    Location = Point3d.Origin,
+                    Description = $"[{CadAttributeLinkAdapter.ErrorInvalidAttributeLink}] 上版数据 {msg}",
+                    Remark = $"[{CadAttributeLinkAdapter.ErrorInvalidAttributeLink}] 上版数据 {msg}",
+                    Solution = "请打开上版数据 DWG 核查对应管线的 1:1 ws 属性块关联后再执行核验"
+                });
+            }
+
+            foreach (string conflictB in report.ConflictingBHandles)
+            {
+                attrIssueCount++;
+                string bh = conflictB.Split('(')[0].Trim();
+                string desc = $"上版管线 B[{conflictB}] 在本次维护中被多条规则执行了冲突修改";
+                report.StructuredIssues.Add(new CheckIssueItem
+                {
+                    IssueId = $"{qualRuleId}:B_{bh}:PREV_CONFLICT",
+                    RuleId = qualRuleId,
+                    RuleName = qualRuleName,
+                    Type = ProblemType.OneToMany,
+                    Level = ProblemLevel.Error,
+                    Status = IssueReviewStatus.Pending,
+                    TargetObjectId = ObjectId.Null,
+                    TargetHandle = bh,
+                    LayerName = "上版数据",
+                    Location = Point3d.Origin,
+                    Description = desc,
+                    Remark = desc,
+                    Solution = "请核实对应上版管线 B 的修改历史，必要时按 Ctrl+Z 撤销重复执行的规则后重新配对"
+                });
+            }
+
+            if (report.IsAllPassed)
+            {
+                report.SummaryMessage =
+                    $"✓ 成果质量核验全部通过：已归入四类结果层 {report.FourResultLayersCount} 条，" +
+                    $"总长 {report.FourResultLayersTotalLengthMeters:F2}m，长度守恒 ΔL={report.LengthDeltaMeters:+0.00;-0.00;0.00}m，六项必检全绿。";
+            }
+            else
+            {
+                report.SummaryMessage =
+                    $"成果质量核验检出 {report.StructuredIssues.Count} 项待核查问题" +
+                    $"（未入库 {unprocIssueCount}，长度漂移/丢失 {lenIssueCount}，图属/字段异常 {attrIssueCount}），请在列表中定位修复。";
+            }
+
+            return report;
+        }
+
+        private static List<string> CollectBlockAttributeValueErrors(
+            IDictionary<string, string> attrs,
+            HashSet<string> validGhzt,
+            HashSet<string> validSjly)
+        {
+            var errs = new List<string>();
+            if (attrs == null)
+            {
+                errs.Add("属性字典为空");
+                return errs;
+            }
+
+            if (!attrs.TryGetValue("WIDTH", out string wStr) || !double.TryParse(wStr, out double wVal) || wVal <= 0)
+                errs.Add($"WIDTH='{wStr}' 非正数");
+            if (!attrs.TryGetValue("GHZT", out string ghzt) || !validGhzt.Contains(ghzt.Trim()))
+                errs.Add($"GHZT='{ghzt}' 不符合标准中文值");
+            if (!attrs.TryGetValue("SJLY", out string sjly) || !validSjly.Contains(sjly.Trim()))
+                errs.Add($"SJLY='{sjly}' 必须为数字代码 1/2/3");
+            return errs;
+        }
+
+        private static Point3d ReadCurveMidPoint(Entity ent)
+        {
+            try
+            {
+                if (ent is Curve cv)
+                {
+                    double len = cv.GetDistanceAtParameter(cv.EndParam) - cv.GetDistanceAtParameter(cv.StartParam);
+                    if (len > 1e-4)
+                        return cv.GetPointAtDist(len * 0.5);
+                }
+                Extents3d ext = ent.GeometricExtents;
+                return new Point3d(
+                    (ext.MinPoint.X + ext.MaxPoint.X) * 0.5,
+                    (ext.MinPoint.Y + ext.MaxPoint.Y) * 0.5,
+                    0.0);
+            }
+            catch
+            {
+                return Point3d.Origin;
+            }
+        }
+
+        private static string ExtractBracketToken(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+                return null;
+            int s = text.IndexOf('[');
+            int e = s >= 0 ? text.IndexOf(']', s + 1) : -1;
+            return (s >= 0 && e > s + 1) ? text.Substring(s + 1, e - s - 1).Trim() : null;
         }
 
         /// <summary>

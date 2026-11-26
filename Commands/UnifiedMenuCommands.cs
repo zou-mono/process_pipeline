@@ -18,6 +18,7 @@ namespace process_pipeline.Commands
     {
         public const string KeyBase = "Base";
         public const string KeyRule = "Rule";
+        public const string KeyQual = "Qual";
         public const string KeyCur = "Cur";
         public const string KeyAttr = "Attr";
         public const string KeyFlow = "Flow";
@@ -126,13 +127,13 @@ namespace process_pipeline.Commands
         }
 
         /// <summary>
-        /// 构建 CHK 统一核查菜单的原生关键字选项集合（精简为 5 个两阶段核心核查入口；CHKSURV/CHKPREV 仅保留命令行直达）。
+        /// 构建 CHK 统一核查菜单的原生关键字选项集合（精简为 6 个核心核查入口；CHKSURV/CHKPREV 仅保留命令行直达）。
         /// </summary>
         public static PromptKeywordOptions CreateCheckKeywordOptions(string defaultKeyword = KeyBase)
         {
             string normalized = NormalizeCheckKeyword(defaultKeyword);
-            string validDefault = (normalized == KeyBase || normalized == KeyRule || normalized == KeyCur ||
-                                   normalized == KeyAttr || normalized == KeyFlow)
+            string validDefault = (normalized == KeyBase || normalized == KeyRule || normalized == KeyQual ||
+                                   normalized == KeyCur || normalized == KeyAttr || normalized == KeyFlow)
                 ? normalized
                 : KeyBase;
 
@@ -145,6 +146,7 @@ namespace process_pipeline.Commands
 
             pko.Keywords.Add(KeyBase, "B", "基础核查(B)");
             pko.Keywords.Add(KeyRule, "R", "业务规则(R)");
+            pko.Keywords.Add(KeyQual, "Q", "成果核验(Q)");
             pko.Keywords.Add(KeyCur,  "C", "新版数据(C)");
             pko.Keywords.Add(KeyAttr, "T", "图属标注(T)");
             pko.Keywords.Add(KeyFlow, "F", "流向箭头(F)");
@@ -263,6 +265,8 @@ namespace process_pipeline.Commands
             {
                 case KeyRule:
                     return MaintainPipeService.DefaultRuleId;
+                case KeyQual:
+                    return QualityCheckService.DefaultRuleId;
                 case KeyCur:
                     return Core.PreCheck.PlanDataCheckService.DefaultRuleId;
                 case KeyAttr:
@@ -296,6 +300,10 @@ namespace process_pipeline.Commands
                 case "RULE":
                 case "CHKRULE":
                     return KeyRule;
+                case "Q":
+                case "QUAL":
+                case "CHKQUAL":
+                    return KeyQual;
                 case "C":
                 case "CUR":
                 case "CHKCUR":

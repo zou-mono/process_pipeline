@@ -104,6 +104,15 @@ namespace process_pipeline.Core
                 RequiresPreviousData = true,
                 RequiresSurveyData = true,
                 IncludeInFullCheck = false
+            },
+            new CheckRuleOptionItem
+            {
+                RuleId = QualityCheckService.DefaultRuleId,
+                DisplayName = "成果质量核验 (CHKQUAL)",
+                CommandName = "CHKQUAL",
+                RequiresPreviousData = false,
+                RequiresSurveyData = false,
+                IncludeInFullCheck = false
             }
         };
 
@@ -353,6 +362,11 @@ namespace process_pipeline.Core
             if (string.Equals(ruleId, MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
             {
                 return new MaintainPipeService(db, ed);
+            }
+
+            if (string.Equals(ruleId, QualityCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
+            {
+                return new QualityCheckService(db, ed);
             }
 
             return null;
