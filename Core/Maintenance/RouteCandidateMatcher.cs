@@ -76,6 +76,12 @@ namespace process_pipeline.Core.Maintenance
         public Dictionary<string, CandidateVisualGeometry> VisualGeometriesC { get; set; } =
             new Dictionary<string, CandidateVisualGeometry>(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>
+        /// 当前已被已修复（Resolved）规划管线占用锁定的上版管 B 句柄映射（BHandle -> 已修复 PlanAHandle）。
+        /// </summary>
+        public Dictionary<string, string> ClaimedPreviousBByHandle { get; set; } =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
         public ReviewCaseCandidate ResolveSelectedCandidate()
         {
             if (Evaluation == null)
@@ -331,7 +337,10 @@ namespace process_pipeline.Core.Maintenance
                 }
             }
 
-            // 5. 逐条组装规划管线 A 的 RouteMatchContext 并执行规则引擎评估
+            // 5. 汇总已被已修复（Resolved）规划管线占用的上版 B 句柄，逐条组装规划管线 A 的 RouteMatchContext 并执行规则引擎评估
+            var hostSession = DocumentSessionManager.GetOrCreateSession(planDb);
+            var claimedBMap = SourceRoleRegistry.CollectClaimedPreviousBMap(planDb, hostSession?.ExecutedMaintenanceReceipts);
+
             foreach (EnrichedPlanPipeInfo planInfo in orderedPlanPipes)
             {
                 registry.RegisterRole(
@@ -390,11 +399,20 @@ namespace process_pipeline.Core.Maintenance
                     {
                         PipeFeature singleB = routeCtx.CandidatesB[0];
                         routeCtx.MatchedB = singleB;
-                        bool multiAContention = planClaimantsPerBHandle.TryGetValue(singleB.Handle, out var claimants) && claimants.Count > 1;
-                        routeCtx.HasMultiPlanContentionOnB = multiAContention;
-                        routeCtx.MatchModeB = multiAContention
-                            ? MatchConfirmationMode.AmbiguousMultipleCandidates
-                            : MatchConfirmationMode.AutoSingleCandidate;
+                        if (claimedBMap.TryGetValue(singleB.Handle, out string claimedOwnerA) &&
+                            !string.Equals(claimedOwnerA, planInfo.Handle, StringComparison.OrdinalIgnoreCase))
+                        {
+                            routeCtx.ClaimedByResolvedPlanHandleOnB = claimedOwnerA;
+                            routeCtx.MatchModeB = MatchConfirmationMode.AmbiguousMultipleCandidates;
+                        }
+                        else
+                        {
+                            bool multiAContention = planClaimantsPerBHandle.TryGetValue(singleB.Handle, out var claimants) && claimants.Count > 1;
+                            routeCtx.HasMultiPlanContentionOnB = multiAContention;
+                            routeCtx.MatchModeB = multiAContention
+                                ? MatchConfirmationMode.AmbiguousMultipleCandidates
+                                : MatchConfirmationMode.AutoSingleCandidate;
+                        }
                     }
                     else
                     {
@@ -483,7 +501,7 @@ namespace process_pipeline.Core.Maintenance
                     userOverride = prevPayload.UserOverride;
                 }
 
-                ApplyUserOverrideToContext(routeCtx, userOverride);
+                ApplyUserOverrideToContext(routeCtx, userOverride, claimedBMap);
 
                 // 5.4 执行规则引擎评估并封装 CheckIssueItem
                 RuleEvaluationResult eval = _ruleEngine.Evaluate(routeCtx, profile.SpecialtyCode);
@@ -501,7 +519,8 @@ namespace process_pipeline.Core.Maintenance
                     Evaluation = eval,
                     UserOverride = userOverride ?? new MaintenanceUserOverride(),
                     VisualGeometriesB = visualB,
-                    VisualGeometriesC = visualC
+                    VisualGeometriesC = visualC,
+                    ClaimedPreviousBByHandle = new Dictionary<string, string>(claimedBMap, StringComparer.OrdinalIgnoreCase)
                 };
 
                 var issueItem = new CheckIssueItem
@@ -574,7 +593,7 @@ namespace process_pipeline.Core.Maintenance
             if (issueItem == null || !(issueItem.RulePayload is MaintenanceIssuePayload payload) || payload.MatchContext == null)
                 return null;
 
-            ApplyUserOverrideToContext(payload.MatchContext, payload.UserOverride);
+            ApplyUserOverrideToContext(payload.MatchContext, payload.UserOverride, payload.ClaimedPreviousBByHandle);
             RuleEvaluationResult eval = _ruleEngine.Evaluate(payload.MatchContext, payload.SpecialtyCode);
             ApplySelectedCaseOverride(eval, payload.UserOverride);
 
@@ -590,7 +609,10 @@ namespace process_pipeline.Core.Maintenance
             return eval;
         }
 
-        public static void ApplyUserOverrideToContext(RouteMatchContext ctx, MaintenanceUserOverride ov)
+        public static void ApplyUserOverrideToContext(
+            RouteMatchContext ctx,
+            MaintenanceUserOverride ov,
+            IDictionary<string, string> claimedBMap = null)
         {
             if (ctx == null || ov == null)
                 return;
@@ -600,6 +622,7 @@ namespace process_pipeline.Core.Maintenance
                 ctx.MatchedB = null;
                 ctx.MatchModeB = MatchConfirmationMode.ConfirmedNoneExists;
                 ctx.HasMultiPlanContentionOnB = false;
+                ctx.ClaimedByResolvedPlanHandleOnB = string.Empty;
             }
             else if (!string.IsNullOrWhiteSpace(ov.SelectedBHandle) && ctx.CandidatesB != null)
             {
@@ -608,8 +631,21 @@ namespace process_pipeline.Core.Maintenance
                 if (chosenB != null)
                 {
                     ctx.MatchedB = chosenB;
-                    ctx.MatchModeB = MatchConfirmationMode.ConfirmedSpecificTarget;
                     ctx.HasMultiPlanContentionOnB = false;
+
+                    string curPlanH = ctx.PlanA?.Handle ?? string.Empty;
+                    if (claimedBMap != null &&
+                        claimedBMap.TryGetValue(chosenB.Handle, out string ownerA) &&
+                        !string.Equals(ownerA, curPlanH, StringComparison.OrdinalIgnoreCase))
+                    {
+                        ctx.ClaimedByResolvedPlanHandleOnB = ownerA;
+                        ctx.MatchModeB = MatchConfirmationMode.AmbiguousMultipleCandidates;
+                    }
+                    else
+                    {
+                        ctx.ClaimedByResolvedPlanHandleOnB = string.Empty;
+                        ctx.MatchModeB = MatchConfirmationMode.ConfirmedSpecificTarget;
+                    }
                 }
             }
 

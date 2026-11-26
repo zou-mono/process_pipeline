@@ -76,7 +76,17 @@ namespace process_pipeline.Core.Maintenance.Rules
 
             SpecialtyMaintenanceProfile profile = _settings.GetSpecialtyProfile(specialtyCode);
 
-            // 1. 校验配对歧义与多条 A 争用同一 B（E002）
+            // 1. 校验已修复管线上版 B 占用锁、配对歧义与多条 A 争用同一 B（E002）
+            if (context.IsBClaimedByResolvedPlan)
+            {
+                string lockedBHandle = context.MatchedB?.Handle ?? context.CandidatesB?.FirstOrDefault()?.Handle ?? string.Empty;
+                return BuildPendingIssue(
+                    context,
+                    ErrorMatchReviewRequired,
+                    $"[{ErrorMatchReviewRequired}] 规划管 [{a.Handle}] 匹配的上版管 B[{lockedBHandle}] 已被已修复管线 A[{context.ClaimedByResolvedPlanHandleOnB}] 关联处置，禁止重复覆盖",
+                    $"点击行查看关联高亮；若本管线确不对应 B，可在右键菜单点击‘确认无对应上版 B’，或先撤销 A[{context.ClaimedByResolvedPlanHandleOnB}] 的维护操作后重新配对");
+            }
+
             if (context.MatchModeB == MatchConfirmationMode.AmbiguousMultipleCandidates ||
                 context.MatchModeC == MatchConfirmationMode.AmbiguousMultipleCandidates ||
                 context.HasMultiPlanContentionOnB)

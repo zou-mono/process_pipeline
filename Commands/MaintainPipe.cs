@@ -151,19 +151,7 @@ namespace process_pipeline.Commands
 
             if (session != null && report != null)
             {
-                // 记录初始规划管线长度快照（仅记录尚未写入的句柄，确保已执行迁移后的管线不会丢失初始基准长度）
-                foreach (CheckIssueItem item in report.AllReviewItems)
-                {
-                    if (item?.RulePayload is MaintenanceIssuePayload mp &&
-                        mp.MatchContext?.PlanA != null &&
-                        !string.IsNullOrWhiteSpace(mp.MatchContext.PlanA.Handle) &&
-                        !session.InitialPlanLengthsByHandle.ContainsKey(mp.MatchContext.PlanA.Handle))
-                    {
-                        session.InitialPlanLengthsByHandle[mp.MatchContext.PlanA.Handle] =
-                            mp.MatchContext.PlanA.GeometryLengthMeters;
-                    }
-                }
-
+                SyncSessionPlanLengthBaseline(session, _db, report);
                 session.MergeRuleIssueItems(RuleId, report.AllReviewItems, isIncremental: false);
             }
 
@@ -208,10 +196,79 @@ namespace process_pipeline.Commands
                 {
                     merged[kvp.Key] = kvp.Value;
                 }
-                session?.MergeRuleIssueItems(RuleId, report.AllReviewItems, isIncremental: true, incrementalTargetIds: targetIds);
+                if (session != null)
+                {
+                    SyncSessionPlanLengthBaseline(session, _db, report);
+                    session.MergeRuleIssueItems(RuleId, report.AllReviewItems, isIncremental: true, incrementalTargetIds: targetIds);
+                }
             }
 
             return merged;
+        }
+
+        /// <summary>
+        /// 同步当前会话的规划管线长度基准表（Stage 11 Commit 11.1）：
+        /// 1. 对已执行入库（移入四类 0{专业}-* 结果图层）的管线，严格锁定其入库确认时的基准长度与原坐标；
+        /// 2. 对仍处于原规划图层（尚未执行入库）的管线，实时同步其最新曲线长度（允许入库前自由拉伸折点、修剪或打断变径管）；
+        /// 3. 自动清理入库前已被删除或打断替换的未入库旧句柄，同时严格保留全部已入库句柄以检测入库后误删。
+        /// </summary>
+        private static void SyncSessionPlanLengthBaseline(
+            DocumentCheckSession session,
+            AcadDb.Database db,
+            RouteAggregationReport report)
+        {
+            if (session == null || report == null)
+                return;
+
+            var dbCommitted = SourceRoleRegistry.CollectCommittedPlanRecordsFromDatabase(db);
+            foreach (var kvp in dbCommitted)
+            {
+                session.CommittedPlanHandles.Add(kvp.Key);
+                if (kvp.Value.CommittedLengthMeters.HasValue && kvp.Value.CommittedLengthMeters.Value > 0)
+                {
+                    session.InitialPlanLengthsByHandle[kvp.Key] = kvp.Value.CommittedLengthMeters.Value;
+                }
+                if (kvp.Value.CommittedLocationX.HasValue && kvp.Value.CommittedLocationY.HasValue)
+                {
+                    session.CommittedPlanLocationsByHandle[kvp.Key] =
+                        (kvp.Value.CommittedLocationX.Value, kvp.Value.CommittedLocationY.Value);
+                }
+            }
+
+            if (session.ExecutedMaintenanceReceipts != null)
+            {
+                foreach (var rec in session.ExecutedMaintenanceReceipts)
+                {
+                    if (rec != null && rec.Succeeded && !rec.SkippedAsAlreadyExecuted && !string.IsNullOrWhiteSpace(rec.PlanAHandle))
+                    {
+                        session.RecordCommittedReceipt(rec);
+                    }
+                }
+            }
+
+            var activeUncommittedHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (CheckIssueItem item in report.AllReviewItems)
+            {
+                if (item?.RulePayload is MaintenanceIssuePayload mp &&
+                    mp.MatchContext?.PlanA != null &&
+                    !string.IsNullOrWhiteSpace(mp.MatchContext.PlanA.Handle))
+                {
+                    string h = mp.MatchContext.PlanA.Handle.Trim();
+                    if (!session.CommittedPlanHandles.Contains(h))
+                    {
+                        activeUncommittedHandles.Add(h);
+                        session.InitialPlanLengthsByHandle[h] = mp.MatchContext.PlanA.GeometryLengthMeters;
+                    }
+                }
+            }
+
+            var staleUncommittedKeys = session.InitialPlanLengthsByHandle.Keys
+                .Where(k => !session.CommittedPlanHandles.Contains(k) && !activeUncommittedHandles.Contains(k))
+                .ToList();
+            foreach (string staleKey in staleUncommittedKeys)
+            {
+                session.InitialPlanLengthsByHandle.Remove(staleKey);
+            }
         }
 
         public IEnumerable<ObjectId> GetAffectedTargetIds(DBObject changedObj)

@@ -527,7 +527,10 @@ namespace process_pipeline.Forms
         {
             get
             {
-                var mgr = DocumentSessionManager.GetActiveSession()?.UndoRedoManager ?? _fallbackUndoRedoManager;
+                var session = _activeDatabase != null
+                    ? DocumentSessionManager.GetOrCreateSession(_activeDatabase)
+                    : DocumentSessionManager.GetActiveSession();
+                var mgr = session?.UndoRedoManager ?? _fallbackUndoRedoManager;
                 EnsureUndoRedoManagerSubscribed(mgr);
                 return mgr;
             }
@@ -3154,14 +3157,27 @@ namespace process_pipeline.Forms
                 return opts;
             }
 
-            // 2. E002 一对多候选 B 时，展示具体 B 句柄与管径供人工指定
+            // 2. E002 一对多候选 B 时，展示未被其他已修复管线占用的具体 B 句柄与管径供人工指定
             if ((mp.MatchContext.CandidatesB?.Count > 1 || mp.MatchContext.HasMultiPlanContentionOnB) &&
                 mp.MatchContext.CandidatesB != null)
             {
-                foreach (PipeFeature bCand in mp.MatchContext.CandidatesB.Take(3))
+                string planH = mp.MatchContext.PlanA?.Handle ?? string.Empty;
+                foreach (PipeFeature bCand in mp.MatchContext.CandidatesB)
                 {
+                    if (bCand == null || string.IsNullOrWhiteSpace(bCand.Handle))
+                        continue;
+
+                    if (mp.ClaimedPreviousBByHandle != null &&
+                        mp.ClaimedPreviousBByHandle.TryGetValue(bCand.Handle, out string ownerA) &&
+                        !string.Equals(ownerA, planH, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
                     string bh = bCand.Handle;
                     opts.Add(($"指定唯一同路由 B[{bh}] ({bCand.Diameter?.FormatDisplayText()})", () => SelectSpecificPreviousB(bh, singleRow)));
+                    if (opts.Count >= 3)
+                        break;
                 }
                 return opts;
             }
@@ -3402,7 +3418,7 @@ namespace process_pipeline.Forms
                     {
                         if (receipt.Succeeded && !receipt.SkippedAsAlreadyExecuted)
                         {
-                            session.ExecutedMaintenanceReceipts.Add(receipt);
+                            session.RecordCommittedReceipt(receipt);
                         }
                         session.MaintenanceAuditLogger.LogExecution(issue, receipt);
                     }

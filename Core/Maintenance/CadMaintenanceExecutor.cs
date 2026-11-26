@@ -43,6 +43,8 @@ namespace process_pipeline.Core.Maintenance
         public string CreatedPlanABlockHandle { get; set; } = string.Empty;
         public ObjectId CreatedPlanAGroupId { get; set; } = ObjectId.Null;
         public Point3d CreatedPlanABlockPosition { get; set; }
+        public Point3d PlanARepresentativePoint { get; set; }
+        public string ClaimedPreviousBHandle { get; set; } = string.Empty;
         public Dictionary<string, string> WrittenPlanAAttributes { get; set; } =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
@@ -247,6 +249,21 @@ namespace process_pipeline.Core.Maintenance
             var bActions = candidate.Actions.Where(a => a.TargetRole == PipeSourceRole.PreviousB).ToList();
             var aActions = candidate.Actions.Where(a => a.TargetRole == PipeSourceRole.PlanA).ToList();
 
+            // 2.5 防御性校验上版 B 占用防抢锁：若目标上版 B 已被另一条已入库规划管线关联处置，严禁二次覆盖
+            if (bActions.Count > 0 && context.MatchedB != null && !string.IsNullOrWhiteSpace(context.MatchedB.Handle))
+            {
+                var sessionForCheck = DocumentSessionManager.GetOrCreateSession(planDb);
+                var activeReceipts = sessionForCheck?.ExecutedMaintenanceReceipts ?? (IEnumerable<MaintenanceExecutionReceipt>)_executedByReviewId.Values;
+                var claimedBMap = SourceRoleRegistry.CollectClaimedPreviousBMap(planDb, activeReceipts);
+                if (claimedBMap.TryGetValue(context.MatchedB.Handle, out string existingOwnerA) &&
+                    !string.Equals(existingOwnerA, planA.Handle, StringComparison.OrdinalIgnoreCase))
+                {
+                    return FailReceipt(
+                        MaintenanceRuleEngine.ErrorMatchReviewRequired,
+                        $"[{MaintenanceRuleEngine.ErrorMatchReviewRequired}] 目标上版管 B[{context.MatchedB.Handle}] 已被已修复管线 A[{existingOwnerA}] 关联处置，禁止重复覆盖。");
+                }
+            }
+
             // 3. 若涉及修改 B.dwg 且走外部文件模式，前置检查文件存在性与只读标志（E004）
             if (bActions.Count > 0 && explicitPreviousDb == null)
             {
@@ -329,9 +346,13 @@ namespace process_pipeline.Core.Maintenance
             }
 
             // 6. 执行主图 A.dwg 动作（若中途抛异常，自动同步回滚已改动的 A.dwg 与 B.dwg，覆盖 T14 零半成品保证！）
+            receipt.ClaimedPreviousBHandle = receipt.TouchedPreviousB && !string.IsNullOrWhiteSpace(receipt.PreviousBHandle)
+                ? receipt.PreviousBHandle
+                : (context.HasResolvedSingleB ? (context.MatchedB?.Handle ?? string.Empty) : string.Empty);
+
             try
             {
-                ApplyActionsToPlanDb(planDb, planPipeId, planA, aActions, profile, roleRegistry, receipt);
+                ApplyActionsToPlanDb(planDb, planPipeId, planA, candidate, aActions, profile, roleRegistry, receipt);
 
                 if (SimulatedPlanWriteFaultInjector != null)
                 {
@@ -364,6 +385,8 @@ namespace process_pipeline.Core.Maintenance
             {
                 _executedByReviewId[context.ReviewId.Trim()] = receipt;
             }
+
+            DocumentSessionManager.GetOrCreateSession(planDb)?.RecordCommittedReceipt(receipt);
 
             return receipt;
         }
@@ -442,10 +465,26 @@ namespace process_pipeline.Core.Maintenance
                             if (receipt.HadPriorPlanARoleXData && receipt.PriorPlanARoleRecord != null)
                             {
                                 SourceRoleRegistry.WriteRoleToXData(planDb, trA, pipeEnt, receipt.PriorPlanARoleRecord);
+                                roleRegistry?.RegisterRole(
+                                    planDb,
+                                    receipt.PlanAHandle,
+                                    receipt.PriorPlanARoleRecord.Role,
+                                    pipeId: receipt.PriorPlanARoleRecord.PipeId,
+                                    sourceDwgPath: receipt.PriorPlanARoleRecord.SourceDwgPath,
+                                    sourcePipeHandle: receipt.PriorPlanARoleRecord.SourcePipeHandle,
+                                    sourceAttachmentHandle: receipt.PriorPlanARoleRecord.SourceAttachmentHandle,
+                                    originalLayerName: receipt.PriorPlanARoleRecord.OriginalLayerName,
+                                    originalSourceName: receipt.PriorPlanARoleRecord.OriginalSourceName,
+                                    committedLengthMeters: receipt.PriorPlanARoleRecord.CommittedLengthMeters,
+                                    committedLocationX: receipt.PriorPlanARoleRecord.CommittedLocationX,
+                                    committedLocationY: receipt.PriorPlanARoleRecord.CommittedLocationY,
+                                    committedCaseId: receipt.PriorPlanARoleRecord.CommittedCaseId,
+                                    claimedPreviousBHandle: receipt.PriorPlanARoleRecord.ClaimedPreviousBHandle);
                             }
                             else
                             {
                                 SourceRoleRegistry.ClearRoleFromXData(pipeEnt);
+                                roleRegistry?.RemoveRecord(planDb, receipt.PlanAHandle);
                             }
                         }
                     }
@@ -474,6 +513,8 @@ namespace process_pipeline.Core.Maintenance
                 {
                     _executedByReviewId.Remove(receipt.ReviewId.Trim());
                 }
+
+                DocumentSessionManager.GetOrCreateSession(planDb)?.UnrecordCommittedReceipt(receipt);
 
                 return true;
             }
@@ -709,6 +750,7 @@ namespace process_pipeline.Core.Maintenance
             Database planDb,
             ObjectId planPipeId,
             PipeFeature planA,
+            ReviewCaseCandidate candidate,
             IList<MaintenanceActionItem> aActions,
             SpecialtyMaintenanceProfile profile,
             SourceRoleRegistry roleRegistry,
@@ -720,6 +762,7 @@ namespace process_pipeline.Core.Maintenance
                 HostApplicationServices.WorkingDatabase = planDb;
 
                 Point3d insertPt = Point3d.Origin;
+                double committedLen = 0.0;
                 MaintenanceActionItem createBlockAct = null;
 
                 // 阶段 1：移动规划管线 A 至目标结果图层并写入 PIPE_MAINT_ROLE XData（严禁改变几何坐标与长度）
@@ -735,6 +778,7 @@ namespace process_pipeline.Core.Maintenance
                     receipt.HadPriorPlanARoleXData = receipt.PriorPlanARoleRecord != null;
                     receipt.PriorPlanALinkXDataHandle = Geometry.PipeSpatialMatcher.ReadLinkedHandleFromXData(planEnt) ?? string.Empty;
                     insertPt = ComputeRepresentativeInsertPoint(planEnt);
+                    receipt.PlanARepresentativePoint = insertPt;
 
                     foreach (MaintenanceActionItem act in aActions)
                     {
@@ -755,9 +799,15 @@ namespace process_pipeline.Core.Maintenance
                         }
                     }
 
+                    committedLen = GetEntityCurveLength(planEnt);
+                    receipt.PlanALengthAfter = committedLen;
+
                     string origLayer = receipt.PriorPlanARoleRecord != null && !string.IsNullOrWhiteSpace(receipt.PriorPlanARoleRecord.OriginalLayerName)
                         ? receipt.PriorPlanARoleRecord.OriginalLayerName
                         : receipt.PlanABeforeLayer;
+
+                    string caseIdText = candidate?.CaseId ?? string.Empty;
+                    string claimedB = receipt.ClaimedPreviousBHandle ?? string.Empty;
 
                     if (roleRegistry != null)
                     {
@@ -770,7 +820,12 @@ namespace process_pipeline.Core.Maintenance
                             sourcePipeHandle: planA.Handle,
                             originalLayerName: origLayer,
                             writeTr: tr,
-                            writableEntity: planEnt);
+                            writableEntity: planEnt,
+                            committedLengthMeters: committedLen,
+                            committedLocationX: insertPt.X,
+                            committedLocationY: insertPt.Y,
+                            committedCaseId: caseIdText,
+                            claimedPreviousBHandle: claimedB);
                     }
                     else
                     {
@@ -781,11 +836,15 @@ namespace process_pipeline.Core.Maintenance
                             LocalHandle = planA.Handle,
                             SourceDwgPath = receipt.PlanDwgPath,
                             SourcePipeHandle = planA.Handle,
-                            OriginalLayerName = origLayer
+                            OriginalLayerName = origLayer,
+                            CommittedLengthMeters = committedLen,
+                            CommittedLocationX = insertPt.X,
+                            CommittedLocationY = insertPt.Y,
+                            CommittedCaseId = caseIdText,
+                            ClaimedPreviousBHandle = claimedB
                         });
                     }
 
-                    receipt.PlanALengthAfter = GetEntityCurveLength(planEnt);
                     tr.Commit();
                 }
 
@@ -802,6 +861,11 @@ namespace process_pipeline.Core.Maintenance
                                 cleanAttrs[kvp.Key.Trim()] = kvp.Value ?? "0";
                             }
                         }
+                    }
+
+                    if (committedLen > 0)
+                    {
+                        cleanAttrs["LEN"] = $"{committedLen:0.##}";
                     }
 
                     ObjectId newBlockId = _linkAdapter.CreateAndBindAttributeBlock(

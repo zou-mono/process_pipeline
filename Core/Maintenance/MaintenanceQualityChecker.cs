@@ -474,7 +474,10 @@ namespace process_pipeline.Core.Maintenance
                         SourceRoleRecord rec = SourceRoleRegistry.ReadRoleFromXData(ent);
                         if (rec != null && rec.Role == PipeSourceRole.PlanA)
                         {
-                            dict[oid.Handle.ToString()] = ReadCurveLength(ent);
+                            double baselineLen = rec.CommittedLengthMeters.HasValue && rec.CommittedLengthMeters.Value > 0
+                                ? rec.CommittedLengthMeters.Value
+                                : ReadCurveLength(ent);
+                            dict[oid.Handle.ToString()] = baselineLen;
                         }
                     }
                 }

@@ -1044,6 +1044,260 @@ namespace Cad.Plugin
                             }
                         }
                     }
+
+                    // =========================================================================
+                    // Stage 11 Commit 11.1 专项验证：入库前自由改形长度同步、已修复管线上版 B 占用防抢锁与 XData 入库基准持久化
+                    // =========================================================================
+                    Logger.Info("--- 验证 [Commit 11.1]：入库前自由改形长度同步、已修复管线上版 B 占用防抢锁与 XData 入库基准持久化 ---");
+                    {
+                        string s11SandboxA = Path.Combine(tempDir, "S11_A.dwg");
+                        string s11SandboxB = Path.Combine(tempDir, "S11_B.dwg");
+                        string s11SandboxC = Path.Combine(tempDir, "S11_C.dwg");
+
+                        using (var tplDb = new Database(false, true))
+                        {
+                            tplDb.ReadDwgFile(templatePrevDwg, FileOpenMode.OpenForReadAndAllShare, true, "");
+                            tplDb.CloseInput(true);
+
+                            string b1Handle;
+                            using (var dbB = new Database(true, true))
+                            {
+                                linkAdapter.EnsureSpecialtyTemplateReady(dbB, tplDb, wsProfile);
+                                var b1Pair = CreatePipeWithWsBlock(dbB, linkAdapter, wsProfile, 0, 0, "0污水-规划新建", "500", "规划新建", "上版规划");
+                                b1Handle = b1Pair.PipeH;
+                                dbB.SaveAs(s11SandboxB, DwgVersion.Current);
+                            }
+
+                            using (var dbC = new Database(true, true))
+                            {
+                                CreatePlanPolyline(dbC, 8000, 8000, 8100, 8000, "勘测管");
+                                dbC.SaveAs(s11SandboxC, DwgVersion.Current);
+                            }
+
+                            string hA1, hA2, hA3Stretch;
+                            using (var dbA = new Database(true, true))
+                            {
+                                // A1(y=0): 与 B1(y=0, DN500) 1:1 同路由且标注 DN500 -> CASE-04 待复核
+                                hA1 = CreatePlanPolyline(dbA, 0, 0, 100, 0, "3-污水管-2025新建", layerColorAci: 1);
+                                AddPlanTextLabel(dbA, 50, 1.0, "DN500", "2-管线名称-2025");
+
+                                // A2(y=120): 初始偏离 B1，标注 DN800 -> 未确认无 B/C 挂起 Pending(E002)
+                                hA2 = CreatePlanPolyline(dbA, 0, 120, 100, 120, "3-污水管-2025新建", layerColorAci: 1);
+                                AddPlanTextLabel(dbA, 50, 121.0, "DN800", "2-管线名称-2025");
+
+                                // A3(y=300): 初始长 100m，入库前将被拉长至 140m 并打断新增一段 40m
+                                hA3Stretch = CreatePlanPolyline(dbA, 0, 300, 100, 300, "3-污水管-2025新建", layerColorAci: 1);
+                                AddPlanTextLabel(dbA, 50, 301.0, "DN600", "2-管线名称-2025");
+
+                                dbA.SaveAs(s11SandboxA, DwgVersion.Current);
+                            }
+
+                            using (var workDbA = new Database(false, true))
+                            {
+                                workDbA.ReadDwgFile(s11SandboxA, FileOpenMode.OpenForReadAndAllShare, true, "");
+                                workDbA.CloseInput(true);
+
+                                var s11Session = DocumentSessionManager.GetOrCreateSession(workDbA);
+                                s11Session.ClearAll();
+                                s11Session.DatasetContext.PreviousDataSource = new process_pipeline.Core.DataSource.DataSourceDescriptor
+                                {
+                                    Kind = process_pipeline.Core.DataSource.DataSourceKind.ExternalDwgFile,
+                                    FilePath = s11SandboxB,
+                                    PipeLayers = new List<string>(wsProfile.PreviousPipeLayers),
+                                    AttachmentLayers = new List<string> { wsProfile.AttributeLayer }
+                                };
+                                s11Session.DatasetContext.SurveyDataSource = new process_pipeline.Core.DataSource.DataSourceDescriptor
+                                {
+                                    Kind = process_pipeline.Core.DataSource.DataSourceKind.ExternalDwgFile,
+                                    FilePath = s11SandboxC,
+                                    PipeLayers = new List<string> { "勘测管" }
+                                };
+
+                                var s11Vm = new process_pipeline.Forms.MainCheckWindowViewModel();
+                                var maintOpt11 = s11Vm.AvailableSingleRules.First(r => r.RuleId == "MaintainPipe");
+                                s11Vm.SelectedSingleRule = maintOpt11;
+                                s11Vm.ExecuteRunSingleCheck(workDbA, null, showPalette: false);
+                                var s11Svc = s11Session.ActiveRules.Values.OfType<process_pipeline.Commands.MaintainPipeService>().FirstOrDefault()
+                                    ?? new process_pipeline.Commands.MaintainPipeService(workDbA, null);
+
+                                // 1. 验证入库前修改几何形状（将未入库的 A3 从 100m 拉长至 140m，并模拟打断新增一段 A4 长 40m）
+                                string hA4Split;
+                                Database prevW = HostApplicationServices.WorkingDatabase;
+                                ObjectId oidA3 = CadMaintenanceExecutor.TryResolveObjectIdByHandle(workDbA, hA3Stretch);
+                                try
+                                {
+                                    HostApplicationServices.WorkingDatabase = workDbA;
+                                    using (Transaction trEdit = workDbA.TransactionManager.StartTransaction())
+                                    {
+                                        var plA3 = (Polyline)trEdit.GetObject(oidA3, OpenMode.ForWrite);
+                                        plA3.SetPointAt(1, new Point2d(140.0, 300.0));
+                                        trEdit.Commit();
+                                    }
+                                    hA4Split = CreatePlanPolyline(workDbA, 140, 300, 180, 300, "3-污水管-2025新建", layerColorAci: 1);
+                                    AddPlanTextLabel(workDbA, 160, 301.0, "DN600", "2-管线名称-2025");
+                                }
+                                finally
+                                {
+                                    if (prevW != null) HostApplicationServices.WorkingDatabase = prevW;
+                                }
+
+                                ObjectId oidA4 = CadMaintenanceExecutor.TryResolveObjectIdByHandle(workDbA, hA4Split);
+                                s11Svc.CheckIncremental(new List<ObjectId> { oidA3, oidA4 }, s11Session.GetRuleIssueDictionary(process_pipeline.Commands.MaintainPipeService.DefaultRuleId));
+                                s11Vm.UpdateFromIssueItems(s11Session.GetAllIssueItems(), isIncremental: true);
+
+                                bool preCommitBaselineSynced =
+                                    s11Session.InitialPlanLengthsByHandle.TryGetValue(hA3Stretch, out double syncedLenA3) &&
+                                    Math.Abs(syncedLenA3 - 140.0) < 1e-3 &&
+                                    s11Session.InitialPlanLengthsByHandle.TryGetValue(hA4Split, out double syncedLenA4) &&
+                                    Math.Abs(syncedLenA4 - 40.0) < 1e-3;
+
+                                // 确认 A3、A4 无对应 B/C 并一键执行入库，验证 LEN 字段写入 140m/40m 且长度守恒零假性 E007
+                                var rowA3 = s11Vm.Rows.First(r => r.Id == hA3Stretch);
+                                var rowA4 = s11Vm.Rows.First(r => r.Id == hA4Split);
+                                s11Vm.SetSelectedRows(new[] { rowA3, rowA4 }, syncCadSelection: false);
+                                s11Vm.ConfirmMaintenanceNoPeer(confirmNoB: true, confirmNoC: true);
+                                s11Vm.ExecuteSelectedMaintenanceCommand.Execute(null);
+                                var recA3Exec = s11Session.ExecutedMaintenanceReceipts.FirstOrDefault(r => r.PlanAHandle == hA3Stretch);
+                                string writtenLenA3 = string.Empty;
+                                bool hasWrittenLenA3 = recA3Exec != null && recA3Exec.WrittenPlanAAttributes.TryGetValue("LEN", out writtenLenA3);
+
+                                var qChecker11 = new MaintenanceQualityChecker(settings, linkAdapter);
+                                var qReportAfterEdit = qChecker11.VerifyOutcomes(
+                                    workDbA,
+                                    s11Session.InitialPlanLengthsByHandle,
+                                    s11Session.ExecutedMaintenanceReceipts,
+                                    previousDwgPath: s11SandboxB);
+
+                                AssertTrue(
+                                    preCommitBaselineSynced &&
+                                    s11Session.ExecutedMaintenanceReceipts.Count == 2 &&
+                                    rowA3.SourceIssue.Status == IssueReviewStatus.Resolved &&
+                                    rowA4.SourceIssue.Status == IssueReviewStatus.Resolved &&
+                                    hasWrittenLenA3 &&
+                                    Math.Abs(double.Parse(writtenLenA3) - 140.0) < 0.05 &&
+                                    qReportAfterEdit.IsAllPassed &&
+                                    qReportAfterEdit.IsLengthConserved,
+                                    "[入库前自由改形长度同步] 未入库管线拉伸至140m及打断新增40m后增量同步基准，正常入库写入LEN且零假性E007");
+
+                                // 2. 验证已修复管线上版 B 占用防抢锁：先执行 A1(CASE-04, 关联处置 B1) 归入已修复，再把待核查管线 A2 拉到 B1 同路由(y=0)
+                                var rowA1 = s11Vm.Rows.First(r => r.Id == hA1);
+                                s11Vm.SetSelectedRows(new[] { rowA1 }, syncCadSelection: false);
+                                s11Vm.ExecuteSelectedMaintenanceCommand.Execute(null);
+                                AssertTrue(
+                                    s11Session.ExecutedMaintenanceReceipts.Any(r => r.PlanAHandle == hA1 && r.Succeeded) &&
+                                    rowA1.SourceIssue.Status == IssueReviewStatus.Resolved,
+                                    "[前置入库] A1 成功执行 CASE-04 关联处置 B1 并归入已修复");
+
+                                ObjectId oidA2 = CadMaintenanceExecutor.TryResolveObjectIdByHandle(workDbA, hA2);
+                                prevW = HostApplicationServices.WorkingDatabase;
+                                try
+                                {
+                                    HostApplicationServices.WorkingDatabase = workDbA;
+                                    using (Transaction trMoveA2 = workDbA.TransactionManager.StartTransaction())
+                                    {
+                                        var plA2 = (Polyline)trMoveA2.GetObject(oidA2, OpenMode.ForWrite);
+                                        plA2.SetPointAt(0, new Point2d(0.0, 0.05));
+                                        plA2.SetPointAt(1, new Point2d(100.0, 0.05));
+                                        trMoveA2.Commit();
+                                    }
+                                    AddPlanTextLabel(workDbA, 50, 0.8, "DN800", "2-管线名称-2025");
+                                }
+                                finally
+                                {
+                                    if (prevW != null) HostApplicationServices.WorkingDatabase = prevW;
+                                }
+
+                                s11Svc.CheckIncremental(new List<ObjectId> { oidA2 }, s11Session.GetRuleIssueDictionary(process_pipeline.Commands.MaintainPipeService.DefaultRuleId));
+                                s11Vm.UpdateFromIssueItems(s11Session.GetAllIssueItems(), isIncremental: true);
+
+                                var rowA2AfterMove = s11Vm.Rows.First(r => r.Id == hA2);
+                                var mpA2 = rowA2AfterMove.SourceIssue.RulePayload as MaintenanceIssuePayload;
+                                bool blockedByClaimedBLock =
+                                    rowA2AfterMove.SourceIssue.Status == IssueReviewStatus.Pending &&
+                                    mpA2?.Evaluation?.ErrorCode == "E002" &&
+                                    mpA2.MatchContext.IsBClaimedByResolvedPlan &&
+                                    string.Equals(mpA2.MatchContext.ClaimedByResolvedPlanHandleOnB, hA1, StringComparison.OrdinalIgnoreCase) &&
+                                    rowA2AfterMove.Remark.Contains($"已被已修复管线 A[{hA1}] 关联处置");
+
+                                // 验证右键确认无对应上版 B（及无对应 C）后可安全解除与 B1 的抢占并按 CASE-05 新增，绝不覆盖 B1
+                                s11Vm.SetSelectedRows(new[] { rowA2AfterMove }, syncCadSelection: false);
+                                bool canConfirmNoBOnLocked = s11Vm.CanConfirmNoPreviousB();
+                                s11Vm.ConfirmMaintenanceNoPeer(confirmNoB: true, confirmNoC: true);
+                                bool unlockedAfterConfirmNoB =
+                                    rowA2AfterMove.SourceIssue.Status == IssueReviewStatus.ToRecheck &&
+                                    (rowA2AfterMove.SourceIssue.RulePayload as MaintenanceIssuePayload)?.SelectedCandidate?.CaseId == "CASE-05";
+
+                                // 验证若对 A1 执行 Undo 撤销，B1 占用锁自动释放
+                                s11Session.UndoRedoManager.Undo();
+                                bool lockClearedOnUndo = !SourceRoleRegistry.CollectClaimedPreviousBMap(workDbA, s11Session.ExecutedMaintenanceReceipts).ContainsKey(b1Handle);
+                                s11Session.UndoRedoManager.Redo();
+                                bool lockRestoredOnRedo = SourceRoleRegistry.CollectClaimedPreviousBMap(workDbA, s11Session.ExecutedMaintenanceReceipts).TryGetValue(b1Handle, out string ownerAfterRedo) &&
+                                                          string.Equals(ownerAfterRedo, hA1, StringComparison.OrdinalIgnoreCase);
+
+                                AssertTrue(
+                                    blockedByClaimedBLock && canConfirmNoBOnLocked && unlockedAfterConfirmNoB && lockClearedOnUndo && lockRestoredOnRedo,
+                                    "[已修复管线上版B占用防抢锁] A2 移至已修复 A1 所占用的 B1 路由时精准拦截 E002 禁止二次覆盖，且支持确认无B或 Undo 解锁");
+
+                                // 3. 验证 XData 入库基准持久化：保存图纸并用全新 Database 重新打开，不传内存字典也能还原入库锁定长度并检出入库后漂移
+                                s11Vm.SetSelectedRows(new[] { rowA2AfterMove }, syncCadSelection: false);
+                                s11Vm.ExecuteSelectedMaintenanceCommand.Execute(null);
+
+                                string reopenedDwgPath = Path.Combine(tempDir, "S11_A_SavedAndReopened.dwg");
+                                prevW = HostApplicationServices.WorkingDatabase;
+                                try
+                                {
+                                    HostApplicationServices.WorkingDatabase = workDbA;
+                                    workDbA.SaveAs(reopenedDwgPath, DwgVersion.Current);
+                                }
+                                finally
+                                {
+                                    if (prevW != null) HostApplicationServices.WorkingDatabase = prevW;
+                                }
+
+                                using (var reopenedDb = new Database(false, true))
+                                {
+                                    reopenedDb.ReadDwgFile(reopenedDwgPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                                    reopenedDb.CloseInput(true);
+
+                                    var committedFromXData = SourceRoleRegistry.CollectCommittedPlanRecordsFromDatabase(reopenedDb);
+                                    bool xdataRestoredAll4 =
+                                        committedFromXData.Count == 4 &&
+                                        committedFromXData.TryGetValue(hA3Stretch, out var recA3XData) &&
+                                        recA3XData.CommittedLengthMeters.HasValue &&
+                                        Math.Abs(recA3XData.CommittedLengthMeters.Value - 140.0) < 1e-3 &&
+                                        recA3XData.CommittedLocationX.HasValue &&
+                                        committedFromXData.TryGetValue(hA1, out var recA1XData) &&
+                                        string.Equals(recA1XData.ClaimedPreviousBHandle, b1Handle, StringComparison.OrdinalIgnoreCase);
+
+                                    // 模拟在重开图纸后误拉动已入库管线 A3 顶点（从 140m 拽到 165m），不传内存 initialLengths 依然能检出 E007！
+                                    ObjectId reOidA3 = CadMaintenanceExecutor.TryResolveObjectIdByHandle(reopenedDb, hA3Stretch);
+                                    prevW = HostApplicationServices.WorkingDatabase;
+                                    try
+                                    {
+                                        HostApplicationServices.WorkingDatabase = reopenedDb;
+                                        using (Transaction trTamper = reopenedDb.TransactionManager.StartTransaction())
+                                        {
+                                            var plTamper = (Polyline)trTamper.GetObject(reOidA3, OpenMode.ForWrite);
+                                            plTamper.SetPointAt(1, new Point2d(165.0, 300.0));
+                                            trTamper.Commit();
+                                        }
+                                    }
+                                    finally
+                                    {
+                                        if (prevW != null) HostApplicationServices.WorkingDatabase = prevW;
+                                    }
+
+                                    var reopenReport = qChecker11.VerifyOutcomes(reopenedDb, initialPlanLengthsByHandle: null, executedReceipts: null, previousDwgPath: s11SandboxB);
+                                    AssertTrue(
+                                        xdataRestoredAll4 &&
+                                        !reopenReport.IsLengthConserved &&
+                                        reopenReport.PrimaryErrorCode == "E007" &&
+                                        reopenReport.LengthAnomalyHandles.Any(x => x.StartsWith(hA3Stretch, StringComparison.OrdinalIgnoreCase)),
+                                        "[XData入库基准持久化] 重开图纸免内存状态完整还原 CommittedLengthMeters 与上版B占用锁，并精准捕获入库后拉伸漂移(E007)");
+                                }
+                            }
+                        }
+                    }
                 }
             }
             finally

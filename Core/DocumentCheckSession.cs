@@ -130,9 +130,67 @@ namespace process_pipeline.Core
         public MaintenanceAuditLogger MaintenanceAuditLogger { get; } = new MaintenanceAuditLogger();
         public Dictionary<string, double> InitialPlanLengthsByHandle { get; } =
             new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> CommittedPlanHandles { get; } =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, (double X, double Y)> CommittedPlanLocationsByHandle { get; } =
+            new Dictionary<string, (double X, double Y)>(StringComparer.OrdinalIgnoreCase);
         public List<MaintenanceExecutionReceipt> ExecutedMaintenanceReceipts { get; } =
             new List<MaintenanceExecutionReceipt>();
         public MaintenanceQualityReport LastMaintenanceQualityReport { get; set; }
+
+        /// <summary>
+        /// 登记单条已成功执行入库（移入 0{专业}-* 结果图层）的规划管线快照，锁定其入库基准长度与原坐标。
+        /// </summary>
+        public void RecordCommittedReceipt(MaintenanceExecutionReceipt receipt)
+        {
+            if (receipt == null || !receipt.Succeeded || receipt.SkippedAsAlreadyExecuted)
+                return;
+
+            if (!ExecutedMaintenanceReceipts.Contains(receipt))
+            {
+                ExecutedMaintenanceReceipts.Add(receipt);
+            }
+
+            if (!string.IsNullOrWhiteSpace(receipt.PlanAHandle))
+            {
+                string h = receipt.PlanAHandle.Trim();
+                CommittedPlanHandles.Add(h);
+                double len = receipt.PlanALengthAfter > 0 ? receipt.PlanALengthAfter : receipt.PlanALengthBefore;
+                if (len > 0)
+                {
+                    InitialPlanLengthsByHandle[h] = len;
+                }
+                CommittedPlanLocationsByHandle[h] = (receipt.PlanARepresentativePoint.X, receipt.PlanARepresentativePoint.Y);
+            }
+        }
+
+        /// <summary>
+        /// 在撤销（Undo）或异常回滚某张执行回执时，同步解除该管线的入库锁定与已执行回执记录。
+        /// </summary>
+        public void UnrecordCommittedReceipt(MaintenanceExecutionReceipt receipt)
+        {
+            if (receipt == null)
+                return;
+
+            ExecutedMaintenanceReceipts.RemoveAll(r =>
+                ReferenceEquals(r, receipt) ||
+                (!string.IsNullOrWhiteSpace(receipt.ReviewId) &&
+                 string.Equals(r?.ReviewId, receipt.ReviewId, StringComparison.OrdinalIgnoreCase)));
+
+            if (!string.IsNullOrWhiteSpace(receipt.PlanAHandle))
+            {
+                string h = receipt.PlanAHandle.Trim();
+                if (receipt.PriorPlanARoleRecord?.CommittedLengthMeters.HasValue == true)
+                {
+                    InitialPlanLengthsByHandle[h] = receipt.PriorPlanARoleRecord.CommittedLengthMeters.Value;
+                }
+                else
+                {
+                    CommittedPlanHandles.Remove(h);
+                    CommittedPlanLocationsByHandle.Remove(h);
+                }
+            }
+        }
 
         public DocumentCheckSession(AcadDb.Database db)
         {

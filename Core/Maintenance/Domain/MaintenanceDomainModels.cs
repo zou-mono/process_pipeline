@@ -215,6 +215,16 @@ namespace process_pipeline.Core.Maintenance.Domain
         public bool HasMultiPlanContentionOnB { get; set; }
 
         /// <summary>
+        /// 当目标上版管 B 已被另一条已执行入库（Resolved）的规划管线关联处置时，记录占用方规划管句柄（触发 E002 防覆盖锁）。
+        /// </summary>
+        public string ClaimedByResolvedPlanHandleOnB { get; set; } = string.Empty;
+
+        /// <summary>
+        /// 目标上版管 B 是否已被其他已修复规划管线占用锁定。
+        /// </summary>
+        public bool IsBClaimedByResolvedPlan => !string.IsNullOrWhiteSpace(ClaimedByResolvedPlanHandleOnB);
+
+        /// <summary>
         /// 当前同路由 B 对象是否已唯一可用（自动 1:1 唯一候选或人工已指定唯一对象）。
         /// </summary>
         public bool HasResolvedSingleB =>

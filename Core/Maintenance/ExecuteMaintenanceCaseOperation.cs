@@ -143,6 +143,7 @@ namespace process_pipeline.Core.Maintenance
                         {
                             entry.LastReceipt = receipt;
                             affectedIssues.Add(entry.TargetIssue);
+                            DocumentSessionManager.GetOrCreateSession(_planDb)?.RecordCommittedReceipt(receipt);
                         }
 
                         _onReceiptProduced?.Invoke(entry.TargetIssue, receipt);
@@ -200,20 +201,23 @@ namespace process_pipeline.Core.Maintenance
 
                 using (PaletteRefreshManager.SuppressEventsScope())
                 {
+                    var session = DocumentSessionManager.GetOrCreateSession(_planDb);
                     for (int i = _entries.Count - 1; i >= 0; i--)
                     {
                         ItemExecutionEntry entry = _entries[i];
                         if (entry.LastReceipt == null || !entry.LastReceipt.Succeeded)
                             continue;
 
+                        MaintenanceExecutionReceipt receiptToRollback = entry.LastReceipt;
                         bool rolledBack = _executor.RollbackReceipt(
                             _planDb,
-                            entry.LastReceipt,
+                            receiptToRollback,
                             _explicitPreviousDb,
                             _roleRegistry);
 
                         if (rolledBack && entry.TargetIssue != null && entry.BeforeSnapshot != null)
                         {
+                            session?.UnrecordCommittedReceipt(receiptToRollback);
                             RestoreIssueState(entry.TargetIssue, entry.BeforeSnapshot);
                             entry.LastReceipt = null;
                             restoredIssues.Add(entry.TargetIssue);

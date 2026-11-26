@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using Autodesk.AutoCAD.DatabaseServices;
 
 namespace process_pipeline.Core.Maintenance
@@ -77,6 +78,32 @@ namespace process_pipeline.Core.Maintenance
         /// </summary>
         public string OriginalSourceName { get; set; } = string.Empty;
 
+        /// <summary>
+        /// 管线确认执行入库（移入四类 0{专业}-* 结果图层）那一刻锁定的几何长度基准（米）。
+        /// 未执行入库前为 null；入库后持久化至 PIPE_MAINT_ROLE XData，供重开图纸直接运行 CHKQUAL 核验入库后漂移。
+        /// </summary>
+        public double? CommittedLengthMeters { get; set; }
+
+        /// <summary>
+        /// 管线确认执行入库时的代表点 X 坐标（供入库后万一实体被误删时仍可定位）。
+        /// </summary>
+        public double? CommittedLocationX { get; set; }
+
+        /// <summary>
+        /// 管线确认执行入库时的代表点 Y 坐标（供入库后万一实体被误删时仍可定位）。
+        /// </summary>
+        public double? CommittedLocationY { get; set; }
+
+        /// <summary>
+        /// 管线确认执行入库所命中的业务规则编号（如 CASE-01 ~ CASE-09）。
+        /// </summary>
+        public string CommittedCaseId { get; set; } = string.Empty;
+
+        /// <summary>
+        /// 该已入库管线关联处置的上版管线 B 句柄（用于跨会话恢复上版 B 占用防抢锁，防止后续其他管线重复覆盖同一 B）。
+        /// </summary>
+        public string ClaimedPreviousBHandle { get; set; } = string.Empty;
+
         public SourceRoleRecord Clone()
         {
             return new SourceRoleRecord
@@ -88,7 +115,12 @@ namespace process_pipeline.Core.Maintenance
                 SourcePipeHandle = this.SourcePipeHandle,
                 SourceAttachmentHandle = this.SourceAttachmentHandle,
                 OriginalLayerName = this.OriginalLayerName,
-                OriginalSourceName = this.OriginalSourceName
+                OriginalSourceName = this.OriginalSourceName,
+                CommittedLengthMeters = this.CommittedLengthMeters,
+                CommittedLocationX = this.CommittedLocationX,
+                CommittedLocationY = this.CommittedLocationY,
+                CommittedCaseId = this.CommittedCaseId,
+                ClaimedPreviousBHandle = this.ClaimedPreviousBHandle
             };
         }
     }
@@ -127,6 +159,18 @@ namespace process_pipeline.Core.Maintenance
         }
 
         /// <summary>
+        /// 从内存登记表中移除指定实体的登记记录（供 Undo 撤销回滚使用）。
+        /// </summary>
+        public void RemoveRecord(Database db, string localHandle)
+        {
+            if (db == null || string.IsNullOrWhiteSpace(localHandle))
+                return;
+
+            string key = BuildCompositeKey(db, localHandle.Trim());
+            _recordsByCompositeKey.TryRemove(key, out _);
+        }
+
+        /// <summary>
         /// 在内存登记表中注册实体角色与血缘信息（若同时传入写事务与可写实体，则一并写入 PIPE_MAINT_ROLE XData 持久化）。
         /// </summary>
         public SourceRoleRecord RegisterRole(
@@ -140,7 +184,12 @@ namespace process_pipeline.Core.Maintenance
             string originalLayerName = null,
             string originalSourceName = null,
             Transaction writeTr = null,
-            DBObject writableEntity = null)
+            DBObject writableEntity = null,
+            double? committedLengthMeters = null,
+            double? committedLocationX = null,
+            double? committedLocationY = null,
+            string committedCaseId = null,
+            string claimedPreviousBHandle = null)
         {
             if (db == null)
                 throw new ArgumentNullException(nameof(db));
@@ -161,7 +210,12 @@ namespace process_pipeline.Core.Maintenance
                 SourcePipeHandle = !string.IsNullOrWhiteSpace(sourcePipeHandle) ? sourcePipeHandle.Trim() : normalizedHandle,
                 SourceAttachmentHandle = sourceAttachmentHandle?.Trim() ?? string.Empty,
                 OriginalLayerName = originalLayerName?.Trim() ?? string.Empty,
-                OriginalSourceName = originalSourceName?.Trim() ?? string.Empty
+                OriginalSourceName = originalSourceName?.Trim() ?? string.Empty,
+                CommittedLengthMeters = committedLengthMeters,
+                CommittedLocationX = committedLocationX,
+                CommittedLocationY = committedLocationY,
+                CommittedCaseId = committedCaseId?.Trim() ?? string.Empty,
+                ClaimedPreviousBHandle = claimedPreviousBHandle?.Trim() ?? string.Empty
             };
 
             string key = BuildCompositeKey(db, normalizedHandle);
@@ -293,6 +347,16 @@ namespace process_pipeline.Core.Maintenance
 
             EnsureRoleRegAppRegistered(db, tr);
 
+            string committedLenStr = record.CommittedLengthMeters.HasValue
+                ? record.CommittedLengthMeters.Value.ToString("R", CultureInfo.InvariantCulture)
+                : string.Empty;
+            string committedLocXStr = record.CommittedLocationX.HasValue
+                ? record.CommittedLocationX.Value.ToString("R", CultureInfo.InvariantCulture)
+                : string.Empty;
+            string committedLocYStr = record.CommittedLocationY.HasValue
+                ? record.CommittedLocationY.Value.ToString("R", CultureInfo.InvariantCulture)
+                : string.Empty;
+
             using (var rb = new ResultBuffer(
                 new TypedValue((int)DxfCode.ExtendedDataRegAppName, RoleXDataRegAppName),
                 new TypedValue((int)DxfCode.ExtendedDataAsciiString, ToRoleCode(record.Role)),
@@ -301,7 +365,12 @@ namespace process_pipeline.Core.Maintenance
                 new TypedValue((int)DxfCode.ExtendedDataAsciiString, record.SourcePipeHandle ?? string.Empty),
                 new TypedValue((int)DxfCode.ExtendedDataAsciiString, record.SourceAttachmentHandle ?? string.Empty),
                 new TypedValue((int)DxfCode.ExtendedDataAsciiString, record.OriginalLayerName ?? string.Empty),
-                new TypedValue((int)DxfCode.ExtendedDataAsciiString, record.OriginalSourceName ?? string.Empty)))
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, record.OriginalSourceName ?? string.Empty),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, committedLenStr),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, committedLocXStr),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, committedLocYStr),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, record.CommittedCaseId ?? string.Empty),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, record.ClaimedPreviousBHandle ?? string.Empty)))
             {
                 writableObj.XData = rb;
             }
@@ -322,7 +391,7 @@ namespace process_pipeline.Core.Maintenance
                     if (rb == null)
                         return null;
 
-                    var strings = new List<string>(8);
+                    var strings = new List<string>(12);
                     foreach (TypedValue tv in rb)
                     {
                         if (tv.TypeCode == (short)DxfCode.ExtendedDataAsciiString)
@@ -342,6 +411,30 @@ namespace process_pipeline.Core.Maintenance
                         ? obj.ObjectId.Handle.ToString()
                         : (obj.Handle.Value != 0 ? obj.Handle.ToString() : string.Empty);
 
+                    double? committedLen = null;
+                    if (strings.Count > 7 &&
+                        !string.IsNullOrWhiteSpace(strings[7]) &&
+                        double.TryParse(strings[7], NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedLen))
+                    {
+                        committedLen = parsedLen;
+                    }
+
+                    double? committedX = null;
+                    if (strings.Count > 8 &&
+                        !string.IsNullOrWhiteSpace(strings[8]) &&
+                        double.TryParse(strings[8], NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedX))
+                    {
+                        committedX = parsedX;
+                    }
+
+                    double? committedY = null;
+                    if (strings.Count > 9 &&
+                        !string.IsNullOrWhiteSpace(strings[9]) &&
+                        double.TryParse(strings[9], NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedY))
+                    {
+                        committedY = parsedY;
+                    }
+
                     return new SourceRoleRecord
                     {
                         Role = role,
@@ -351,6 +444,11 @@ namespace process_pipeline.Core.Maintenance
                         SourceAttachmentHandle = strings.Count > 4 ? strings[4] : string.Empty,
                         OriginalLayerName = strings.Count > 5 ? strings[5] : string.Empty,
                         OriginalSourceName = strings.Count > 6 ? strings[6] : string.Empty,
+                        CommittedLengthMeters = committedLen,
+                        CommittedLocationX = committedX,
+                        CommittedLocationY = committedY,
+                        CommittedCaseId = strings.Count > 10 ? strings[10] : string.Empty,
+                        ClaimedPreviousBHandle = strings.Count > 11 ? strings[11] : string.Empty,
                         LocalHandle = localHandle
                     };
                 }
@@ -359,6 +457,95 @@ namespace process_pipeline.Core.Maintenance
             {
                 return null;
             }
+        }
+
+        /// <summary>
+        /// 扫描主图数据库中已持久化 PIPE_MAINT_ROLE XData 的已入库规划管线（PlanA）记录字典（LocalHandle -> SourceRoleRecord）。
+        /// </summary>
+        public static Dictionary<string, SourceRoleRecord> CollectCommittedPlanRecordsFromDatabase(Database planDb)
+        {
+            var dict = new Dictionary<string, SourceRoleRecord>(StringComparer.OrdinalIgnoreCase);
+            if (planDb == null)
+                return dict;
+
+            try
+            {
+                using (OpenCloseTransaction tr = planDb.TransactionManager.StartOpenCloseTransaction())
+                {
+                    BlockTable bt = tr.GetObject(planDb.BlockTableId, OpenMode.ForRead) as BlockTable;
+                    if (bt == null)
+                        return dict;
+
+                    BlockTableRecord ms = tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead) as BlockTableRecord;
+                    if (ms == null)
+                        return dict;
+
+                    foreach (ObjectId oid in ms)
+                    {
+                        if (oid.IsNull || oid.IsErased)
+                            continue;
+
+                        if (tr.GetObject(oid, OpenMode.ForRead, false) is Entity ent)
+                        {
+                            SourceRoleRecord rec = ReadRoleFromXData(ent);
+                            if (rec != null &&
+                                rec.Role == PipeSourceRole.PlanA &&
+                                (rec.CommittedLengthMeters.HasValue || !string.IsNullOrWhiteSpace(rec.CommittedCaseId)))
+                            {
+                                string h = oid.Handle.ToString();
+                                rec.LocalHandle = h;
+                                dict[h] = rec;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore transient read errors
+            }
+
+            return dict;
+        }
+
+        /// <summary>
+        /// 汇总当前会话回执与主图 PIPE_MAINT_ROLE XData 中已被已修复（Resolved）规划管线关联处置的上版管 B 句柄映射（BHandle -> PlanAHandle）。
+        /// </summary>
+        public static Dictionary<string, string> CollectClaimedPreviousBMap(
+            Database planDb,
+            IEnumerable<MaintenanceExecutionReceipt> sessionReceipts = null)
+        {
+            var claimedMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            var dbCommitted = CollectCommittedPlanRecordsFromDatabase(planDb);
+            foreach (var kvp in dbCommitted)
+            {
+                string claimedB = kvp.Value?.ClaimedPreviousBHandle;
+                if (!string.IsNullOrWhiteSpace(claimedB))
+                {
+                    claimedMap[claimedB.Trim()] = kvp.Key;
+                }
+            }
+
+            if (sessionReceipts != null)
+            {
+                foreach (MaintenanceExecutionReceipt rec in sessionReceipts)
+                {
+                    if (rec == null || !rec.Succeeded || rec.SkippedAsAlreadyExecuted || string.IsNullOrWhiteSpace(rec.PlanAHandle))
+                        continue;
+
+                    string bHandle = !string.IsNullOrWhiteSpace(rec.ClaimedPreviousBHandle)
+                        ? rec.ClaimedPreviousBHandle
+                        : (rec.TouchedPreviousB ? rec.PreviousBHandle : string.Empty);
+
+                    if (!string.IsNullOrWhiteSpace(bHandle))
+                    {
+                        claimedMap[bHandle.Trim()] = rec.PlanAHandle.Trim();
+                    }
+                }
+            }
+
+            return claimedMap;
         }
 
         /// <summary>
