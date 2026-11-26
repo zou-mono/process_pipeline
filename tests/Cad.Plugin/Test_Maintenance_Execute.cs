@@ -1396,6 +1396,109 @@ namespace Cad.Plugin
                                         reopenSession.LastMaintenanceQualityReport.IsAllPassed &&
                                         qualVm.StatusText.Contains("成果质量核验全部通过"),
                                         "[CHKQUAL 修复增量归档与全绿通过] 修复 3 项异常后增量归档为 Resolved，复检 0 问题并更新状态栏全绿通过摘要");
+
+                                    // =========================================================================
+                                    // Stage 11 Commit 11.3 专项验证：参考底图分项管理（左勾加载/卸载 + 右灯显隐 + 底部全部卸载）与行右键瘦身
+                                    // =========================================================================
+                                    Logger.Info("--- 验证 [Commit 11.3]：参考底图分项加载/卸载与灯泡显隐双向同步及行右键瘦身 ---");
+                                    {
+                                        reopenSession.DatasetContext.SurveyDataSource = new process_pipeline.Core.DataSource.DataSourceDescriptor
+                                        {
+                                            Kind = process_pipeline.Core.DataSource.DataSourceKind.ExternalDwgFile,
+                                            FilePath = s11SandboxC,
+                                            PipeLayers = new List<string> { "勘测管" }
+                                        };
+
+                                        var refVm = new process_pipeline.Forms.MainCheckWindowViewModel();
+                                        refVm.RefreshReferenceXrefState(reopenedDb);
+                                        bool initAllDetached =
+                                            !refVm.IsPreviousXrefAttached && !refVm.IsPreviousXrefVisible &&
+                                            !refVm.IsSurveyXrefAttached && !refVm.IsSurveyXrefVisible &&
+                                            !refVm.HasAnyAttachedReferenceXref &&
+                                            !refVm.DetachMaintenanceXrefsCommand.CanExecute(null);
+
+                                        // 1. 单独勾选加载【上版数据】（左勾）：仅挂载 REF_上版数据 并点亮灯泡，绝不连带挂载 REF_勘测数据
+                                        refVm.ExecuteToggleSingleReferenceXrefAttach(isPreviousData: true, explicitPlanDb: reopenedDb);
+                                        bool prevOnlyAttachedAndLit =
+                                            refVm.IsPreviousXrefAttached && refVm.IsPreviousXrefVisible &&
+                                            !refVm.IsSurveyXrefAttached && !refVm.IsSurveyXrefVisible &&
+                                            refVm.HasAnyAttachedReferenceXref &&
+                                            refVm.IsReferenceXrefVisible &&
+                                            refVm.DetachMaintenanceXrefsCommand.CanExecute(null);
+
+                                        // 2. 点击【上版数据】右侧灯泡：仅隐藏图层（灭灯），左侧勾选 IsPreviousXrefAttached 必须保持 True！
+                                        refVm.ExecuteToggleSingleReferenceXrefVisibility(isPreviousData: true, explicitPlanDb: reopenedDb);
+                                        bool prevHiddenButStillAttached =
+                                            refVm.IsPreviousXrefAttached && !refVm.IsPreviousXrefVisible &&
+                                            !refVm.IsReferenceXrefVisible &&
+                                            refVm.HasAnyAttachedReferenceXref;
+
+                                        // 3. 在未加载态直接点击【勘测管】右侧灯泡：便捷自动单独挂载并点亮勘测管（上版保持已挂载但灭灯态）
+                                        refVm.ExecuteToggleSingleReferenceXrefVisibility(isPreviousData: false, explicitPlanDb: reopenedDb);
+                                        bool surveyLitIndependently =
+                                            refVm.IsPreviousXrefAttached && !refVm.IsPreviousXrefVisible &&
+                                            refVm.IsSurveyXrefAttached && refVm.IsSurveyXrefVisible &&
+                                            refVm.IsReferenceXrefVisible;
+
+                                        // 4. 取消勾选【上版数据】左侧复选框：单独拆离 REF_上版数据，不影响 REF_勘测数据
+                                        refVm.ExecuteToggleSingleReferenceXrefAttach(isPreviousData: true, explicitPlanDb: reopenedDb);
+                                        bool prevDetachedSurveyIntact =
+                                            !refVm.IsPreviousXrefAttached && !refVm.IsPreviousXrefVisible &&
+                                            refVm.IsSurveyXrefAttached && refVm.IsSurveyXrefVisible;
+
+                                        // 5. 模拟在 CAD 原生 LAYER 面板将 REF_勘测数据 全部依赖图层关闭 -> 灯泡自动熄灭但左勾保持 True
+                                        prevW = HostApplicationServices.WorkingDatabase;
+                                        try
+                                        {
+                                            HostApplicationServices.WorkingDatabase = reopenedDb;
+                                            using (Transaction trOffSurv = reopenedDb.TransactionManager.StartTransaction())
+                                            {
+                                                LayerTable ltSurv = (LayerTable)trOffSurv.GetObject(reopenedDb.LayerTableId, OpenMode.ForRead);
+                                                foreach (ObjectId lid in ltSurv)
+                                                {
+                                                    if (lid.IsNull || lid.IsErased) continue;
+                                                    var ltrS = (LayerTableRecord)trOffSurv.GetObject(lid, OpenMode.ForRead);
+                                                    if (ltrS.Name.StartsWith(WorkbenchXrefManager.DefaultSurveyXrefName + "|", StringComparison.OrdinalIgnoreCase))
+                                                    {
+                                                        ltrS.UpgradeOpen();
+                                                        ltrS.IsOff = true;
+                                                    }
+                                                }
+                                                trOffSurv.Commit();
+                                            }
+                                        }
+                                        finally
+                                        {
+                                            if (prevW != null) HostApplicationServices.WorkingDatabase = prevW;
+                                        }
+                                        refVm.RefreshReferenceXrefState(reopenedDb);
+                                        bool layerOffSyncsBulbOnly = refVm.IsSurveyXrefAttached && !refVm.IsSurveyXrefVisible;
+
+                                        // 6. 点击底部【卸载全部参考底图】：彻底拆离全部外部参照并复位状态且关闭菜单
+                                        refVm.IsReferenceXrefMenuOpen = true;
+                                        int detachedAll11 = refVm.ExecuteDetachMaintenanceXrefs(reopenedDb);
+                                        bool allClearedAfterDetach =
+                                            detachedAll11 == 1 &&
+                                            !refVm.IsPreviousXrefAttached && !refVm.IsSurveyXrefAttached &&
+                                            !refVm.HasAnyAttachedReferenceXref &&
+                                            !refVm.IsReferenceXrefMenuOpen &&
+                                            !refVm.DetachMaintenanceXrefsCommand.CanExecute(null);
+
+                                        // 7. 验证表格行右键菜单（MaintenanceSeparatorVisibility）不再因已挂参照而强制展示全局收尾项
+                                        bool rowMenuCleanWhenNoRowSelected =
+                                            refVm.MaintenanceSeparatorVisibility == System.Windows.Visibility.Collapsed;
+
+                                        AssertTrue(
+                                            initAllDetached &&
+                                            prevOnlyAttachedAndLit &&
+                                            prevHiddenButStillAttached &&
+                                            surveyLitIndependently &&
+                                            prevDetachedSurveyIntact &&
+                                            layerOffSyncsBulbOnly &&
+                                            allClearedAfterDetach &&
+                                            rowMenuCleanWhenNoRowSelected,
+                                            "[参考底图分项下拉与行右键瘦身] 左勾独立加载/卸载、右灯独立显隐且与LAYER联动、底部一键全部卸载及行右键去除全局项全部闭环");
+                                    }
                                 }
                             }
                         }

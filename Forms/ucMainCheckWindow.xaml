@@ -702,12 +702,180 @@
               ToolTip="{Binding DataSourceToolTipText}">
         <ContentControl Template="{StaticResource IconTemplate.DataSource}" Width="20" Height="20" Focusable="False"/>
       </Button>
-      <ToggleButton Style="{StaticResource CadToolbarToggleButtonStyle}"
-                    IsChecked="{Binding IsReferenceXrefVisible, Mode=OneWay}"
-                    Command="{Binding ToggleReferenceXrefCommand}"
-                    ToolTip="{Binding ReferenceXrefToolTipText}">
-        <ContentControl Template="{StaticResource IconTemplate.ReferenceXref}" Width="20" Height="20" Focusable="False"/>
-      </ToggleButton>
+      <Grid Margin="0,0,2,0" SnapsToDevicePixels="True" UseLayoutRounding="True">
+        <ToggleButton x:Name="btnReferenceXrefDropdown"
+                      Margin="0"
+                      IsChecked="{Binding IsReferenceXrefMenuOpen, Mode=TwoWay}"
+                      Tag="{Binding IsReferenceXrefVisible}"
+                      ToolTip="{Binding ReferenceXrefToolTipText}">
+          <ToggleButton.Style>
+            <Style TargetType="ToggleButton" BasedOn="{StaticResource CadToolbarDropdownButtonStyle}">
+              <Style.Triggers>
+                <DataTrigger Binding="{Binding IsOpen, ElementName=popupReferenceXref}" Value="True">
+                  <Setter Property="IsHitTestVisible" Value="False"/>
+                </DataTrigger>
+              </Style.Triggers>
+            </Style>
+          </ToggleButton.Style>
+          <ContentControl Template="{StaticResource IconTemplate.ReferenceXref}" Width="18" Height="18" Focusable="False"/>
+        </ToggleButton>
+        <Popup x:Name="popupReferenceXref"
+               PlacementTarget="{Binding ElementName=btnReferenceXrefDropdown}"
+               Placement="Bottom"
+               VerticalOffset="1"
+               StaysOpen="False"
+               AllowsTransparency="True"
+               PopupAnimation="Fade"
+               IsOpen="{Binding IsReferenceXrefMenuOpen, Mode=TwoWay}">
+          <Border Background="{DynamicResource Brush.ContextMenu.Background}"
+                  BorderBrush="{DynamicResource Brush.ContextMenu.Border}"
+                  BorderThickness="1"
+                  Padding="3"
+                  MinWidth="206"
+                  SnapsToDevicePixels="True"
+                  UseLayoutRounding="True">
+            <StackPanel Orientation="Vertical">
+              <!-- 第 1 行：上版数据（左复选框管加载/卸载，右灯泡管显示/隐藏） -->
+              <Grid Height="26" SnapsToDevicePixels="True">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="26"/>
+                </Grid.ColumnDefinitions>
+                <Button Grid.Column="0"
+                        Style="{StaticResource CadRefXrefRowLeftButtonStyle}"
+                        Command="{Binding TogglePreviousXrefAttachCommand}"
+                        ToolTip="{Binding PreviousXrefAttachToolTip}">
+                  <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Width="13" Height="13" Margin="0,0,7,0"
+                            Background="{DynamicResource Brush.TextBox.Background}"
+                            BorderBrush="{DynamicResource Brush.TextBox.Border}"
+                            BorderThickness="1" CornerRadius="0" SnapsToDevicePixels="True">
+                      <ContentControl Template="{StaticResource IconTemplate.CheckMarkSmall}"
+                                      Width="11" Height="11" Focusable="False">
+                        <ContentControl.Style>
+                          <Style TargetType="ContentControl">
+                            <Setter Property="Visibility" Value="Hidden"/>
+                            <Style.Triggers>
+                              <DataTrigger Binding="{Binding IsPreviousXrefAttached}" Value="True">
+                                <Setter Property="Visibility" Value="Visible"/>
+                              </DataTrigger>
+                            </Style.Triggers>
+                          </Style>
+                        </ContentControl.Style>
+                      </ContentControl>
+                    </Border>
+                    <TextBlock Text="上版数据" VerticalAlignment="Center"/>
+                  </StackPanel>
+                </Button>
+                <Border Grid.Column="1" Width="1" Height="16" Margin="2,0,2,0"
+                        VerticalAlignment="Center"
+                        Background="{DynamicResource Brush.ContextMenu.Separator}"/>
+                <Button Grid.Column="2"
+                        Style="{StaticResource CadRefXrefBulbButtonStyle}"
+                        Command="{Binding TogglePreviousXrefVisibleCommand}"
+                        ToolTip="{Binding PreviousXrefBulbToolTip}">
+                  <ContentControl Width="16" Height="16" Focusable="False">
+                    <ContentControl.Style>
+                      <Style TargetType="ContentControl">
+                        <Setter Property="Template" Value="{StaticResource IconTemplate.LayerLightBulbOff}"/>
+                        <Setter Property="Opacity" Value="0.32"/>
+                        <Style.Triggers>
+                          <DataTrigger Binding="{Binding IsPreviousXrefAttached}" Value="True">
+                            <Setter Property="Opacity" Value="1.0"/>
+                          </DataTrigger>
+                          <DataTrigger Binding="{Binding IsPreviousXrefVisible}" Value="True">
+                            <Setter Property="Template" Value="{StaticResource IconTemplate.LayerLightBulbOn}"/>
+                            <Setter Property="Opacity" Value="1.0"/>
+                          </DataTrigger>
+                        </Style.Triggers>
+                      </Style>
+                    </ContentControl.Style>
+                  </ContentControl>
+                </Button>
+              </Grid>
+
+              <!-- 第 2 行：勘测管（左复选框管加载/卸载，右灯泡管显示/隐藏） -->
+              <Grid Height="26" SnapsToDevicePixels="True">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="26"/>
+                </Grid.ColumnDefinitions>
+                <Button Grid.Column="0"
+                        Style="{StaticResource CadRefXrefRowLeftButtonStyle}"
+                        Command="{Binding ToggleSurveyXrefAttachCommand}"
+                        ToolTip="{Binding SurveyXrefAttachToolTip}">
+                  <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Width="13" Height="13" Margin="0,0,7,0"
+                            Background="{DynamicResource Brush.TextBox.Background}"
+                            BorderBrush="{DynamicResource Brush.TextBox.Border}"
+                            BorderThickness="1" CornerRadius="0" SnapsToDevicePixels="True">
+                      <ContentControl Template="{StaticResource IconTemplate.CheckMarkSmall}"
+                                      Width="11" Height="11" Focusable="False">
+                        <ContentControl.Style>
+                          <Style TargetType="ContentControl">
+                            <Setter Property="Visibility" Value="Hidden"/>
+                            <Style.Triggers>
+                              <DataTrigger Binding="{Binding IsSurveyXrefAttached}" Value="True">
+                                <Setter Property="Visibility" Value="Visible"/>
+                              </DataTrigger>
+                            </Style.Triggers>
+                          </Style>
+                        </ContentControl.Style>
+                      </ContentControl>
+                    </Border>
+                    <TextBlock Text="勘测管" VerticalAlignment="Center"/>
+                  </StackPanel>
+                </Button>
+                <Border Grid.Column="1" Width="1" Height="16" Margin="2,0,2,0"
+                        VerticalAlignment="Center"
+                        Background="{DynamicResource Brush.ContextMenu.Separator}"/>
+                <Button Grid.Column="2"
+                        Style="{StaticResource CadRefXrefBulbButtonStyle}"
+                        Command="{Binding ToggleSurveyXrefVisibleCommand}"
+                        ToolTip="{Binding SurveyXrefBulbToolTip}">
+                  <ContentControl Width="16" Height="16" Focusable="False">
+                    <ContentControl.Style>
+                      <Style TargetType="ContentControl">
+                        <Setter Property="Template" Value="{StaticResource IconTemplate.LayerLightBulbOff}"/>
+                        <Setter Property="Opacity" Value="0.32"/>
+                        <Style.Triggers>
+                          <DataTrigger Binding="{Binding IsSurveyXrefAttached}" Value="True">
+                            <Setter Property="Opacity" Value="1.0"/>
+                          </DataTrigger>
+                          <DataTrigger Binding="{Binding IsSurveyXrefVisible}" Value="True">
+                            <Setter Property="Template" Value="{StaticResource IconTemplate.LayerLightBulbOn}"/>
+                            <Setter Property="Opacity" Value="1.0"/>
+                          </DataTrigger>
+                        </Style.Triggers>
+                      </Style>
+                    </ContentControl.Style>
+                  </ContentControl>
+                </Button>
+              </Grid>
+
+              <!-- 分隔线 -->
+              <Border Height="2" Margin="3,3,3,3"
+                      Background="{DynamicResource Brush.ToolBar.SeparatorDark}"
+                      BorderBrush="{DynamicResource Brush.ToolBar.SeparatorLight}"
+                      BorderThickness="0,0,0,1"
+                      SnapsToDevicePixels="True"/>
+
+              <!-- 底部收尾项：卸载全部参考底图 -->
+              <Button Style="{StaticResource CadRefXrefRowLeftButtonStyle}"
+                      Command="{Binding DetachMaintenanceXrefsCommand}"
+                      ToolTip="卸载全部参考底图&#x0a;彻底拆离当前图纸中挂载的 REF_上版数据 与 REF_勘测数据 外部参照及依赖图层，恢复纯净独立 DWG 成果。">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                  <ContentControl Template="{StaticResource IconTemplate.ClearSelection}"
+                                  Width="14" Height="14" Margin="0,0,7,0" Focusable="False"/>
+                  <TextBlock Text="卸载全部参考底图" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Button>
+            </StackPanel>
+          </Border>
+        </Popup>
+      </Grid>
       <Button Style="{StaticResource CadToolbarIconButtonStyle}"
               Command="{Binding RunFullCheckCommand}"
               ToolTip="一键基础核查 (CHKBASE)&#x0a;按顺序执行三项基础核查（新版数据、图属标注、流向箭头），自动挂载关联参考底图辅助修补图面错漏。">
@@ -1007,20 +1175,6 @@
                           Visibility="{Binding MaintOption3Visibility}">
                   <MenuItem.Icon>
                     <ContentControl Template="{StaticResource IconTemplate.SingleCheck}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
-                <MenuItem Header="动态维护：成果质量与长度守恒核验"
-                          Command="{Binding VerifyMaintenanceQualityCommand}"
-                          Visibility="{Binding MaintenanceToolsMenuVisibility}">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.FullCheck}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
-                <MenuItem Header="参考底图：卸载外部参照完成归档"
-                          Command="{Binding DetachMaintenanceXrefsCommand}"
-                          Visibility="{Binding DetachReferenceXrefsMenuVisibility}">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.ClearSelection}" Width="16" Height="16" Focusable="False"/>
                   </MenuItem.Icon>
                 </MenuItem>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding MaintenanceSeparatorVisibility}" />

@@ -217,6 +217,154 @@
     </Setter>
   </Style>
 
+  <!-- ==================== AutoCAD 2019 原生工具栏下拉菜单按钮样式（参考底图分项管理，Stage 11 Commit 11.3） ==================== -->
+  <Style x:Key="CadToolbarDropdownButtonStyle" TargetType="ToggleButton" BasedOn="{StaticResource CadToolbarToggleButtonStyle}">
+    <Setter Property="Width" Value="30"/>
+    <Setter Property="Height" Value="22"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="ToggleButton">
+          <Grid Width="{TemplateBinding Width}"
+                Height="{TemplateBinding Height}"
+                SnapsToDevicePixels="True"
+                UseLayoutRounding="True">
+            <Border x:Name="BtnFill"
+                    Margin="1"
+                    Background="{TemplateBinding Background}"
+                    CornerRadius="0"
+                    SnapsToDevicePixels="True"/>
+            <Border x:Name="BtnBorder"
+                    Background="Transparent"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="0"
+                    Padding="2,0,2,0"
+                    SnapsToDevicePixels="True">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="8"/>
+                </Grid.ColumnDefinitions>
+                <ContentPresenter x:Name="BtnContent"
+                                  Grid.Column="0"
+                                  HorizontalAlignment="Center"
+                                  VerticalAlignment="Center"
+                                  RecognizesAccessKey="True"/>
+                <Path x:Name="DropArrow"
+                      Grid.Column="1"
+                      HorizontalAlignment="Center"
+                      VerticalAlignment="Center"
+                      Margin="0,1,0,0"
+                      Data="M 0,0 L 3,3.5 L 6,0 Z"
+                      Fill="{DynamicResource Brush.ComboBox.Arrow}"/>
+              </Grid>
+            </Border>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="Tag" Value="True">
+              <Setter TargetName="BtnFill" Property="Background" Value="{DynamicResource Brush.ToolBar.Button.PressedBackground}"/>
+              <Setter TargetName="BtnBorder" Property="BorderBrush" Value="{DynamicResource Brush.ToolBar.Button.PressedBorder}"/>
+            </Trigger>
+            <Trigger Property="IsMouseOver" Value="True">
+              <Setter TargetName="BtnFill" Property="Background" Value="{DynamicResource Brush.ToolBar.Button.HoverBackground}"/>
+              <Setter TargetName="BtnBorder" Property="BorderBrush" Value="{DynamicResource Brush.ToolBar.Button.HoverBorder}"/>
+            </Trigger>
+            <Trigger Property="IsChecked" Value="True">
+              <Setter TargetName="BtnFill" Property="Background" Value="{DynamicResource Brush.ToolBar.Button.PressedBackground}"/>
+              <Setter TargetName="BtnBorder" Property="BorderBrush" Value="{DynamicResource Brush.ToolBar.Button.PressedBorder}"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+              <Setter TargetName="BtnFill" Property="Background" Value="{DynamicResource Brush.ToolBar.Button.PressedBackground}"/>
+              <Setter TargetName="BtnBorder" Property="BorderBrush" Value="{DynamicResource Brush.ToolBar.Button.PressedBorder}"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False">
+              <Setter TargetName="BtnContent" Property="Opacity" Value="0.38"/>
+              <Setter TargetName="DropArrow" Property="Opacity" Value="0.38"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <!-- 参考底图下拉菜单：左侧加载/卸载复选框热区按钮样式 -->
+  <Style x:Key="CadRefXrefRowLeftButtonStyle" TargetType="Button">
+    <Setter Property="Height" Value="24"/>
+    <Setter Property="Background" Value="Transparent"/>
+    <Setter Property="BorderBrush" Value="Transparent"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="Foreground" Value="{DynamicResource Brush.DataGrid.Text.Foreground}"/>
+    <Setter Property="FontSize" Value="12"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="HorizontalContentAlignment" Value="Left"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="SnapsToDevicePixels" Value="True"/>
+    <Setter Property="UseLayoutRounding" Value="True"/>
+    <Setter Property="ToolTipService.InitialShowDelay" Value="180"/>
+    <Setter Property="ToolTipService.ShowDuration" Value="15000"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Grid SnapsToDevicePixels="True" UseLayoutRounding="True">
+            <Border x:Name="ItemFill" Margin="1" Background="{TemplateBinding Background}" SnapsToDevicePixels="True"/>
+            <Border x:Name="ItemBorder" Background="Transparent" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" Padding="5,0,8,0" SnapsToDevicePixels="True">
+              <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+            </Border>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+              <Setter TargetName="ItemFill" Property="Background" Value="{DynamicResource Brush.ToolBar.Button.HoverBackground}"/>
+              <Setter TargetName="ItemBorder" Property="BorderBrush" Value="{DynamicResource Brush.ToolBar.Button.HoverBorder}"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+              <Setter TargetName="ItemFill" Property="Background" Value="{DynamicResource Brush.ToolBar.Button.PressedBackground}"/>
+              <Setter TargetName="ItemBorder" Property="BorderBrush" Value="{DynamicResource Brush.ToolBar.Button.PressedBorder}"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False">
+              <Setter Property="Opacity" Value="0.42"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <!-- 参考底图下拉菜单：右侧独立 24x22 灯泡显隐按钮样式 -->
+  <Style x:Key="CadRefXrefBulbButtonStyle" TargetType="Button">
+    <Setter Property="Width" Value="24"/>
+    <Setter Property="Height" Value="22"/>
+    <Setter Property="Background" Value="Transparent"/>
+    <Setter Property="BorderBrush" Value="Transparent"/>
+    <Setter Property="BorderThickness" Value="1"/>
+    <Setter Property="Cursor" Value="Hand"/>
+    <Setter Property="SnapsToDevicePixels" Value="True"/>
+    <Setter Property="UseLayoutRounding" Value="True"/>
+    <Setter Property="ToolTipService.InitialShowDelay" Value="180"/>
+    <Setter Property="ToolTipService.ShowDuration" Value="15000"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Grid SnapsToDevicePixels="True" UseLayoutRounding="True">
+            <Border x:Name="BulbFill" Margin="1" Background="{TemplateBinding Background}" SnapsToDevicePixels="True"/>
+            <Border x:Name="BulbBorder" Background="Transparent" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" SnapsToDevicePixels="True">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+              <Setter TargetName="BulbFill" Property="Background" Value="{DynamicResource Brush.ToolBar.Button.HoverBackground}"/>
+              <Setter TargetName="BulbBorder" Property="BorderBrush" Value="{DynamicResource Brush.ToolBar.Button.HoverBorder}"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+              <Setter TargetName="BulbFill" Property="Background" Value="{DynamicResource Brush.ToolBar.Button.PressedBackground}"/>
+              <Setter TargetName="BulbBorder" Property="BorderBrush" Value="{DynamicResource Brush.ToolBar.Button.PressedBorder}"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
   <!-- ==================== AutoCAD 2019 工具栏双线蚀刻分隔线样式 (adui23.dll CAdUiToolBar 1px暗线 + 1px亮线) ==================== -->
   <Style x:Key="CadToolbarSeparatorStyle" TargetType="Border">
     <Setter Property="Width" Value="2"/>

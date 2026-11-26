@@ -14,6 +14,16 @@ using Database = Autodesk.AutoCAD.DatabaseServices.Database;
 namespace process_pipeline.Core.Maintenance
 {
     /// <summary>
+    /// 单套外部参照参考底图（上版数据或勘测管）的挂载与显示二元状态快照（Stage 11 Commit 11.3）。
+    /// </summary>
+    public class SingleReferenceXrefState
+    {
+        public string XrefBlockName { get; set; } = string.Empty;
+        public bool IsAttached { get; set; }
+        public bool IsVisible { get; set; }
+    }
+
+    /// <summary>
     /// 已挂载外部参照的状态摘要记录。
     /// </summary>
     public class ManagedXrefInfo
@@ -495,6 +505,61 @@ namespace process_pipeline.Core.Maintenance
                     }
                 }
             }
+        }
+
+        /// <summary>
+        /// 查询单套参考底图（REF_上版数据 或 REF_勘测数据）的独立挂载与图层可见状态（Stage 11 Commit 11.3）。
+        /// </summary>
+        public SingleReferenceXrefState GetSingleReferenceXrefState(Database hostDb, string xrefBlockName)
+        {
+            string targetName = string.IsNullOrWhiteSpace(xrefBlockName) ? DefaultPreviousXrefName : xrefBlockName.Trim();
+            var summary = GetReferenceXrefVisibilitySummary(hostDb, new[] { targetName });
+            return new SingleReferenceXrefState
+            {
+                XrefBlockName = targetName,
+                IsAttached = summary.AttachedCount > 0,
+                IsVisible = summary.VisibleCount > 0
+            };
+        }
+
+        /// <summary>
+        /// 按需单独挂载或刷新单套参考底图（仅挂载上版数据或仅挂载勘测管，绝不连带另一套，Stage 11 Commit 11.3）。
+        /// </summary>
+        public ManagedXrefInfo AttachSingleReferenceXref(
+            Database hostDb,
+            PipeDatasetContext datasetContext,
+            bool isPreviousData,
+            bool forceVisible = true)
+        {
+            var list = EnsureDataSourceOverlayXrefs(
+                hostDb,
+                datasetContext,
+                includePrevious: isPreviousData,
+                includeSurvey: !isPreviousData,
+                forceVisible: forceVisible);
+            return list.FirstOrDefault();
+        }
+
+        /// <summary>
+        /// 单独切换某一套已挂载参考底图的图层显示/隐藏（保持外部参照挂载状态不变，与 CAD 原生 LAYER 面板同源同步，Stage 11 Commit 11.3）。
+        /// </summary>
+        public int SetSingleReferenceXrefVisibility(Database hostDb, string xrefBlockName, bool visible)
+        {
+            if (hostDb == null || string.IsNullOrWhiteSpace(xrefBlockName))
+                return 0;
+
+            return SetReferenceXrefsVisibility(hostDb, visible, new[] { xrefBlockName.Trim() });
+        }
+
+        /// <summary>
+        /// 单独拆离（Detach）某一套已挂载参考底图及其 REF_*| 依赖图层，不影响另一套参照（Stage 11 Commit 11.3）。
+        /// </summary>
+        public int DetachSingleReferenceXref(Database hostDb, string xrefBlockName)
+        {
+            if (hostDb == null || string.IsNullOrWhiteSpace(xrefBlockName))
+                return 0;
+
+            return DetachReferenceXrefs(hostDb, new[] { xrefBlockName.Trim() });
         }
 
         /// <summary>
