@@ -1499,6 +1499,184 @@ namespace Cad.Plugin
                                             rowMenuCleanWhenNoRowSelected,
                                             "[参考底图分项下拉与行右键瘦身] 左勾独立加载/卸载、右灯独立显隐且与LAYER联动、底部一键全部卸载及行右键去除全局项全部闭环");
                                     }
+
+                                    // =========================================================================
+                                    // Stage 11 Commit 11.4 专项验证：单选问题行图面句柄瞬态标签全量展示、重合错行与多选隐藏
+                                    // =========================================================================
+                                    Logger.Info("--- 验证 [Commit 11.4]：单选句柄瞬态标签全量展示、重合锚点自动错行与多选隐藏 ---");
+                                    {
+                                        using (var badgeDb = new Database(true, true))
+                                        {
+                                            string hMainA = CreatePlanPolyline(badgeDb, 0, 0, 100, 0, "3-污水管-2025新建", layerColorAci: 1);
+                                            ObjectId oidMainA = CadMaintenanceExecutor.TryResolveObjectIdByHandle(badgeDb, hMainA);
+
+                                            string hPipe2 = CreatePlanPolyline(badgeDb, 0, 200, 100, 200, "3-污水管-现状", layerColorAci: 5);
+                                            ObjectId oidPipe2 = CadMaintenanceExecutor.TryResolveObjectIdByHandle(badgeDb, hPipe2);
+
+                                            // 构造 12 个关联文字标注（验证单选时不设句柄数量上限，1+12=13 个标签全部渲染）
+                                            var labelIds = new List<ObjectId>();
+                                            var labelHandles = new List<string>();
+                                            Database prevBadgeW = HostApplicationServices.WorkingDatabase;
+                                            try
+                                            {
+                                                HostApplicationServices.WorkingDatabase = badgeDb;
+                                                using (Transaction trLbl = badgeDb.TransactionManager.StartTransaction())
+                                                {
+                                                    LayerTable ltLbl = (LayerTable)trLbl.GetObject(badgeDb.LayerTableId, OpenMode.ForRead);
+                                                    ObjectId lblLayerId = ltLbl["0"];
+                                                    BlockTable btLbl = (BlockTable)trLbl.GetObject(badgeDb.BlockTableId, OpenMode.ForRead);
+                                                    BlockTableRecord msLbl = (BlockTableRecord)trLbl.GetObject(btLbl[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+                                                    for (int k = 0; k < 12; k++)
+                                                    {
+                                                        var txt = new DBText();
+                                                        txt.SetDatabaseDefaults(badgeDb);
+                                                        txt.Position = new Point3d(k * 20.0, 204.0, 0);
+                                                        txt.Height = 2.0;
+                                                        txt.TextString = k % 2 == 0 ? "DN500" : "DN600";
+                                                        txt.LayerId = lblLayerId;
+                                                        ObjectId tid = msLbl.AppendEntity(txt);
+                                                        trLbl.AddNewlyCreatedDBObject(txt, true);
+                                                        labelIds.Add(tid);
+                                                        labelHandles.Add(tid.Handle.ToString());
+                                                    }
+                                                    trLbl.Commit();
+                                                }
+                                            }
+                                            finally
+                                            {
+                                                if (prevBadgeW != null) HostApplicationServices.WorkingDatabase = prevBadgeW;
+                                            }
+
+                                            // 1. 单选业务规则核查（CHKRULE）行：A、B、C 中点重合于 (50,0) -> 验证三色标签均输出且竖向槽位自动错开 (0,1,2)
+                                            var gf = NetTopologySuite.Geometries.GeometryFactory.Default;
+                                            var coincidentLine = gf.CreateLineString(new[]
+                                            {
+                                                new NetTopologySuite.Geometries.Coordinate(0, 0),
+                                                new NetTopologySuite.Geometries.Coordinate(100, 0)
+                                            });
+                                            var farLineC2 = gf.CreateLineString(new[]
+                                            {
+                                                new NetTopologySuite.Geometries.Coordinate(100, 0),
+                                                new NetTopologySuite.Geometries.Coordinate(180, 0)
+                                            });
+
+                                            var featB = new PipeFeature
+                                            {
+                                                Role = PipeSourceRole.PreviousB,
+                                                Handle = "1B31",
+                                                AttributeBlockHandle = "4EA",
+                                                Diameter = DiameterNormalizer.Normalize("1000", "0")
+                                            };
+                                            var featC1 = new PipeFeature
+                                            {
+                                                Role = PipeSourceRole.SurveyC,
+                                                Handle = "1F80,3378",
+                                                Diameter = DiameterNormalizer.Normalize("600", "0")
+                                            };
+                                            var featC2 = new PipeFeature
+                                            {
+                                                Role = PipeSourceRole.SurveyC,
+                                                Handle = "3420,33AE",
+                                                Diameter = DiameterNormalizer.Normalize("500", "0")
+                                            };
+
+                                            var maintPayload = new MaintenanceIssuePayload
+                                            {
+                                                MatchContext = new RouteMatchContext
+                                                {
+                                                    PlanA = new PipeFeature { Role = PipeSourceRole.PlanA, Handle = hMainA },
+                                                    MatchModeB = MatchConfirmationMode.AutoSingleCandidate,
+                                                    MatchedB = featB,
+                                                    CandidatesB = new List<PipeFeature> { featB },
+                                                    MatchModeC = MatchConfirmationMode.AmbiguousMultipleCandidates,
+                                                    CandidatesC = new List<PipeFeature> { featC1, featC2 }
+                                                }
+                                            };
+                                            maintPayload.VisualGeometriesB["1B31"] = new CandidateVisualGeometry
+                                            {
+                                                Handle = "1B31",
+                                                Role = PipeSourceRole.PreviousB,
+                                                CurveGeometry = coincidentLine,
+                                                AttachmentMinPoint = new Point3d(48, -18, 0),
+                                                AttachmentMaxPoint = new Point3d(52, -14, 0)
+                                            };
+                                            maintPayload.VisualGeometriesC["1F80,3378"] = new CandidateVisualGeometry
+                                            {
+                                                Handle = "1F80,3378",
+                                                Role = PipeSourceRole.SurveyC,
+                                                CurveGeometry = coincidentLine
+                                            };
+                                            maintPayload.VisualGeometriesC["3420,33AE"] = new CandidateVisualGeometry
+                                            {
+                                                Handle = "3420,33AE",
+                                                Role = PipeSourceRole.SurveyC,
+                                                CurveGeometry = farLineC2
+                                            };
+
+                                            var maintIssue = new CheckIssueItem
+                                            {
+                                                IssueId = $"MaintainPipe:{hMainA}:0",
+                                                RuleId = "MaintainPipe",
+                                                TargetObjectId = oidMainA,
+                                                TargetHandle = hMainA,
+                                                RulePayload = maintPayload
+                                            };
+
+                                            process_pipeline.Utils.GraphicManager.DrawIssueHighlights(badgeDb, new[] { maintIssue });
+                                            var maintBadges = process_pipeline.Utils.GraphicManager.ActiveTransientBadges.ToList();
+                                            var badgeA = maintBadges.FirstOrDefault(b => b.LabelText == $"A[{hMainA}]");
+                                            var badgeB = maintBadges.FirstOrDefault(b => b.LabelText == "B[1B31] DN1000");
+                                            var badgeBAtt = maintBadges.FirstOrDefault(b => b.LabelText == "ws[4EA]");
+                                            var badgeC1 = maintBadges.FirstOrDefault(b => b.LabelText == "C[1F80,3378] DN600");
+                                            var badgeC2 = maintBadges.FirstOrDefault(b => b.LabelText == "C[3420,33AE] DN500");
+
+                                            bool singleMaintBadgesOk =
+                                                badgeA != null && badgeA.BorderColorIndex == 6 &&
+                                                badgeB != null && badgeB.BorderColorIndex == 4 &&
+                                                badgeBAtt != null && badgeBAtt.BorderColorIndex == 4 &&
+                                                badgeC1 != null && badgeC1.BorderColorIndex == 2 &&
+                                                badgeC2 != null && badgeC2.BorderColorIndex == 2 &&
+                                                badgeA.VerticalSlotOffset == 0 &&
+                                                badgeB.VerticalSlotOffset == 1 &&
+                                                badgeC1.VerticalSlotOffset == 2 &&
+                                                badgeC2.VerticalSlotOffset == 0;
+
+                                            // 2. 单选多关联图元（1 管 + 12 文字标注 = 13 个句柄）：验证无数量上限全部渲染
+                                            var multiLabelIssue = new CheckIssueItem
+                                            {
+                                                IssueId = $"MatchGroup:{hPipe2}:0",
+                                                RuleId = "MatchGroup",
+                                                TargetObjectId = oidPipe2,
+                                                TargetHandle = hPipe2,
+                                                RelatedObjectIds = labelIds
+                                            };
+
+                                            process_pipeline.Utils.GraphicManager.DrawIssueHighlights(badgeDb, new[] { multiLabelIssue });
+                                            var labelTexts = process_pipeline.Utils.GraphicManager.ActiveTransientLabelTexts;
+                                            bool singleAll13Rendered =
+                                                labelTexts.Count == 13 &&
+                                                labelTexts.Contains($"[{hPipe2}]") &&
+                                                labelHandles.All(h => labelTexts.Contains($"[{h}]"));
+
+                                            // 3. 多选（2 条问题行）：验证不渲染任何句柄文字标签，仅保留几何高亮
+                                            process_pipeline.Utils.GraphicManager.DrawIssueHighlights(badgeDb, new[] { maintIssue, multiLabelIssue });
+                                            bool multiSelectSkipsBadges =
+                                                process_pipeline.Utils.GraphicManager.ActiveTransientBadges.Count == 0 &&
+                                                process_pipeline.Utils.GraphicManager.ActiveTransientLabelTexts.Count == 0 &&
+                                                process_pipeline.Utils.GraphicManager.ActiveTransientCount > 0;
+
+                                            // 4. 清空瞬态高亮后计数归零
+                                            process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphics();
+                                            bool clearedCleanly =
+                                                process_pipeline.Utils.GraphicManager.ActiveTransientCount == 0 &&
+                                                process_pipeline.Utils.GraphicManager.ActiveTransientBadges.Count == 0;
+
+                                            AssertTrue(
+                                                singleMaintBadgesOk && singleAll13Rendered && multiSelectSkipsBadges && clearedCleanly,
+                                                "[单选句柄瞬态标签] 单选CHKRULE全量输出A/B/ws/C标签且重合自动错行(0/1/2)、单选13句柄全量无上限、多选隐藏标签且清空归零");
+                                        }
+                                    }
                                 }
                             }
                         }

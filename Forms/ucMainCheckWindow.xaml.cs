@@ -3889,6 +3889,16 @@ namespace process_pipeline.Forms
 
             if (validIds.Length == 0)
             {
+                var selectedIssuesFallback = targetRows
+                    .Select(r => r?.SourceIssue)
+                    .Where(i => i != null)
+                    .ToList();
+                if (selectedIssuesFallback.Count > 0)
+                {
+                    GraphicManager.DrawIssueHighlights(doc.Database, selectedIssuesFallback);
+                    try { doc.Editor.UpdateScreen(); } catch { }
+                }
+
                 var firstWithLoc = targetRows.FirstOrDefault(r =>
                     r?.SourceIssue != null &&
                     (Math.Abs(r.SourceIssue.Location.X) > 1e-3 || Math.Abs(r.SourceIssue.Location.Y) > 1e-3));
@@ -3912,7 +3922,9 @@ namespace process_pipeline.Forms
                     }
                 }
 
-                StatusText = $"管线 [{targetRows[0].Id}] 为示例数据或未关联当前图纸图元";
+                StatusText = firstWithLoc != null
+                    ? $"已高亮缺失/外部记录 [{firstWithLoc.Id}] ({firstWithLoc.LocationText})"
+                    : $"管线 [{targetRows[0].Id}] 为示例数据或未关联当前图纸图元";
                 return;
             }
 
