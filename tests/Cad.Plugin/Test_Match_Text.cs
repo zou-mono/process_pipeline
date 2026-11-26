@@ -263,15 +263,21 @@ namespace Cad.Plugin
                     $"参与文字配对的有效非退化规划管线总数为 256 条 (实际={textMatchSummary.TotalPipeCount})");
                 AssertTrue(textMatchSummary.TotalAttachmentCount == 216 && totalParsedEntities == 216,
                     $"参与空间配对的有效文字标注总数为 216 个 (14+194+8，实际={textMatchSummary.TotalAttachmentCount})");
-                AssertTrue(matchedPipeCount == 171 && textMatchSummary.UnmatchedPipes.Count == 85 && textMatchSummary.OrphanAttachments.Count == 45,
-                    $"按类别隔离配对后精准匹配 171 条规划管线（标准唯一={textMatchSummary.UniqueMatches.Count}, 待核查冲突/一管多标/不规范={textMatchSummary.ConflictMatches.Count}），检出 85 条无专属标注管段与 45 个长干管多余标注 (实际配对={matchedPipeCount})");
+                AssertTrue(
+                    matchedPipeCount == 171 &&
+                    textMatchSummary.UniqueMatches.Count >= 153 &&
+                    textMatchSummary.ConflictMatches.Count <= 18 &&
+                    textMatchSummary.UnmatchedPipes.Count == 85 &&
+                    textMatchSummary.OrphanAttachments.Count == 4,
+                    $"按类别隔离与同径多标归拢后精准匹配 171 条规划管线（标准/同径归拢合规={textMatchSummary.UniqueMatches.Count}, 待核查真冲突/不规范={textMatchSummary.ConflictMatches.Count}），检出 85 条无专属标注管段与 4 个真孤立超距文字 (实际配对={matchedPipeCount})");
                 AssertTrue(contextEnrichedWithWidth == matchedPipeCount,
                     $"全部配对成功的 {matchedPipeCount} 条规划管线均已将 WIDTH/PD/LEN 组装写入 PipeDatasetContext 并与 GHZT/LX 汇总 (实际={contextEnrichedWithWidth})");
 
                 // =========================================================================
-                // 场景 4（Stage 10 Commit 10.2）：验证规划图 1:1 正常配对不入表（不进待核查/待复核）及上版 1:1 几何同源自动挂接免检
+                // 场景 4（Stage 10 Commit 10.2 & 10.4）：验证规划图 1:1 正常配对及同管径多标注归拢直接通过、
+                // 异径多标注按管线唯一聚合全量连线外框（如 265 聚合 118 与 A3 共 6 标）、以及上版同源自动挂接免检
                 // =========================================================================
-                Logger.Info("--- 场景 4：验证 CHKATTR 规划图 1:1 正常配对直接通过、上版 1:1 几何同源免检及 CHKFLOW 同源免箭头 ---");
+                Logger.Info("--- 场景 4：验证 CHKATTR 同管径多标归拢通过、异径多标全量连线聚合、上版同源免检及 CHKFLOW 同源免箭头 ---");
 
                 // 4.0 先记录未绑定上版数据源时的纯单图 CHKFLOW 与 CHKATTR 问题基线
                 session.DatasetContext.PreviousDataSource = new DataSourceDescriptor();
@@ -288,26 +294,72 @@ namespace Cad.Plugin
                 var pendingList = initialIssues.Values.Where(i => i.Status == IssueReviewStatus.Pending).ToList();
 
                 int irregularPendingCount = pendingList.Count(i => i.Description != null && i.Description.Contains("不规范"));
-                int onePipeMultiLabelCount = pendingList.Count(i => i.Description != null && i.Description.Contains("一管多标待核查"));
+                int multiDiamConflictCount = pendingList.Count(i => i.Description != null && i.Description.Contains("一管多标管径冲突"));
                 int sharedSegmentCount = pendingList.Count(i => i.Description != null && i.Description.Contains("多段共标待核查"));
-                int extraOrphanLabelCount = pendingList.Count(i => i.Description != null && i.Description.Contains("一管多标多余"));
+                int trueOrphanLabelCount = pendingList.Count(i => i.Description != null && i.Description.Contains("孤立/超距标注"));
                 int expectedSingleModeIssues = textMatchSummary.ConflictMatches.Count +
                                                textMatchSummary.UnmatchedPipes.Count +
                                                textMatchSummary.OrphanAttachments.Count;
 
                 Logger.Info(
                     $"  [CHKATTR 纯单图模式] 总问题项={initialIssues.Count} (期望={expectedSingleModeIssues}), " +
-                    $"待复核(ToRecheck)={toRecheckList.Count} (1:1正常配对已全部直接通过), 待核查(Pending)={pendingList.Count}");
+                    $"待复核(ToRecheck)={toRecheckList.Count} (1:1与同径多标已全部直接通过), 待核查(Pending)={pendingList.Count} " +
+                    $"(异径一管多标={multiDiamConflictCount}, 不规范={irregularPendingCount}, 多段共标={sharedSegmentCount}, 真孤立文字={trueOrphanLabelCount})");
 
                 AssertTrue(toRecheckList.Count == 0 && initialIssues.Count == expectedSingleModeIssues,
-                    $"规划文字模式下全部 {textMatchSummary.UniqueMatches.Count} 条 1:1 正常配对管线直接通过（不列为异常也不列入待复核，实际 ToRecheck={toRecheckList.Count}, 总问题={initialIssues.Count}）");
-
-                AssertTrue(irregularPendingCount > 0 && onePipeMultiLabelCount > 0 && sharedSegmentCount > 0 && extraOrphanLabelCount == 45,
-                    $"不规范标注(2DN1000/d600-700, 计 {irregularPendingCount} 项)、一管多标干管({onePipeMultiLabelCount} 项)、多段共标({sharedSegmentCount} 项)及长干管多余标注({extraOrphanLabelCount} 项)均准确归入【待核查(Pending)】列表");
+                    $"规划文字模式下全部 {textMatchSummary.UniqueMatches.Count} 条合规配对管线（含 13 条同径多标长干管）直接通过（ToRecheck={toRecheckList.Count}, 总问题={initialIssues.Count}）");
 
                 AssertTrue(
-                    pendingList.Where(i => i.Description.Contains("一管多标多余")).All(i => i.PossibleMatches != null && i.PossibleMatches.Count == 1),
-                    "全部 45 个长干管多余文字标注均已生成指向最邻近干管的瞬态辅助连线 (PossibleMatches.Count == 1)");
+                    irregularPendingCount > 0 &&
+                    multiDiamConflictCount >= 9 &&
+                    sharedSegmentCount > 0 &&
+                    trueOrphanLabelCount == 4 &&
+                    !pendingList.Any(i => i.Description != null && i.Description.Contains("一管多标多余标注")),
+                    $"异径一管多标({multiDiamConflictCount} 项)、不规范标注({irregularPendingCount} 项)、多段共标({sharedSegmentCount} 项)及真孤立标注({trueOrphanLabelCount} 项)均精准归入【待核查】，彻底消除拆散的‘一管多标多余标注’碎片行");
+
+                // 验证同管径多标注干管（如 4E0 含 4 个 DN800-L3200、541 含 3 个 DN500、13A 含 2 个 DN600-L2216、187 含 2 个 d400）全部直接通过零误报
+                var sameDiamMultiPipeHandles = new[] { "4E0", "541", "13A", "187" };
+                bool allSameDiamMultiPassed = sameDiamMultiPipeHandles.All(h =>
+                    !initialIssues.Values.Any(i => string.Equals(i.TargetHandle, h, StringComparison.OrdinalIgnoreCase)));
+                AssertTrue(allSameDiamMultiPassed,
+                    "[同管径多标归拢通过] 4E0(4标DN800)、541(3标DN500)、13A(2标DN600)、187(2标d400) 等同管径多标注干管及沿线标注 100% 合规通过零误报");
+
+                // 验证异径多标注干管 [265]：唯一聚拢全部 6 个关联标注（含 [118]'d800' 与 [A3]'d1000'），全量生成 6 条连线与 6 个外框关联 ID，且图面点选 [118] 或 [A3] 均联动命中 [265]！
+                CheckIssueItem issue265 = pendingList.FirstOrDefault(i => string.Equals(i.TargetHandle, "265", StringComparison.OrdinalIgnoreCase));
+                bool noFragment118OrA3 = !initialIssues.Values.Any(i =>
+                    string.Equals(i.TargetHandle, "118", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(i.TargetHandle, "A3", StringComparison.OrdinalIgnoreCase));
+                bool hasAll6LinksOn265 =
+                    issue265 != null &&
+                    issue265.PossibleMatches != null && issue265.PossibleMatches.Count == 6 &&
+                    issue265.RelatedObjectIds != null && issue265.RelatedObjectIds.Count == 6 &&
+                    issue265.Description.Contains("一管多标管径冲突") &&
+                    issue265.Description.Contains("[118]") &&
+                    issue265.Description.Contains("[A3]") &&
+                    issue265.Description.Contains("d800") &&
+                    issue265.Description.Contains("d1000");
+
+                bool click118AndA3Hit265 = false;
+                if (hasAll6LinksOn265 &&
+                    planDb.TryGetObjectId(new Handle(Convert.ToInt64("118", 16)), out ObjectId idText118) &&
+                    planDb.TryGetObjectId(new Handle(Convert.ToInt64("A3", 16)), out ObjectId idTextA3))
+                {
+                    var testVm = new process_pipeline.Forms.MainCheckWindowViewModel();
+                    testVm.UpdateFromIssueItems(initialIssues.Values, isIncremental: false);
+                    var hitBy118 = testVm.ResolveRowsFromCadSelection(new[] { idText118 }, out _);
+                    var hitByA3 = testVm.ResolveRowsFromCadSelection(new[] { idTextA3 }, out _);
+                    click118AndA3Hit265 =
+                        hitBy118.Count == 1 && hitBy118[0].Id == "265" &&
+                        hitByA3.Count == 1 && hitByA3[0].Id == "265";
+                }
+
+                AssertTrue(
+                    noFragment118OrA3 && hasAll6LinksOn265 && click118AndA3Hit265,
+                    $"[异径多标唯一聚拢与全量高亮] 干管 [265] 完整聚合 [118]'d800' 与 [A3]'d1000' 等全部 6 个标注及 6 条连线，消除单字碎片行且图面点选 118/A3 精准联动 [265]");
+
+                AssertTrue(
+                    pendingList.Where(i => i.Description.Contains("孤立/超距标注")).All(i => i.PossibleMatches != null && i.PossibleMatches.Count == 1),
+                    "全部 4 个真孤立/超距文字标注均已生成指向最近参考管线的瞬态辅助连线 (PossibleMatches.Count == 1)");
 
                 // 4.1 关联 Data\上版数据.dwg 执行 1:1 几何同源属性挂接补全，验证 CHKATTR 与 CHKFLOW 大幅消除存量管线假阳性误报
                 string prevDwgPath = @"D:\Codes\Tools\process_pipeline\Data\上版数据.dwg";

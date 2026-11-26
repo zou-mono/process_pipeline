@@ -181,6 +181,12 @@ namespace process_pipeline.Geometry
         public double ParallelAngleToleranceDegrees { get; set; } = 30.0;
 
         /// <summary>
+        /// 在规划图文字标注模式下，当同一根管线沿线匹配到多个文字标注且所有标注管径一致、格式规范时，
+        /// 是否自动归拢视为合规通过，并将管径不一致的多标注聚拢为单条管线冲突记录（默认 false：属性块模式严格 1:1）。
+        /// </summary>
+        public bool ConsolidateSameDiameterMultiLabels { get; set; } = false;
+
+        /// <summary>
         /// 是否优先读取 CAD 原生 GroupDictionary 中的既有配对关系（默认 true）。
         /// </summary>
         public bool UseExistingCadGroups { get; set; } = true;
@@ -618,6 +624,7 @@ namespace process_pipeline.Geometry
                 LengthMatchTolerance = baseOpts.LengthMatchTolerance,
                 CheckParallelAngle = true,
                 ParallelAngleToleranceDegrees = baseOpts.ParallelAngleToleranceDegrees > 0 ? baseOpts.ParallelAngleToleranceDegrees : 35.0,
+                ConsolidateSameDiameterMultiLabels = true,
                 UseExistingCadGroups = baseOpts.UseExistingCadGroups,
                 UseXDataLinks = baseOpts.UseXDataLinks,
                 LengthAttributeAliases = baseOpts.LengthAttributeAliases,
@@ -945,6 +952,22 @@ namespace process_pipeline.Geometry
 
             // 4. 第三级：对剩余未绑定管线与文字标注执行空间邻近 + 平行角配对
             var remainingPipes = pipesById.Values.Where(p => !matchedPipeIds.Contains(p.PipeId)).ToList();
+
+            // 若部分管线已在前两级（Group / XData）完成 1:1 绑定，先吸收其沿线同管径、无不规范格式的重复文字标注，
+            // 防止已成组长干管沿线的第 2~N 个同径标注误抢其他管线或被误报为孤立标注
+            if (textMatchOpts.ConsolidateSameDiameterMultiLabels &&
+                matchedPipeIds.Count > 0 &&
+                attachmentsById.Count > matchedAttachmentIds.Count)
+            {
+                AbsorbPreMatchedPipeRepeatLabels(
+                    pipesById.Values,
+                    attachmentsById.Values,
+                    matchedPipeIds,
+                    matchedAttachmentIds,
+                    textMatchOpts,
+                    summary);
+            }
+
             var remainingAttachments = attachmentsById.Values.Where(a => !matchedAttachmentIds.Contains(a.AttachmentId)).ToList();
 
             if (remainingPipes.Count > 0 || remainingAttachments.Count > 0)
@@ -1030,7 +1053,15 @@ namespace process_pipeline.Geometry
                         };
                     }
 
-                    var attrs = item.MatchedAttachment.Attributes;
+                    Dictionary<string, object> attrs = null;
+                    if (!string.IsNullOrWhiteSpace(item.Pipe.Handle))
+                    {
+                        summary.MatchedAttributesByPipeHandle.TryGetValue(item.Pipe.Handle, out attrs);
+                    }
+                    if (attrs == null)
+                    {
+                        attrs = item.MatchedAttachment.Attributes;
+                    }
                     if (attrs != null)
                     {
                         if (attrs.TryGetValue("WIDTH", out object wObj) && wObj != null &&
@@ -1256,6 +1287,7 @@ namespace process_pipeline.Geometry
 
             var assignedPipes = new Dictionary<string, CandidatePair>(StringComparer.OrdinalIgnoreCase);
             var assignedAttachments = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var claimedMultiLabelAttachments = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (CandidatePair cand in allCandidates)
             {
@@ -1268,7 +1300,7 @@ namespace process_pipeline.Geometry
                 assignedAttachments.Add(cand.Attachment.Handle);
             }
 
-            // 生成每条管线的配对结果并检测是否存在空间歧义、一管多标或不规范文字标注
+            // 生成每条管线的配对结果并检测是否存在空间歧义、一管多标管径冲突或不规范文字标注
             foreach (SpatialPipeTarget pipe in pipes)
             {
                 progress?.Step();
@@ -1303,7 +1335,7 @@ namespace process_pipeline.Geometry
                         }
                     }
 
-                    // 2. 检测“一管多标”（单条长干管旁存在多个未被其他管线认领、且以当前管线为最邻近目标的文字标注）
+                    // 2. 检测“一管多标”（单条长干管旁存在多个未被其他管线认领、且以当前管线为最邻近目标的附属要素）
                     var extraLabelsOnSamePipe = new List<CandidatePair>();
                     foreach (CandidatePair cand in pipeCands)
                     {
@@ -1323,47 +1355,80 @@ namespace process_pipeline.Geometry
                         }
                     }
 
-                    bool hasOnePipeMultiLabel = extraLabelsOnSamePipe.Count > 0;
+                    var ownedCands = new List<CandidatePair>(1 + extraLabelsOnSamePipe.Count) { best };
+                    ownedCands.AddRange(extraLabelsOnSamePipe);
 
                     // 3. 检测“不规范文字标注格式”（如并排多管 "2DN1000"、渐变范围管径 "d600-700"）
                     string irregularReason = null;
-                    if (best.Attachment.Attributes != null &&
-                        best.Attachment.Attributes.TryGetValue("IRREGULAR_LABEL", out object irregObj) &&
-                        irregObj != null &&
-                        !string.IsNullOrWhiteSpace(irregObj.ToString()))
+                    foreach (CandidatePair owned in ownedCands)
                     {
-                        irregularReason = irregObj.ToString();
-                    }
-                    else
-                    {
-                        foreach (CandidatePair extra in extraLabelsOnSamePipe)
+                        if (owned.Attachment.Attributes != null &&
+                            owned.Attachment.Attributes.TryGetValue("IRREGULAR_LABEL", out object irregObj) &&
+                            irregObj != null &&
+                            !string.IsNullOrWhiteSpace(irregObj.ToString()))
                         {
-                            if (extra.Attachment.Attributes != null &&
-                                extra.Attachment.Attributes.TryGetValue("IRREGULAR_LABEL", out object exIrreg) &&
-                                exIrreg != null &&
-                                !string.IsNullOrWhiteSpace(exIrreg.ToString()))
-                            {
-                                irregularReason = exIrreg.ToString();
-                                break;
-                            }
+                            irregularReason = irregObj.ToString();
+                            break;
                         }
                     }
 
                     bool hasIrregularLabel = !string.IsNullOrWhiteSpace(irregularReason);
+                    bool hasOnePipeMultiLabel = extraLabelsOnSamePipe.Count > 0;
+                    Dictionary<string, object> effectiveAttributes = best.Attachment.Attributes != null
+                        ? new Dictionary<string, object>(best.Attachment.Attributes, StringComparer.OrdinalIgnoreCase)
+                        : new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+
+                    if (options.ConsolidateSameDiameterMultiLabels && extraLabelsOnSamePipe.Count > 0)
+                    {
+                        // 规划文字模式下：属于当前管线的全部额外标注统一收拢归属当前管线，不再拆出独立的“一管多标多余标注”单字碎片行
+                        foreach (CandidatePair extra in extraLabelsOnSamePipe)
+                        {
+                            claimedMultiLabelAttachments.Add(extra.Attachment.Handle);
+                        }
+
+                        bool allOwnedSameDiameter = AreAllCandidatesSameSection(ownedCands);
+                        if (allOwnedSameDiameter && !hasIrregularLabel)
+                        {
+                            // 沿线多处重复标注但管径规格完全一致且格式规范 -> 归拢直接通过！
+                            hasOnePipeMultiLabel = false;
+                            MergeSupplementalTextAttributes(effectiveAttributes, extraLabelsOnSamePipe);
+
+                            if (hasSpatialAmbiguity && pipeCands.Count > 1)
+                            {
+                                CandidatePair second = pipeCands[1];
+                                bool secondIrregular = second.Attachment.Attributes != null &&
+                                                       second.Attachment.Attributes.ContainsKey("IRREGULAR_LABEL");
+                                if (!secondIrregular && AreAllCandidatesSameSection(new[] { best, second }))
+                                {
+                                    hasSpatialAmbiguity = false;
+                                }
+                            }
+                        }
+                    }
+                    else if (options.ConsolidateSameDiameterMultiLabels && hasSpatialAmbiguity && !hasIrregularLabel && pipeCands.Count > 1)
+                    {
+                        CandidatePair second = pipeCands[1];
+                        bool secondIrregular = second.Attachment.Attributes != null &&
+                                               second.Attachment.Attributes.ContainsKey("IRREGULAR_LABEL");
+                        if (!secondIrregular && AreAllCandidatesSameSection(new[] { best, second }))
+                        {
+                            hasSpatialAmbiguity = false;
+                        }
+                    }
+
                     bool needsManualPendingReview = hasSpatialAmbiguity || hasOnePipeMultiLabel || hasIrregularLabel;
 
                     // 构建瞬态辅助连线集合：
-                    // - 若属于常规 1:1 唯一匹配（ToRecheck 待复核），仅绘制当前管线与唯一配对要素的 1 条连线，避免邻近已配对标注干扰视线；
-                    // - 若属于一管多标或空间歧义（Pending 待核查），绘制当前管线到全部关联/竞争标注的多条连线。
+                    // - 若属于常规 1:1 唯一匹配或同管径多标注归拢通过，仅保留最优配对连线；
+                    // - 若属于一管多标冲突或含不规范格式的多标注，完整纳入当前管线关联的全部标注（不截断），确保所有关联标注外框与连线完整呈现。
                     List<CandidatePair> displayCands;
-                    if (hasOnePipeMultiLabel)
+                    if (ownedCands.Count > 1 && (hasOnePipeMultiLabel || hasIrregularLabel))
                     {
-                        displayCands = new List<CandidatePair> { best };
-                        displayCands.AddRange(extraLabelsOnSamePipe);
+                        displayCands = ownedCands;
                     }
                     else if (hasSpatialAmbiguity)
                     {
-                        displayCands = pipeCands.Take(5).ToList();
+                        displayCands = pipeCands.Take(8).ToList();
                     }
                     else
                     {
@@ -1371,7 +1436,6 @@ namespace process_pipeline.Geometry
                     }
 
                     var possibleMatches = displayCands
-                        .Take(8)
                         .Select(c => new MatchItem(
                             c.Attachment.AttachmentId,
                             c.Attachment.Position,
@@ -1388,7 +1452,24 @@ namespace process_pipeline.Geometry
                         summary.CurveProximityMatchedCount++;
 
                     string description;
-                    if (hasIrregularLabel && hasOnePipeMultiLabel)
+                    if (options.ConsolidateSameDiameterMultiLabels && ownedCands.Count > 1 && (hasOnePipeMultiLabel || hasIrregularLabel))
+                    {
+                        string groupedSpecs = FormatGroupedMultiLabelSpecs(ownedCands);
+                        bool sameSection = AreAllCandidatesSameSection(ownedCands);
+                        if (!sameSection && hasIrregularLabel)
+                        {
+                            description = $"一管多标管径冲突且含不规范标注：管线 [{pipe.Handle}] (L={pipe.Length:F1}m) 沿线关联 {ownedCands.Count} 个标注（{groupedSpecs}），且含{irregularReason}";
+                        }
+                        else if (!sameSection)
+                        {
+                            description = $"一管多标管径冲突：管线 [{pipe.Handle}] (L={pipe.Length:F1}m) 沿线关联 {ownedCands.Count} 个标注且管径不一致（{groupedSpecs}）";
+                        }
+                        else
+                        {
+                            description = $"不规范文字标注待核查：管线 [{pipe.Handle}] (L={pipe.Length:F1}m) 沿线关联 {ownedCands.Count} 个标注（{groupedSpecs}），含{irregularReason}";
+                        }
+                    }
+                    else if (hasIrregularLabel && hasOnePipeMultiLabel)
                     {
                         string allLabels = string.Join("、", displayCands.Select(c => $"[{c.Attachment.Handle}]'{c.Attachment.BlockNameOrText}'"));
                         description = $"不规范标注且一管多标待核查：管线 [{pipe.Handle}] 沿线存在 {displayCands.Count} 个标注（{allLabels}），且含{irregularReason}，已暂取 [{best.Attachment.Handle}]（距曲线={best.DistanceToCurve:F2}m）";
@@ -1436,15 +1517,14 @@ namespace process_pipeline.Geometry
                         summary.ConflictMatches.Add(matchItem);
                         if (!pipe.PipeId.IsNull)
                             summary.MatchByPipeId[pipe.PipeId] = matchItem;
-                        if (!string.IsNullOrWhiteSpace(pipe.Handle) && best.Attachment.Attributes != null)
+                        if (!string.IsNullOrWhiteSpace(pipe.Handle) && effectiveAttributes.Count > 0)
                         {
-                            summary.MatchedAttributesByPipeHandle[pipe.Handle] =
-                                new Dictionary<string, object>(best.Attachment.Attributes, StringComparer.OrdinalIgnoreCase);
+                            summary.MatchedAttributesByPipeHandle[pipe.Handle] = effectiveAttributes;
                         }
                     }
                     else
                     {
-                        RegisterUniqueMatch(summary, matchItem);
+                        RegisterUniqueMatch(summary, matchItem, effectiveAttributes);
                     }
                 }
                 else
@@ -1501,10 +1581,10 @@ namespace process_pipeline.Geometry
                 }
             }
 
-            // 收集未被任何管线 1:1 认领的多余/孤立附属要素（如长干管沿线的第 2~N 个重复标注或含不规范格式的标注）
+            // 收集未被任何管线认领的孤立附属要素（在规划文字模式下已归属同管线的多标注不在此重复拆行，仅保留真正未配对任何管线的孤立标注）
             foreach (SpatialAttachmentItem att in attachments)
             {
-                if (!assignedAttachments.Contains(att.Handle))
+                if (!assignedAttachments.Contains(att.Handle) && !claimedMultiLabelAttachments.Contains(att.Handle))
                 {
                     string irregTag = string.Empty;
                     if (att.Attributes != null &&
@@ -1585,6 +1665,10 @@ namespace process_pipeline.Geometry
                             distHint = $"（最近管线 [{fallbackPipe.Handle}] 距曲线={minFallbackDist:F2}m, 平行角差={angDiff:F1}°）";
                         }
 
+                        string orphanPrefix = options.ConsolidateSameDiameterMultiLabels
+                            ? $"孤立/超距标注待核查{irregTag}：文字标注 [{att.Handle}] '{att.BlockNameOrText}' (图层: {att.LayerName}) 在常规半径与平行角容差内未配对管线{distHint}"
+                            : $"一管多标多余/超距标注待核查{irregTag}：属性要素 [{att.Handle}] '{att.BlockNameOrText}' (图层: {att.LayerName}) 在常规半径内未配对管线{distHint}";
+
                         summary.OrphanAttachments.Add(new PipeAttachmentMatchItem
                         {
                             Status = SpatialMatchStatus.OrphanAttachment,
@@ -1594,14 +1678,230 @@ namespace process_pipeline.Geometry
                             DistanceToCurve = minFallbackDist,
                             ClosestPointOnPipe = fallbackClosestPt,
                             PossibleMatches = fallbackMatches,
-                            Description = $"一管多标多余/超距标注待核查{irregTag}：属性要素 [{att.Handle}] '{att.BlockNameOrText}' (图层: {att.LayerName}) 在常规半径内未配对管线{distHint}"
+                            Description = orphanPrefix
                         });
                     }
                 }
             }
         }
 
-        private static void RegisterUniqueMatch(PipeSpatialMatchSummary summary, PipeAttachmentMatchItem matchItem)
+        private void AbsorbPreMatchedPipeRepeatLabels(
+            IEnumerable<SpatialPipeTarget> allPipes,
+            IEnumerable<SpatialAttachmentItem> allAttachments,
+            HashSet<ObjectId> matchedPipeIds,
+            HashSet<ObjectId> matchedAttachmentIds,
+            PipeSpatialMatchOptions options,
+            PipeSpatialMatchSummary summary)
+        {
+            var pipeList = allPipes?.Where(p => p?.Geometry != null).ToList() ?? new List<SpatialPipeTarget>();
+            if (pipeList.Count == 0)
+                return;
+
+            var tree = new STRtree<SpatialPipeTarget>();
+            foreach (SpatialPipeTarget p in pipeList)
+            {
+                if (p.Envelope == null) continue;
+                var env = new Envelope(p.Envelope);
+                env.ExpandBy(options.MaxCurveDistance + 1.0);
+                tree.Insert(env, p);
+            }
+            tree.Build();
+
+            foreach (SpatialAttachmentItem att in allAttachments)
+            {
+                if (att == null || matchedAttachmentIds.Contains(att.AttachmentId))
+                    continue;
+                if (att.Attributes != null && att.Attributes.ContainsKey("IRREGULAR_LABEL"))
+                    continue;
+
+                var ptEnv = new Envelope(att.Position.X, att.Position.X, att.Position.Y, att.Position.Y);
+                IList<SpatialPipeTarget> nearPipes = tree.Query(ptEnv);
+                if (nearPipes == null || nearPipes.Count == 0)
+                    continue;
+
+                SpatialPipeTarget bestPipe = null;
+                double bestScore = double.MaxValue;
+                foreach (SpatialPipeTarget p in nearPipes)
+                {
+                    double distCurve = ComputePointToLineStringDistance(att.Position, p.Geometry, out _, out double segAng);
+                    if (distCurve > options.MaxCurveDistance)
+                        continue;
+
+                    double angDiff = 0.0;
+                    if (options.CheckParallelAngle && att.RotationDegrees.HasValue)
+                    {
+                        angDiff = ComputeParallelAngleDifference(att.RotationDegrees.Value, segAng);
+                        if (angDiff > options.ParallelAngleToleranceDegrees)
+                            continue;
+                    }
+
+                    double regimePenalty = 0.0;
+                    if (!string.IsNullOrWhiteSpace(p.LayerName) && !string.IsNullOrWhiteSpace(att.BlockNameOrText))
+                    {
+                        bool isPressure = p.LayerName.IndexOf("压力", StringComparison.OrdinalIgnoreCase) >= 0;
+                        bool isDn = att.BlockNameOrText.IndexOf("DN", StringComparison.OrdinalIgnoreCase) >= 0;
+                        if (isPressure != isDn)
+                            regimePenalty = 35.0;
+                    }
+
+                    double score = distCurve + angDiff * 0.02 + regimePenalty;
+                    if (score < bestScore)
+                    {
+                        bestScore = score;
+                        bestPipe = p;
+                    }
+                }
+
+                if (bestPipe != null &&
+                    matchedPipeIds.Contains(bestPipe.PipeId) &&
+                    summary.MatchByPipeId.TryGetValue(bestPipe.PipeId, out PipeAttachmentMatchItem preMatch) &&
+                    preMatch?.MatchedAttachment != null &&
+                    (preMatch.MatchedAttachment.Attributes == null || !preMatch.MatchedAttachment.Attributes.ContainsKey("IRREGULAR_LABEL")) &&
+                    TryGetAttachmentSectionMm(preMatch.MatchedAttachment.Attributes, out double w0, out double h0) &&
+                    TryGetAttachmentSectionMm(att.Attributes, out double w1, out double h1) &&
+                    Math.Abs(w0 - w1) <= 1.0 &&
+                    Math.Abs(h0 - h1) <= 1.0)
+                {
+                    matchedAttachmentIds.Add(att.AttachmentId);
+                    if (!string.IsNullOrWhiteSpace(bestPipe.Handle) &&
+                        summary.MatchedAttributesByPipeHandle.TryGetValue(bestPipe.Handle, out var targetDict))
+                    {
+                        MergeSingleAttachmentAttributes(targetDict, att.Attributes);
+                    }
+                }
+            }
+        }
+
+        private static bool AreAllCandidatesSameSection(IReadOnlyList<CandidatePair> pairs)
+        {
+            if (pairs == null || pairs.Count <= 1)
+                return true;
+
+            if (!TryGetAttachmentSectionMm(pairs[0]?.Attachment?.Attributes, out double w0, out double h0))
+                return false;
+
+            for (int i = 1; i < pairs.Count; i++)
+            {
+                if (!TryGetAttachmentSectionMm(pairs[i]?.Attachment?.Attributes, out double wi, out double hi))
+                    return false;
+                if (Math.Abs(wi - w0) > 1.0 || Math.Abs(hi - h0) > 1.0)
+                    return false;
+            }
+
+            return true;
+        }
+
+        private static bool TryGetAttachmentSectionMm(IDictionary<string, object> attrs, out double widthMm, out double heightMm)
+        {
+            widthMm = 0.0;
+            heightMm = 0.0;
+            if (attrs == null)
+                return false;
+
+            if (!attrs.TryGetValue("WIDTH", out object wObj) || wObj == null ||
+                !double.TryParse(wObj.ToString().Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out widthMm) ||
+                widthMm <= 0)
+            {
+                return false;
+            }
+
+            if (attrs.TryGetValue("HEITH", out object hObj) && hObj != null)
+            {
+                double.TryParse(hObj.ToString().Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out heightMm);
+            }
+
+            return true;
+        }
+
+        private static void MergeSupplementalTextAttributes(
+            Dictionary<string, object> target,
+            IEnumerable<CandidatePair> extras)
+        {
+            if (target == null || extras == null)
+                return;
+
+            foreach (CandidatePair extra in extras)
+            {
+                MergeSingleAttachmentAttributes(target, extra?.Attachment?.Attributes);
+            }
+        }
+
+        private static void MergeSingleAttachmentAttributes(
+            Dictionary<string, object> target,
+            IDictionary<string, object> source)
+        {
+            if (target == null || source == null)
+                return;
+
+            foreach (string key in new[] { "PD", "LEN" })
+            {
+                if (!target.ContainsKey(key) && source.TryGetValue(key, out object val) && val != null)
+                {
+                    target[key] = val;
+                }
+            }
+        }
+
+        private static string FormatGroupedMultiLabelSpecs(IReadOnlyList<CandidatePair> cands)
+        {
+            if (cands == null || cands.Count == 0)
+                return string.Empty;
+
+            var groupOrder = new List<string>();
+            var groupedItems = new Dictionary<string, List<CandidatePair>>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (CandidatePair c in cands)
+            {
+                string key;
+                if (TryGetAttachmentSectionMm(c.Attachment?.Attributes, out double w, out double h))
+                {
+                    bool hasIrreg = c.Attachment?.Attributes != null && c.Attachment.Attributes.ContainsKey("IRREGULAR_LABEL");
+                    key = hasIrreg
+                        ? $"IRREG:{c.Attachment.BlockNameOrText}"
+                        : (h > 1.0 ? $"BOX:{w:0}x{h:0}" : $"CIR:{w:0}");
+                }
+                else
+                {
+                    key = $"RAW:{c.Attachment?.BlockNameOrText}";
+                }
+
+                if (!groupedItems.TryGetValue(key, out var list))
+                {
+                    list = new List<CandidatePair>();
+                    groupedItems[key] = list;
+                    groupOrder.Add(key);
+                }
+                list.Add(c);
+            }
+
+            var groupStrings = new List<string>(groupOrder.Count);
+            foreach (string key in groupOrder)
+            {
+                var items = groupedItems[key];
+                var distinctTexts = items
+                    .Select(x => x.Attachment?.BlockNameOrText ?? string.Empty)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                if (distinctTexts.Count == 1 && !string.IsNullOrWhiteSpace(distinctTexts[0]))
+                {
+                    string handles = string.Join(",", items.Select(x => $"[{x.Attachment.Handle}]"));
+                    groupStrings.Add($"{distinctTexts[0]}: {handles}");
+                }
+                else
+                {
+                    string pairs = string.Join(",", items.Select(x => $"[{x.Attachment?.Handle}]'{x.Attachment?.BlockNameOrText}'"));
+                    groupStrings.Add(pairs);
+                }
+            }
+
+            return string.Join("；", groupStrings);
+        }
+
+        private static void RegisterUniqueMatch(
+            PipeSpatialMatchSummary summary,
+            PipeAttachmentMatchItem matchItem,
+            Dictionary<string, object> overrideAttributes = null)
         {
             summary.UniqueMatches.Add(matchItem);
             if (matchItem.Pipe != null)
@@ -1611,11 +1911,11 @@ namespace process_pipeline.Geometry
                     summary.MatchByPipeId[matchItem.Pipe.PipeId] = matchItem;
                 }
 
-                if (!string.IsNullOrWhiteSpace(matchItem.Pipe.Handle) &&
-                    matchItem.MatchedAttachment?.Attributes != null)
+                var attrsToStore = overrideAttributes ?? matchItem.MatchedAttachment?.Attributes;
+                if (!string.IsNullOrWhiteSpace(matchItem.Pipe.Handle) && attrsToStore != null)
                 {
                     summary.MatchedAttributesByPipeHandle[matchItem.Pipe.Handle] =
-                        new Dictionary<string, object>(matchItem.MatchedAttachment.Attributes, StringComparer.OrdinalIgnoreCase);
+                        new Dictionary<string, object>(attrsToStore, StringComparer.OrdinalIgnoreCase);
                 }
             }
         }

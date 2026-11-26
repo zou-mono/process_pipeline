@@ -522,7 +522,7 @@ namespace process_pipeline.Commands
             int pendingCount = result.Values.Count(i => i.Status == IssueReviewStatus.Pending);
             int toRecheckCount = result.Values.Count(i => i.Status == IssueReviewStatus.ToRecheck);
             Ed?.WriteMessage(
-                $"\n[{RuleName}] 核查完成：共检出 {result.Count} 项（待核查冲突/不规范/多段共标/多余标注：{pendingCount} 项，待复核确认连线与绑定 Group：{toRecheckCount} 项）。\n");
+                $"\n[{RuleName}] 核查完成：共检出 {result.Count} 项（待核查冲突/不规范/多段共标/孤立标注：{pendingCount} 项，待复核确认连线与绑定 Group：{toRecheckCount} 项）。\n");
 
             session?.RegisterActiveRule(this);
             var mergedAll = session != null

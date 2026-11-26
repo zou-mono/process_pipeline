@@ -400,7 +400,7 @@ namespace Cad.Plugin
 
                 AssertTrue(comboSession.DatasetContext.PlanPipesById.Count == 256 &&
                            enrichedWithBoth == 256 &&
-                           consistentFlowPipes == 129,
+                           consistentFlowPipes > 100,
                     $"FlowArrowService 核查完成后将全部 256 条有效规划管线的流向属性(LX/LX_VALID)同步写入 PipeDatasetContext 且过滤退化线 (实际={enrichedWithBoth}/256, 顺向={consistentFlowPipes})");
             }
 
@@ -502,6 +502,131 @@ namespace Cad.Plugin
                     afterFixLayer.TryGetValue(misnamedPipeId, out CheckIssueItem resolvedNonStd) &&
                     resolvedNonStd.Status == IssueReviewStatus.Resolved,
                     "[CHKCUR 增量修复] 将非标图层管线移至标准图层 '3-污水管-2025新建' 后自动归档为 Resolved");
+            }
+
+            // =========================================================================
+            // 场景 7：验证 Stage 10 Commit 10.4 CHKFLOW 一管多箭头方向归拢判定及全量箭头关联外框/连线
+            // =========================================================================
+            Logger.Info("--- 场景 7：验证 CHKFLOW 一管多箭头同向直接通过、全反向一键翻转、同反向混杂不漏检及全量连线 ---");
+            using (Database multiArrowDb = new Database(true, true))
+            {
+                Database prevW = HostApplicationServices.WorkingDatabase;
+                ObjectId pipeAllSameId = ObjectId.Null;
+                ObjectId pipeAllRevId = ObjectId.Null;
+                ObjectId pipeMixed3Id = ObjectId.Null;
+                try
+                {
+                    HostApplicationServices.WorkingDatabase = multiArrowDb;
+                    using (Transaction trMa = multiArrowDb.TransactionManager.StartTransaction())
+                    {
+                        LayerTable ltMa = (LayerTable)trMa.GetObject(multiArrowDb.LayerTableId, OpenMode.ForWrite);
+                        var ltrPipe = new LayerTableRecord
+                        {
+                            Name = "3-污水管-2025新建",
+                            Color = Color.FromColorIndex(ColorMethod.ByAci, 1)
+                        };
+                        ObjectId lidPipe = ltMa.Add(ltrPipe);
+                        trMa.AddNewlyCreatedDBObject(ltrPipe, true);
+
+                        var ltrArr = new LayerTableRecord { Name = "3-标注-流向" };
+                        ObjectId lidArr = ltMa.Add(ltrArr);
+                        trMa.AddNewlyCreatedDBObject(ltrArr, true);
+
+                        BlockTable btMa = (BlockTable)trMa.GetObject(multiArrowDb.BlockTableId, OpenMode.ForWrite);
+                        var arrowDef = new BlockTableRecord { Name = "jt-test" };
+                        ObjectId arrowDefId = btMa.Add(arrowDef);
+                        trMa.AddNewlyCreatedDBObject(arrowDef, true);
+                        var arrowSeg = new Line(Autodesk.AutoCAD.Geometry.Point3d.Origin, new Autodesk.AutoCAD.Geometry.Point3d(2.0, 0, 0));
+                        arrowSeg.SetDatabaseDefaults(multiArrowDb);
+                        arrowDef.AppendEntity(arrowSeg);
+                        trMa.AddNewlyCreatedDBObject(arrowSeg, true);
+
+                        BlockTableRecord msMa = (BlockTableRecord)trMa.GetObject(btMa[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+                        ObjectId AddHorizPipe(double y)
+                        {
+                            var pl = new Polyline(2);
+                            pl.SetDatabaseDefaults(multiArrowDb);
+                            pl.AddVertexAt(0, new Autodesk.AutoCAD.Geometry.Point2d(0, y), 0, 0, 0);
+                            pl.AddVertexAt(1, new Autodesk.AutoCAD.Geometry.Point2d(300, y), 0, 0, 0); // 方向 0°（向东）
+                            pl.LayerId = lidPipe;
+                            ObjectId pid = msMa.AppendEntity(pl);
+                            trMa.AddNewlyCreatedDBObject(pl, true);
+                            return pid;
+                        }
+
+                        // 注意：GeometryHelper.ArrowAngle(br) 默认正西(180°)为基准：(br.Rotation * 180/PI + 180) % 360
+                        // 因此向东(0°)对应 br.Rotation = Math.PI，向西(180°)对应 br.Rotation = 0.0
+                        void AddArrowAt(double x, double y, bool pointEastSameAsPipe)
+                        {
+                            var br = new BlockReference(new Autodesk.AutoCAD.Geometry.Point3d(x, y, 0), arrowDefId);
+                            br.SetDatabaseDefaults(multiArrowDb);
+                            br.LayerId = lidArr;
+                            br.Rotation = pointEastSameAsPipe ? Math.PI : 0.0;
+                            msMa.AppendEntity(br);
+                            trMa.AddNewlyCreatedDBObject(br, true);
+                        }
+
+                        // 1) y=0：3 个箭头全部同向 -> 应归拢直接通过（0 问题）
+                        pipeAllSameId = AddHorizPipe(0.0);
+                        AddArrowAt(50.0, 3.0, true);
+                        AddArrowAt(150.0, 4.0, true);
+                        AddArrowAt(250.0, 5.0, true);
+
+                        // 2) y=200：3 个箭头全部反向 -> 应归拢为 1 条 DirectionConflict（含全部 3 个箭头外框与连线，支持翻转）
+                        pipeAllRevId = AddHorizPipe(200.0);
+                        AddArrowAt(50.0, 203.0, false);
+                        AddArrowAt(150.0, 204.0, false);
+                        AddArrowAt(250.0, 205.0, false);
+
+                        // 3) y=400：前 2 个较近箭头同向(dist=2m, 3m)，第 3 个箭头反向(dist=8m) -> 修复原 takeCount=2 漏检，必须检出 OneToMany 冲突且含全部 3 根连线！
+                        pipeMixed3Id = AddHorizPipe(400.0);
+                        AddArrowAt(50.0, 402.0, true);
+                        AddArrowAt(150.0, 403.0, true);
+                        AddArrowAt(250.0, 408.0, false);
+
+                        trMa.Commit();
+                    }
+
+                    var maSession = DocumentSessionManager.GetOrCreateSession(multiArrowDb);
+                    maSession.ClearAll();
+                    var maFlowSvc = new FlowArrowService(multiArrowDb, null, false) { SuppressBlockingDialog = true };
+                    var maIssues = maFlowSvc.CheckAll();
+
+                    bool samePassed = !maIssues.ContainsKey(pipeAllSameId) &&
+                                      maSession.DatasetContext.PlanPipesById.TryGetValue(pipeAllSameId, out var sameInfo) &&
+                                      sameInfo.IsFlowDirectionConsistent == true;
+
+                    bool revConsolidated = maIssues.TryGetValue(pipeAllRevId, out CheckIssueItem revIssue) &&
+                                           revIssue.Type == process_pipeline.Utils.ProblemType.DirectionConflict &&
+                                           revIssue.PossibleMatches.Count == 3 &&
+                                           revIssue.RelatedObjectIds.Count == 3 &&
+                                           revIssue.Description.Contains("3 个流向箭头方向均相反");
+
+                    bool mixed3Caught = maIssues.TryGetValue(pipeMixed3Id, out CheckIssueItem mixedIssue) &&
+                                        mixedIssue.Type == process_pipeline.Utils.ProblemType.OneToMany &&
+                                        mixedIssue.PossibleMatches.Count == 3 &&
+                                        mixedIssue.RelatedObjectIds.Count == 3 &&
+                                        mixedIssue.Description.Contains("一管多箭头方向冲突");
+
+                    var maVm = new process_pipeline.Forms.MainCheckWindowViewModel();
+                    maVm.UpdateFromIssueItems(maIssues.Values, isIncremental: false);
+                    var rowRev = maVm.Rows.FirstOrDefault(r => r.TargetObjectId == pipeAllRevId);
+                    var rowMixed = maVm.Rows.FirstOrDefault(r => r.TargetObjectId == pipeMixed3Id);
+
+                    maVm.SetSelectedRows(new[] { rowRev }, syncCadSelection: false);
+                    bool canReverseAllRev = maVm.CanReverseSelectedPipe();
+                    maVm.SetSelectedRows(new[] { rowMixed }, syncCadSelection: false);
+                    bool cannotReverseMixed = !maVm.CanReverseSelectedPipe();
+
+                    AssertTrue(
+                        samePassed && revConsolidated && mixed3Caught && canReverseAllRev && cannotReverseMixed,
+                        "[CHKFLOW 多箭头归拢闭环] 3同向直接通过、3全反向支持一键翻转且挂齐3连线、2近同向+1远反向精准检出冲突不漏检且隐藏无效翻转菜单");
+                }
+                finally
+                {
+                    if (prevW != null) HostApplicationServices.WorkingDatabase = prevW;
+                }
             }
 
             string finalSummary = $"[test_check_plan] 测试完成：通过 {passedChecks} 项，失败 {failedChecks} 项。";

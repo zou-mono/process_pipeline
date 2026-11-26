@@ -501,83 +501,58 @@ namespace process_pipeline.Commands
             }
             else
             {
-                List<MatchItem> reverse_items = possibleMatches.Where(x => x.IsReverse).ToList() ?? new List<MatchItem>();
-                List<MatchItem> same_items = possibleMatches.Where(x => x.IsReverse == false).ToList() ?? new List<MatchItem>();
-                int reverseCount = reverse_items.Count;
-                int sameCount = possibleMatches.Count - reverseCount;
+                List<MatchItem> orderedMatches = possibleMatches.OrderBy(x => x.Dist).ToList();
+                List<MatchItem> reverseItems = orderedMatches.Where(x => x.IsReverse).ToList();
+                List<MatchItem> sameItems = orderedMatches.Where(x => !x.IsReverse).ToList();
+                int reverseCount = reverseItems.Count;
+                int sameCount = sameItems.Count;
 
-                // 如果既有同向又有反向 → 冲突问题
-                if (reverseCount > 0 && sameCount > 0)
+                // 情况 1：关联的 1 个或多个箭头方向全部与管线走向一致 -> 归拢直接通过
+                if (reverseCount == 0 && sameCount > 0)
                 {
-                    int takeCount = 2;
-                    var sortedList = possibleMatches.OrderBy(x => x.Dist).ToList();
-                    takeCount = Math.Min(takeCount, sortedList.Count);
-                    var topItems = sortedList.Take(takeCount).ToList();
-                    int _reverseCount = topItems.Count(x => x.IsReverse);       // 反向数量
-                    int _forwardCount = topItems.Count(x => !x.IsReverse);     // 同向数量
-
-                    if (_reverseCount > _forwardCount)
+                    if (problems.ContainsKey(pipeId))
                     {
-                        problems[pipeId] = new ProblemItem
-                        {
-                            PipeId = pipeId,
-                            Type = ProblemType.DirectionConflict,
-                            Level = ProblemLevel.Warning,
-                            IsFixed = false,
-                            Location = GeometryHelper.RepresentativePoint(pipe_ent),
-                            PossibleMatches = possibleMatches,
-                            Description = "管线和箭头方向不一致"
-                        };
-                        SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, closestArrow, flowAngleOpt, false, "流向与箭头反向");
-                    }
-                    else if (_reverseCount == _forwardCount)
-                    {
-                        problems[pipeId] = new ProblemItem
-                        {
-                            PipeId = pipeId,
-                            Type = ProblemType.OneToMany,
-                            Level = ProblemLevel.Error,
-                            IsFixed = false,
-                            Location = GeometryHelper.RepresentativePoint(pipe_ent),
-                            PossibleMatches = possibleMatches,
-                            Description = $"与管线关联的多个箭头方向冲突（同向 {sameCount} 个，反向 {reverseCount} 个）"
-                        };
-                        SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, closestArrow, flowAngleOpt, false, "多箭头方向冲突");
-                    }
-                    else { 
-                        if (problems.ContainsKey(pipeId)) 
-                        { 
-                            problems[pipeId].IsFixed = true;
-                        }
-                        SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, closestArrow, flowAngleOpt, true, "流向一致");
-                    }
-                }
-                else if (reverseCount == possibleMatches.Count && reverseCount > 0)
-                {
-                    if (closestArrow != null && minDist <= MaxBufferDistance)
-                    {
-                        if (closestArrow.IsReverse)
-                        {
-                            problems[pipeId] = new ProblemItem
-                            {
-                                PipeId = pipeId,
-                                Type = ProblemType.DirectionConflict,
-                                Level = ProblemLevel.Warning,
-                                IsFixed = false,
-                                Location = GeometryHelper.RepresentativePoint(pipe_ent),
-                                PossibleMatches = possibleMatches,
-                                Description = "管线和箭头方向不一致"
-                            };
-                        }
-                    }
-                    SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, closestArrow, flowAngleOpt, false, "流向与箭头反向");
-                }
-                else { 
-                    if (problems.ContainsKey(pipeId)) 
-                    { 
                         problems[pipeId].IsFixed = true;
                     }
                     SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, closestArrow, flowAngleOpt, true, "流向一致");
+                }
+                // 情况 2：关联的 1 个或多个箭头方向全部与管线走向相反 -> 归拢为单条反向记录（支持右键一键翻转管线流向）
+                else if (sameCount == 0 && reverseCount > 0)
+                {
+                    string desc = reverseCount == 1
+                        ? "管线和箭头方向不一致"
+                        : $"管线与关联的 {reverseCount} 个流向箭头方向均相反（[{string.Join("],[", reverseItems.Select(x => x.Id.Handle))}]）";
+
+                    problems[pipeId] = new ProblemItem
+                    {
+                        PipeId = pipeId,
+                        ArrowId = closestArrow != null ? closestArrow.Id : ObjectId.Null,
+                        Type = ProblemType.DirectionConflict,
+                        Level = ProblemLevel.Warning,
+                        IsFixed = false,
+                        Location = GeometryHelper.RepresentativePoint(pipe_ent),
+                        PossibleMatches = orderedMatches,
+                        Description = desc
+                    };
+                    SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, closestArrow, flowAngleOpt, false, "流向与箭头反向");
+                }
+                // 情况 3：同向箭头与反向箭头同时存在 -> 全量归拢检出为一管多箭头方向冲突（不再截断前 2 个箭头）
+                else
+                {
+                    string sameHandles = string.Join("],[", sameItems.Select(x => x.Id.Handle));
+                    string revHandles = string.Join("],[", reverseItems.Select(x => x.Id.Handle));
+                    problems[pipeId] = new ProblemItem
+                    {
+                        PipeId = pipeId,
+                        ArrowId = closestArrow != null ? closestArrow.Id : ObjectId.Null,
+                        Type = ProblemType.OneToMany,
+                        Level = ProblemLevel.Error,
+                        IsFixed = false,
+                        Location = GeometryHelper.RepresentativePoint(pipe_ent),
+                        PossibleMatches = orderedMatches,
+                        Description = $"一管多箭头方向冲突：关联 {sameCount} 个同向箭头（[{sameHandles}]）与 {reverseCount} 个反向箭头（[{revHandles}]）"
+                    };
+                    SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, closestArrow, flowAngleOpt, false, "多箭头方向冲突");
                 }
             }
         }

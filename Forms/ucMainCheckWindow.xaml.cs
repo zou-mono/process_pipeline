@@ -2570,7 +2570,8 @@ namespace process_pipeline.Forms
                             !string.Equals(r.SourceIssue.RuleId, PlanDataCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
                             !string.Equals(r.SourceIssue.RuleId, MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
                             (r.SourceIssue.Type == ProblemType.DirectionConflict ||
-                             r.SourceIssue.Type == ProblemType.OneToMany))
+                             (r.SourceIssue.Type == ProblemType.OneToMany &&
+                              (r.SourceIssue.Description == null || !r.SourceIssue.Description.Contains("多箭头方向冲突")))))
                 .ToList();
             _cachedReversibleTargetsVersion = _actionTargetsCacheVersion;
             return _cachedReversibleTargetRows;
@@ -2598,6 +2599,9 @@ namespace process_pipeline.Forms
             _cachedBindableGroupTargetRows = targets
                 .Where(r => r?.SourceIssue != null &&
                             string.Equals(r.SourceIssue.RuleId, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                            !IsOrphanAttachmentRow(r) &&
+                            !IsUnmatchedPipeRow(r) &&
+                            (r.SourceIssue.Description == null || !r.SourceIssue.Description.Contains("管径冲突")) &&
                             !r.TargetObjectId.IsNull &&
                             r.SourceIssue.RelatedObjectIds != null &&
                             r.SourceIssue.RelatedObjectIds.Count > 0 &&

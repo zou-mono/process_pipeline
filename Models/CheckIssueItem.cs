@@ -269,6 +269,12 @@ namespace process_pipeline.Models
                 if (Status == IssueReviewStatus.ToRecheck)
                     return "点击行可查看配对连线，右键可一键绑定 Group 与 XData";
 
+                if (desc.Contains("管径冲突"))
+                    return "点击行可查看全部关联标注外框与连线，需人工核查和编辑（若属沿线变径未打断管线，请在变径点打断多段线；若属误标文字，请修正或删除冲突标注）";
+
+                if (desc.Contains("孤立/超距标注"))
+                    return "点击行可查看最近参考管线连线，需人工核查和编辑（移动或旋转标注使其贴近平行于目标管线，或清理多余孤立文字）";
+
                 if (desc.Contains("一管多标多余") || desc.Contains("一管多标"))
                     return "点击行可查看关联标注连线，需人工核查和编辑（核实沿线标注规格，按需打断管线或清理重复标注）";
 
@@ -289,8 +295,11 @@ namespace process_pipeline.Models
 
             if (string.Equals(RuleId, "FlowArrow", StringComparison.OrdinalIgnoreCase))
             {
-                if (Type == ProblemType.DirectionConflict || Type == ProblemType.OneToMany)
-                    return "点击行可查看关联流向箭头，右键可一键翻转管线流向";
+                if (Type == ProblemType.DirectionConflict)
+                    return "点击行可查看全部关联流向箭头，右键可一键翻转管线流向";
+
+                if (Type == ProblemType.OneToMany)
+                    return "点击行可查看全部关联流向箭头外框与连线，需人工核查和编辑（修正方向矛盾的流向箭头，或在汇流/分流点打断管线）";
 
                 if (Type == ProblemType.NoAdjacentItems)
                     return "双击行可定位到该管段，需人工核查和编辑（在管线邻近位置补充绘制流向箭头）";
@@ -379,6 +388,16 @@ namespace process_pipeline.Models
             if (!problem.ArrowId.IsNull && problem.ArrowId.IsValid)
             {
                 relatedIds.Add(problem.ArrowId);
+            }
+            if (problem.PossibleMatches != null)
+            {
+                foreach (MatchItem match in problem.PossibleMatches)
+                {
+                    if (!match.Id.IsNull && match.Id.IsValid && !relatedIds.Contains(match.Id))
+                    {
+                        relatedIds.Add(match.Id);
+                    }
+                }
             }
 
             return new CheckIssueItem
