@@ -1675,6 +1675,81 @@ namespace Cad.Plugin
                                             AssertTrue(
                                                 singleMaintBadgesOk && singleAll13Rendered && multiSelectSkipsBadges && clearedCleanly,
                                                 "[单选句柄瞬态标签] 单选CHKRULE全量输出A/B/ws/C标签且重合自动错行(0/1/2)、单选13句柄全量无上限、多选隐藏标签且清空归零");
+
+                                            // 5. 验证“描述中涉及的全部本图句柄均高亮并标出”：
+                                            //    5a) 真实 新版数据.dwg 上 CHKATTR 的 105（多段共标，标注 [162] 已被相邻管线 [102] 占用）-> 105(洋红)+162(洋红)+102(青色) 全标出，且 102 不污染 RelatedObjectIds
+                                            string realPlanPath = Path.Combine(dataDir, "新版数据.dwg");
+                                            bool real105SharedOk = false;
+                                            if (File.Exists(realPlanPath))
+                                            {
+                                                using (var realPlanDb = new Database(false, true))
+                                                {
+                                                    realPlanDb.ReadDwgFile(realPlanPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                                                    realPlanDb.CloseInput(true);
+                                                    var mgSvc = new process_pipeline.Commands.MatchGroupService(realPlanDb, null);
+                                                    var mgIssues = mgSvc.CheckAll();
+                                                    var issue105 = mgIssues.Values.FirstOrDefault(i =>
+                                                        string.Equals(i.TargetHandle, "105", StringComparison.OrdinalIgnoreCase));
+                                                    if (issue105 != null &&
+                                                        issue105.Description != null &&
+                                                        issue105.Description.Contains("[102]") &&
+                                                        issue105.Description.Contains("[162]"))
+                                                    {
+                                                        process_pipeline.Utils.GraphicManager.DrawIssueHighlights(realPlanDb, new[] { issue105 });
+                                                        var b105List = process_pipeline.Utils.GraphicManager.ActiveTransientBadges.ToList();
+                                                        var b105 = b105List.FirstOrDefault(b => b.LabelText == "[105]");
+                                                        var b162 = b105List.FirstOrDefault(b => b.LabelText == "[162]");
+                                                        var b102 = b105List.FirstOrDefault(b => b.LabelText == "[102]");
+                                                        bool notInRelated = !issue105.RelatedObjectIds.Any(id =>
+                                                            !id.IsNull && string.Equals(id.Handle.ToString(), "102", StringComparison.OrdinalIgnoreCase));
+
+                                                        real105SharedOk =
+                                                            b105 != null && b105.BorderColorIndex == 6 &&
+                                                            b162 != null && b162.BorderColorIndex == 6 &&
+                                                            b102 != null && b102.BorderColorIndex == 4 &&
+                                                            notInRelated;
+                                                        process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphics();
+                                                    }
+                                                }
+                                            }
+
+                                            //    5b) CHKRULE E002 占锁管线 A[A1] + 描述兜底提取验证
+                                            string hPeerA1 = CreatePlanPolyline(badgeDb, 0, 400, 100, 400, "0污水-已核实无调整", layerColorAci: 7);
+                                            ObjectId oidPeerA1 = CadMaintenanceExecutor.TryResolveObjectIdByHandle(badgeDb, hPeerA1);
+                                            string hDescFallback = CreatePlanPolyline(badgeDb, 0, 500, 100, 500, "3-污水管-现状", layerColorAci: 5);
+
+                                            var claimedLockIssue = new CheckIssueItem
+                                            {
+                                                IssueId = $"MaintainPipe:{hMainA}:LOCK",
+                                                RuleId = "MaintainPipe",
+                                                TargetObjectId = oidMainA,
+                                                TargetHandle = hMainA,
+                                                PeerReferenceObjectIds = new List<ObjectId> { oidPeerA1 },
+                                                Description = $"[E002] 规划管 [{hMainA}] 匹配的上版管 B[1B31] 已被已修复管线 A[{hPeerA1}] 关联处置，禁止重复覆盖",
+                                                RulePayload = maintPayload
+                                            };
+                                            process_pipeline.Utils.GraphicManager.DrawIssueHighlights(badgeDb, new[] { claimedLockIssue });
+                                            var lockBadges = process_pipeline.Utils.GraphicManager.ActiveTransientBadges.ToList();
+                                            var bLockA1 = lockBadges.FirstOrDefault(b => b.LabelText == $"A[{hPeerA1}]");
+                                            bool claimedLockBadgeOk = bLockA1 != null && bLockA1.BorderColorIndex == 3;
+
+                                            var descFallbackIssue = new CheckIssueItem
+                                            {
+                                                IssueId = $"MatchGroup:{hPipe2}:FALLBACK",
+                                                RuleId = "MatchGroup",
+                                                TargetObjectId = oidPipe2,
+                                                TargetHandle = hPipe2,
+                                                Description = $"测试兜底：管线 [{hPipe2}] 与相邻管线 [{hDescFallback}] 存在关联冲突"
+                                            };
+                                            process_pipeline.Utils.GraphicManager.DrawIssueHighlights(badgeDb, new[] { descFallbackIssue });
+                                            var fbBadges = process_pipeline.Utils.GraphicManager.ActiveTransientBadges.ToList();
+                                            var bFbExtra = fbBadges.FirstOrDefault(b => b.LabelText == $"[{hDescFallback}]");
+                                            bool descFallbackOk = bFbExtra != null && bFbExtra.BorderColorIndex == 4;
+                                            process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphics();
+
+                                            AssertTrue(
+                                                real105SharedOk && claimedLockBadgeOk && descFallbackOk,
+                                                "[描述提及句柄全量高亮] 实图105多段共标同步青色高亮并标出[102]且不污染反查、CHKRULE占锁管A1绿色标出、描述兜底自动提取本图句柄");
                                         }
                                     }
                                 }

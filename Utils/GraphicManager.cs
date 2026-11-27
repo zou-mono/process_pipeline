@@ -3,8 +3,10 @@ using Autodesk.AutoCAD.Geometry;
 using Autodesk.AutoCAD.GraphicsInterface;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Media;
 using System.Windows;
@@ -248,13 +250,45 @@ namespace process_pipeline.Utils
                             }
                         }
 
-                        // 3. 针对业务规则核查（MaintainPipe），在褪色 Xref 底图之上叠加绘制 B(青色 ACI=4) 与 C(黄色 ACI=2) 三方区分色瞬态高亮与句柄标签
+                        // 3. 高亮与标注参考/对照关联图元（如多段共标占用管线 [102]、一管多标已配对标注、CHKRULE 占锁/争用管线 A[A1]）
+                        short peerRefColor = isMaintenanceIssue ? (short)3 : (short)4; // 维护规则用绿色(3)区分 A/B/C，其余规则用青色(4)区分洋红主目标
+                        var peerRefIds = new List<ObjectId>();
+                        if (issue.PeerReferenceObjectIds != null)
+                        {
+                            peerRefIds.AddRange(issue.PeerReferenceObjectIds);
+                        }
+
+                        // 通用兜底解析：提取问题描述中明确提及的本图实体句柄（如“管线 [102]”、“标注 [162]”、“A[12F]”），确保描述提及句柄 100% 均有图面高亮与标签
+                        foreach (ObjectId descRefId in ExtractReferencedModelSpaceEntityIdsFromDescription(db, tr, issue))
+                        {
+                            peerRefIds.Add(descRefId);
+                        }
+
+                        foreach (ObjectId peerId in peerRefIds)
+                        {
+                            if (peerId.IsNull || !peerId.IsValid || peerId.IsErased || !highlightedEntities.Add(peerId))
+                                continue;
+
+                            if (tr.GetObject(peerId, OpenMode.ForRead, false) is Entity peerEnt)
+                            {
+                                AddTransientEntityDrawables(peerEnt, peerRefColor, LineWeight.LineWeight050);
+                                if (badgePlacer != null && TryGetEntityBadgeAnchor(peerEnt, out Point3d peerAnchor))
+                                {
+                                    string peerLabel = isMaintenanceIssue && peerEnt is Curve
+                                        ? $"A[{peerEnt.Handle}]"
+                                        : $"[{peerEnt.Handle}]";
+                                    AddHandleBadge(badgePlacer, peerAnchor, peerLabel, peerRefColor);
+                                }
+                            }
+                        }
+
+                        // 4. 针对业务规则核查（MaintainPipe），在褪色 Xref 底图之上叠加绘制 B(青色 ACI=4) 与 C(黄色 ACI=2) 三方区分色瞬态高亮与句柄标签
                         if (issue.RulePayload is MaintenanceIssuePayload maintPayload)
                         {
                             DrawMaintenanceReferenceHighlights(maintPayload, badgePlacer);
                         }
 
-                        // 4. 绘制红色配对辅助连线与管线落点锚定圆圈
+                        // 5. 绘制红色配对辅助连线与管线落点锚定圆圈
                         if (issue.PossibleMatches != null && issue.PossibleMatches.Count > 0)
                         {
                             AppendAuxiliaryMatchLines(issue.PossibleMatches);
@@ -368,7 +402,7 @@ namespace process_pipeline.Utils
                 }
             }
 
-            // 2. 高亮已匹配或全部候选勘测 C
+            // 2. 高亮已匹配或全部候选勘测 C（当多段同径勘测管合并为 MatchedC 时，同步展示其全部组成管段句柄）
             var targetCHandles = new List<string>();
             var seenCHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (payload.MatchContext?.HasResolvedSingleC == true && payload.MatchContext.MatchedC != null)
@@ -377,6 +411,18 @@ namespace process_pipeline.Utils
                     seenCHandles.Add(payload.MatchContext.MatchedC.Handle))
                 {
                     targetCHandles.Add(payload.MatchContext.MatchedC.Handle);
+                }
+
+                if (payload.MatchContext.MatchedC.Attributes != null &&
+                    payload.MatchContext.MatchedC.Attributes.TryGetValue("ALL_MATCHED_HANDLES", out string allMergedC) &&
+                    !string.IsNullOrWhiteSpace(allMergedC) &&
+                    payload.MatchContext.CandidatesC != null)
+                {
+                    foreach (var cc in payload.MatchContext.CandidatesC)
+                    {
+                        if (!string.IsNullOrWhiteSpace(cc?.Handle) && seenCHandles.Add(cc.Handle))
+                            targetCHandles.Add(cc.Handle);
+                    }
                 }
             }
             else if (payload.MatchContext?.CandidatesC != null)
@@ -407,6 +453,93 @@ namespace process_pipeline.Utils
                     }
                 }
             }
+        }
+
+        private static readonly Regex DescriptionEntityHandleRegex = new Regex(
+            @"(?<!上版|勘测|上版数据\s*)(?:相邻管线|已修复管线|规划管|管线|文字标注|标注|属性块|箭头|图元|配对|(?<![A-Za-z0-9])A)\s*\[([0-9A-Fa-f]{1,16})\]",
+            RegexOptions.Compiled);
+
+        private static IEnumerable<ObjectId> ExtractReferencedModelSpaceEntityIdsFromDescription(
+            Autodesk.AutoCAD.DatabaseServices.Database db,
+            OpenCloseTransaction tr,
+            CheckIssueItem issue)
+        {
+            var results = new List<ObjectId>();
+            if (db == null || tr == null || issue == null)
+                return results;
+
+            string text = !string.IsNullOrWhiteSpace(issue.Description)
+                ? issue.Description
+                : (issue.Remark ?? string.Empty);
+            if (string.IsNullOrWhiteSpace(text))
+                return results;
+
+            // 排除外部 B/C 参考图纸句柄，避免不同 DWG 间十六进制句柄号偶然撞号导致误高亮
+            var externalHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (issue.RulePayload is MaintenanceIssuePayload mp)
+            {
+                if (mp.VisualGeometriesB != null)
+                {
+                    foreach (string k in mp.VisualGeometriesB.Keys) externalHandles.Add(k);
+                }
+                if (mp.VisualGeometriesC != null)
+                {
+                    foreach (string k in mp.VisualGeometriesC.Keys) externalHandles.Add(k);
+                }
+            }
+
+            ObjectId modelSpaceId = ObjectId.Null;
+            try
+            {
+                BlockTable bt = tr.GetObject(db.BlockTableId, OpenMode.ForRead, false) as BlockTable;
+                if (bt != null && bt.Has(BlockTableRecord.ModelSpace))
+                {
+                    modelSpaceId = bt[BlockTableRecord.ModelSpace];
+                }
+            }
+            catch
+            {
+                return results;
+            }
+
+            if (modelSpaceId.IsNull)
+                return results;
+
+            var seen = new HashSet<ObjectId>();
+            foreach (Match m in DescriptionEntityHandleRegex.Matches(text))
+            {
+                if (!m.Success || m.Groups.Count < 2)
+                    continue;
+
+                string token = m.Groups[1].Value?.Trim();
+                if (string.IsNullOrWhiteSpace(token) || externalHandles.Contains(token))
+                    continue;
+
+                if (!long.TryParse(token, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out long handleVal) || handleVal <= 0)
+                    continue;
+
+                try
+                {
+                    if (!db.TryGetObjectId(new Handle(handleVal), out ObjectId oid))
+                        continue;
+
+                    if (oid.IsNull || !oid.IsValid || oid.IsErased || !seen.Add(oid))
+                        continue;
+
+                    if (tr.GetObject(oid, OpenMode.ForRead, false) is Entity ent &&
+                        ent.OwnerId == modelSpaceId &&
+                        (ent is Curve || ent is BlockReference || ent is DBText || ent is MText))
+                    {
+                        results.Add(oid);
+                    }
+                }
+                catch
+                {
+                    // 忽略非本图或无效句柄
+                }
+            }
+
+            return results;
         }
 
         private sealed class HandleBadgePlacementContext

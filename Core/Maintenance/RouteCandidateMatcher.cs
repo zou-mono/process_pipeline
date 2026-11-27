@@ -523,6 +523,36 @@ namespace process_pipeline.Core.Maintenance
                     ClaimedPreviousBByHandle = new Dictionary<string, string>(claimedBMap, StringComparer.OrdinalIgnoreCase)
                 };
 
+                var peerPlanIds = new List<ObjectId>();
+                var seenPeerIds = new HashSet<ObjectId> { planInfo.PipeId };
+                if (!string.IsNullOrWhiteSpace(routeCtx.ClaimedByResolvedPlanHandleOnB))
+                {
+                    ObjectId ownerOid = CadMaintenanceExecutor.TryResolveObjectIdByHandle(planDb, routeCtx.ClaimedByResolvedPlanHandleOnB);
+                    if (!ownerOid.IsNull && ownerOid.IsValid && !ownerOid.IsErased && seenPeerIds.Add(ownerOid))
+                    {
+                        peerPlanIds.Add(ownerOid);
+                    }
+                }
+                if (routeCtx.HasMultiPlanContentionOnB &&
+                    routeCtx.MatchedB != null &&
+                    !string.IsNullOrWhiteSpace(routeCtx.MatchedB.Handle) &&
+                    planClaimantsPerBHandle.TryGetValue(routeCtx.MatchedB.Handle, out HashSet<string> rivalHandles))
+                {
+                    foreach (string rivalH in rivalHandles)
+                    {
+                        if (string.IsNullOrWhiteSpace(rivalH) ||
+                            string.Equals(rivalH, planInfo.Handle, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        ObjectId rivalOid = CadMaintenanceExecutor.TryResolveObjectIdByHandle(planDb, rivalH);
+                        if (!rivalOid.IsNull && rivalOid.IsValid && !rivalOid.IsErased && seenPeerIds.Add(rivalOid))
+                        {
+                            peerPlanIds.Add(rivalOid);
+                        }
+                    }
+                }
+
                 var issueItem = new CheckIssueItem
                 {
                     IssueId = issueId,
@@ -537,6 +567,7 @@ namespace process_pipeline.Core.Maintenance
                     TargetObjectId = planInfo.PipeId,
                     TargetHandle = planInfo.Handle,
                     LayerName = planInfo.LayerName,
+                    PeerReferenceObjectIds = peerPlanIds,
                     Location = repLocation,
                     Diameter = planFeature.Diameter?.WidthMm ?? planInfo.EffectiveDiameter ?? 0.0,
                     Description = eval.ObjectiveDescription,

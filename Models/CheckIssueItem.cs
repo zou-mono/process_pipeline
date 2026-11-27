@@ -110,6 +110,12 @@ namespace process_pipeline.Models
         public List<ObjectId> RelatedObjectIds { get; set; } = new List<ObjectId>();
 
         /// <summary>
+        /// 仅用于图面瞬态参考高亮与句柄标签展示的关联/对照实体 ID 列表（如多段共标中占用标注的相邻管线、
+        /// 业务规则中已占用同一上版管的已修复/争用管线等）。不参与 CAD 图面点选反查，避免误关联正常管线。
+        /// </summary>
+        public List<ObjectId> PeerReferenceObjectIds { get; set; } = new List<ObjectId>();
+
+        /// <summary>
         /// 问题在 CAD 图面上的代表点坐标（用于双击缩放定位及坐标展示）。
         /// </summary>
         public Point3d Location { get; set; }
@@ -352,6 +358,9 @@ namespace process_pipeline.Models
                 LayerName = this.LayerName,
                 RelatedObjectIds = this.RelatedObjectIds != null
                     ? new List<ObjectId>(this.RelatedObjectIds)
+                    : new List<ObjectId>(),
+                PeerReferenceObjectIds = this.PeerReferenceObjectIds != null
+                    ? new List<ObjectId>(this.PeerReferenceObjectIds)
                     : new List<ObjectId>(),
                 Location = this.Location,
                 Diameter = this.Diameter,

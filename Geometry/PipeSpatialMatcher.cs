@@ -109,6 +109,7 @@ namespace process_pipeline.Geometry
         public Point3d ClosestPointOnPipe { get; set; }
         public string Description { get; set; } = string.Empty;
         public List<MatchItem> PossibleMatches { get; set; } = new List<MatchItem>();
+        public List<ObjectId> PeerReferenceObjectIds { get; set; } = new List<ObjectId>();
     }
 
     /// <summary>
@@ -474,7 +475,12 @@ namespace process_pipeline.Geometry
                                             0.0,
                                             true))
                                         .ToList(),
-                                    Description = $"Group [{entry.Key}] 成员结构异常：包含 {groupPipes.Count} 条管线、{groupAttachments.Count} 个属性块（应为 1:1）"
+                                    Description = $"Group [{entry.Key}] 成员结构异常：包含 {groupPipes.Count} 条管线、{groupAttachments.Count} 个属性块（应为 1:1）",
+                                    PeerReferenceObjectIds = groupPipes
+                                        .Skip(1)
+                                        .Where(gp => gp != null && !gp.PipeId.IsNull)
+                                        .Select(gp => gp.PipeId)
+                                        .ToList()
                                 });
                             }
                         }
@@ -829,7 +835,12 @@ namespace process_pipeline.Geometry
                                             0.0,
                                             true))
                                         .ToList(),
-                                    Description = $"Group [{entry.Key}] 成员结构异常：包含 {groupPipes.Count} 条管线、{groupAttachments.Count} 个文字标注（应为 1:1）"
+                                    Description = $"Group [{entry.Key}] 成员结构异常：包含 {groupPipes.Count} 条管线、{groupAttachments.Count} 个文字标注（应为 1:1）",
+                                    PeerReferenceObjectIds = groupPipes
+                                        .Skip(1)
+                                        .Where(gp => gp != null && !gp.PipeId.IsNull)
+                                        .Select(gp => gp.PipeId)
+                                        .ToList()
                                 });
                             }
                         }
@@ -1533,9 +1544,15 @@ namespace process_pipeline.Geometry
                     if (candidatesByPipe.TryGetValue(pipe.Handle, out var sharedCands) && sharedCands.Count > 0)
                     {
                         CandidatePair nearestShared = sharedCands.OrderBy(c => c.Score).First();
-                        string ownerPipeHandle = assignedPipes.Values
-                            .FirstOrDefault(p => string.Equals(p.Attachment.Handle, nearestShared.Attachment.Handle, StringComparison.OrdinalIgnoreCase))
-                            ?.Pipe?.Handle ?? "-";
+                        CandidatePair ownerPair = assignedPipes.Values
+                            .FirstOrDefault(p => string.Equals(p.Attachment.Handle, nearestShared.Attachment.Handle, StringComparison.OrdinalIgnoreCase));
+                        string ownerPipeHandle = ownerPair?.Pipe?.Handle ?? "-";
+
+                        var sharedPeerIds = new List<ObjectId>();
+                        if (ownerPair?.Pipe != null && !ownerPair.Pipe.PipeId.IsNull && ownerPair.Pipe.PipeId != pipe.PipeId)
+                        {
+                            sharedPeerIds.Add(ownerPair.Pipe.PipeId);
+                        }
 
                         var sharedMatchItem = new PipeAttachmentMatchItem
                         {
@@ -1558,6 +1575,7 @@ namespace process_pipeline.Geometry
                                     nearestShared.AngleDiff ?? 0.0,
                                     true)
                             },
+                            PeerReferenceObjectIds = sharedPeerIds,
                             Description = $"多段共标待核查：管线 [{pipe.Handle}] (图层: {pipe.LayerName}, L={pipe.Length:F1}m) 邻近标注 [{nearestShared.Attachment.Handle}] '{nearestShared.Attachment.BlockNameOrText}'（距曲线={nearestShared.DistanceToCurve:F2}m）已被相邻管线 [{ownerPipeHandle}] 占用"
                         };
                         summary.UnmatchedPipes.Add(sharedMatchItem);
@@ -1603,6 +1621,14 @@ namespace process_pipeline.Geometry
                             ? $"[{pipeOwnerBest.Attachment.Handle}] '{pipeOwnerBest.Attachment.BlockNameOrText}'"
                             : "其他标注";
 
+                        var orphanPeerIds = new List<ObjectId>();
+                        if (pipeOwnerBest?.Attachment != null &&
+                            !pipeOwnerBest.Attachment.AttachmentId.IsNull &&
+                            pipeOwnerBest.Attachment.AttachmentId != att.AttachmentId)
+                        {
+                            orphanPeerIds.Add(pipeOwnerBest.Attachment.AttachmentId);
+                        }
+
                         summary.OrphanAttachments.Add(new PipeAttachmentMatchItem
                         {
                             Status = SpatialMatchStatus.OrphanAttachment,
@@ -1624,6 +1650,7 @@ namespace process_pipeline.Geometry
                                     nearestPipeCand.AngleDiff ?? 0.0,
                                     true)
                             },
+                            PeerReferenceObjectIds = orphanPeerIds,
                             Description = $"一管多标多余标注待核查{irregTag}：标注 [{att.Handle}] '{att.BlockNameOrText}' 紧邻管线 [{nearestPipeCand.Pipe.Handle}]（距曲线={nearestPipeCand.DistanceToCurve:F2}m），该管线已配对 {ownerLabelInfo}"
                         });
                     }

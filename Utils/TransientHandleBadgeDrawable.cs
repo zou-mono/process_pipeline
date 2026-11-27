@@ -333,10 +333,12 @@ namespace process_pipeline.Utils
         {
             switch (aciColorIndex)
             {
-                case 6: // 洋红：主目标管线 A 及本图关联图元
+                case 6: // 洋红：主目标管线 A 及本图直接关联图元
                     return new EntityColor(255, 70, 255);
-                case 4: // 青色：上版候选管线 B
+                case 4: // 青色：上版候选管线 B，或非维护规则中的对照/占用相邻图元
                     return new EntityColor(40, 235, 255);
+                case 3: // 绿色：业务规则核查中已修复占用锁/争用对照规划管线 A
+                    return new EntityColor(70, 235, 110);
                 case 2: // 黄色：勘测候选管线 C
                     return new EntityColor(255, 225, 45);
                 case 1: // 红色：告警/锚定
@@ -354,6 +356,8 @@ namespace process_pipeline.Utils
                     return new EntityColor(255, 175, 255);
                 case 4:
                     return new EntityColor(150, 248, 255);
+                case 3:
+                    return new EntityColor(165, 255, 185);
                 case 2:
                     return new EntityColor(255, 244, 145);
                 case 1:
