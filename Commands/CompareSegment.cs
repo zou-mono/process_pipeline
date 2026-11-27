@@ -83,6 +83,7 @@ namespace process_pipeline.Commands
         public double? PreviousSlope { get; set; }
         public double? PreviousAttrLength { get; set; }
         public string PreviousStatusText { get; set; } = string.Empty;
+        public LineString PreviousGeometry { get; set; }
 
         public double OverlapLength { get; set; }
         public double PlanCoverageRatio { get; set; }
@@ -914,6 +915,7 @@ namespace process_pipeline.Commands
                         PreviousSlope = prevSlope,
                         PreviousAttrLength = prevLen,
                         PreviousStatusText = prevGhzt,
+                        PreviousGeometry = prevPoly?.Geometry,
                         OverlapLength = overlapLen,
                         PlanCoverageRatio = planCovRatio,
                         PreviousCoverageRatio = prevCovRatio,

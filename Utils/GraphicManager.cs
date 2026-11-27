@@ -76,7 +76,7 @@ namespace process_pipeline.Utils
 
             foreach (var drawable in _tempGraphics)
             {
-                TransientHandleBadgeHost.UnregisterBadgePoint(drawable);
+                TransientHandleBadgeHost.UnregisterDrawable(drawable);
 
                 try
                 {
@@ -127,42 +127,25 @@ namespace process_pipeline.Utils
 
                 if (dist >= 0.05)
                 {
-                    // 在内存中创建红色瞬态连线与管线落点小圆圈（绝不加入数据库）
-                    Line auxLine = new Line(arrowPt, closePoint)
-                    {
-                        ColorIndex = 1, // 1 = 红色
-                        LineWeight = LineWeight.LineWeight030
-                    };
-                    AddGraphic(auxLine);
-
-                    Circle anchorCircle = new Circle(closePoint, Vector3d.ZAxis, 0.8)
-                    {
-                        ColorIndex = 1,
-                        LineWeight = LineWeight.LineWeight030
-                    };
-                    AddGraphic(anchorCircle);
+                    // 在内存中创建 2px 屏幕恒定宽红色瞬态连线与管线落点锚定小圆圈（绝不加入数据库）
+                    AddScreenConstantPolyline(new[] { arrowPt, closePoint }, colorIndex: 1, pixelThickness: 2.0);
+                    AddScreenConstantCircle(closePoint, radius: 0.8, colorIndex: 1, pixelThickness: 2.0);
                 }
                 else
                 {
-                    // 当属性块恰好位于直管段中点（距离 < 0.05m，如 B8、CE 等）时，零长度 Line 不可见，绘制半径 1.2m 的醒目红色锚定圆圈
-                    Circle onPipeCircle = new Circle(closePoint, Vector3d.ZAxis, 1.2)
-                    {
-                        ColorIndex = 1,
-                        LineWeight = LineWeight.LineWeight030
-                    };
-                    AddGraphic(onPipeCircle);
+                    // 当属性块恰好位于直管段中点（距离 < 0.05m，如 B8、CE 等）时，零长度 Line 不可见，绘制半径 1.2m 的 2px 屏幕恒定宽红色锚定圆圈
+                    AddScreenConstantCircle(closePoint, radius: 1.2, colorIndex: 1, pixelThickness: 2.0);
                 }
             }
         }
 
         /// <summary>
         /// 针对核查面板选中的一行或多行问题记录，在图面最顶层（DirectTopmost）绘制轻量级瞬态视觉高亮辅助图形：
-        /// 1. 目标管线（TargetObjectId）使用纯内存 Line 原语绘制为加粗洋红色（ACI=6，Magenta）；
-        /// 2. 配对属性块/文字标注/流向箭头（RelatedObjectIds 及 PossibleMatches）提取其几何包围盒（GeometricExtents），
-        ///    在属性块外围绘制同色（洋红色 ACI=6）矩形外框，不克隆块内子文字，兼顾视觉辨识度与多选流畅度；
-        /// 3. 配对连线与落点锚定圈（PossibleMatches）绘制为红色（ACI=1，Red）辅助图形，切换行时自动擦除恢复原状；
-        /// 4. 仅当选中单行（targetIssues.Count == 1）时，全量叠加屏幕恒定像素句柄瞬态标签（无条数上限，重合锚点自动竖向错行）；
-        ///    多选（>= 2 行）时不绘制句柄文字标签，保持图面清爽流畅。
+        /// 1. 主目标管线（TargetObjectId）使用 ArcGIS 经典亮青色（ACI=4，#00FFFF），避免与红/蓝/洋红三类规划管原色撞色；
+        /// 2. 关联文字标注/属性块/流向箭头（RelatedObjectIds 及 PossibleMatches）外包框使用亮绿色（ACI=3，#00FF66），管与标天然分色；
+        /// 3. 对照/占用相邻图元（PeerReferenceObjectIds）及外部上版管 B 使用亮橙色（ACI=30，#FF9E2C），外部勘测管 C 使用亮黄色（ACI=2，#FFE600）；
+        /// 4. 配对连线与落点锚定圈（PossibleMatches）使用红色（ACI=1，Red）；
+        /// 5. 仅当选中单行（targetIssues.Count == 1）时，全量叠加屏幕恒定像素句柄瞬态标签（含外部参考 B / C 句柄，无条数上限，重合自动错行）。
         /// </summary>
         public static void DrawIssueHighlights(Autodesk.AutoCAD.DatabaseServices.Database db, IEnumerable<CheckIssueItem> issues)
         {
@@ -172,7 +155,11 @@ namespace process_pipeline.Utils
             var targetIssues = issues.Where(i => i != null).ToList();
             if (targetIssues.Count == 0) return;
 
-            const short HighlightMagentaColor = 6; // 6 = 洋红色 (Magenta)，使目标管线与配对属性块外框保持同色高亮
+            const short PrimaryPipeCyanColor = 4;        // 4  = ArcGIS 亮青 (#00FFFF)：当前选中主目标管线（A / 本图主管线）
+            const short AttachmentBoxGreenColor = 3;     // 3  = 亮绿色 (#00FF66)：文字标注/属性块/箭头矩形外框及 CHKRULE 占锁对照管 A1
+            const short PeerReferenceOrangeColor = 30;   // 30 = 亮橙色 (#FF9E2C)：对照/占用相邻管线（如 [102]）及外部上版管 B
+            const short SurveyReferenceYellowColor = 2;  // 2  = 亮黄色 (#FFE600)：外部勘测管 C
+
             var highlightedEntities = new HashSet<ObjectId>();
             bool emitHandleBadges = targetIssues.Count == 1;
             HandleBadgePlacementContext badgePlacer = emitHandleBadges ? new HandleBadgePlacementContext() : null;
@@ -187,23 +174,25 @@ namespace process_pipeline.Utils
                             issue.RulePayload is MaintenanceIssuePayload ||
                             string.Equals(issue.RuleId, "MaintainPipe", StringComparison.OrdinalIgnoreCase);
 
-                        // 1. 高亮主目标图元（洋红色 ACI=6）
+                        // 1. 高亮主目标图元（管线=亮青 ACI=4，孤立标注/块外框=亮绿 ACI=3）
                         bool drewMainTargetBadge = false;
                         if (!issue.TargetObjectId.IsNull && issue.TargetObjectId.IsValid && !issue.TargetObjectId.IsErased &&
                             highlightedEntities.Add(issue.TargetObjectId))
                         {
                             if (tr.GetObject(issue.TargetObjectId, OpenMode.ForRead, false) is Entity targetEnt)
                             {
-                                AddTransientEntityDrawables(targetEnt, HighlightMagentaColor, LineWeight.LineWeight050);
+                                bool targetIsBox = targetEnt is BlockReference || targetEnt is DBText || targetEnt is MText;
+                                short targetColor = targetIsBox ? AttachmentBoxGreenColor : PrimaryPipeCyanColor;
+                                AddTransientEntityDrawables(targetEnt, targetColor, LineWeight.LineWeight050);
                                 if (badgePlacer != null)
                                 {
                                     string handleStr = !string.IsNullOrWhiteSpace(issue.TargetHandle)
                                         ? issue.TargetHandle.Trim()
                                         : targetEnt.Handle.ToString();
                                     string mainLabel = isMaintenanceIssue ? $"A[{handleStr}]" : $"[{handleStr}]";
-                                    if (TryGetEntityBadgeAnchor(targetEnt, out Point3d mainAnchor))
+                                    if (TryGetEntityBadgeAnchor(targetEnt, out Point3d mainAnchor, out bool mainIsBox))
                                     {
-                                        AddHandleBadge(badgePlacer, mainAnchor, mainLabel, HighlightMagentaColor);
+                                        AddHandleBadge(badgePlacer, mainAnchor, mainLabel, targetColor, aboveAnchor: !mainIsBox);
                                         drewMainTargetBadge = true;
                                     }
                                 }
@@ -217,10 +206,10 @@ namespace process_pipeline.Utils
                         {
                             string handleStr = issue.TargetHandle.Trim();
                             string mainLabel = isMaintenanceIssue ? $"A[{handleStr}]" : $"[{handleStr}]";
-                            AddHandleBadge(badgePlacer, issue.Location, mainLabel, HighlightMagentaColor);
+                            AddHandleBadge(badgePlacer, issue.Location, mainLabel, PrimaryPipeCyanColor);
                         }
 
-                        // 2. 收集并高亮关联图元（配对的 ws 属性块、文字标注、流向箭头绘制同色洋红色 ACI=6 矩形包围盒外框）
+                        // 2. 收集并高亮直接关联图元（文字标注/ws块/流向箭头=亮绿 ACI=3 外框，关联管线=亮青 ACI=4）
                         var relIds = new List<ObjectId>();
                         if (issue.RelatedObjectIds != null)
                         {
@@ -242,16 +231,18 @@ namespace process_pipeline.Utils
 
                             if (tr.GetObject(relId, OpenMode.ForRead, false) is Entity relEnt)
                             {
-                                AddTransientEntityDrawables(relEnt, HighlightMagentaColor, LineWeight.LineWeight050);
-                                if (badgePlacer != null && TryGetEntityBadgeAnchor(relEnt, out Point3d relAnchor))
+                                bool relIsBoxEnt = relEnt is BlockReference || relEnt is DBText || relEnt is MText;
+                                short relColor = relIsBoxEnt ? AttachmentBoxGreenColor : PrimaryPipeCyanColor;
+                                AddTransientEntityDrawables(relEnt, relColor, LineWeight.LineWeight050);
+                                if (badgePlacer != null && TryGetEntityBadgeAnchor(relEnt, out Point3d relAnchor, out bool relIsBox))
                                 {
-                                    AddHandleBadge(badgePlacer, relAnchor, $"[{relEnt.Handle}]", HighlightMagentaColor);
+                                    AddHandleBadge(badgePlacer, relAnchor, $"[{relEnt.Handle}]", relColor, aboveAnchor: !relIsBox);
                                 }
                             }
                         }
 
-                        // 3. 高亮与标注参考/对照关联图元（如多段共标占用管线 [102]、一管多标已配对标注、CHKRULE 占锁/争用管线 A[A1]）
-                        short peerRefColor = isMaintenanceIssue ? (short)3 : (short)4; // 维护规则用绿色(3)区分 A/B/C，其余规则用青色(4)区分洋红主目标
+                        // 3. 高亮与标注参考/对照关联图元（多段共标占用管线 [102]=亮橙 ACI=30；CHKRULE 占锁/争用管线 A[A1]=亮绿 ACI=3）
+                        short peerRefColor = isMaintenanceIssue ? AttachmentBoxGreenColor : PeerReferenceOrangeColor;
                         var peerRefIds = new List<ObjectId>();
                         if (issue.PeerReferenceObjectIds != null)
                         {
@@ -272,20 +263,33 @@ namespace process_pipeline.Utils
                             if (tr.GetObject(peerId, OpenMode.ForRead, false) is Entity peerEnt)
                             {
                                 AddTransientEntityDrawables(peerEnt, peerRefColor, LineWeight.LineWeight050);
-                                if (badgePlacer != null && TryGetEntityBadgeAnchor(peerEnt, out Point3d peerAnchor))
+                                if (badgePlacer != null && TryGetEntityBadgeAnchor(peerEnt, out Point3d peerAnchor, out bool peerIsBox))
                                 {
                                     string peerLabel = isMaintenanceIssue && peerEnt is Curve
                                         ? $"A[{peerEnt.Handle}]"
                                         : $"[{peerEnt.Handle}]";
-                                    AddHandleBadge(badgePlacer, peerAnchor, peerLabel, peerRefColor);
+                                    AddHandleBadge(badgePlacer, peerAnchor, peerLabel, peerRefColor, aboveAnchor: !peerIsBox);
                                 }
                             }
                         }
 
-                        // 4. 针对业务规则核查（MaintainPipe），在褪色 Xref 底图之上叠加绘制 B(青色 ACI=4) 与 C(黄色 ACI=2) 三方区分色瞬态高亮与句柄标签
+                        // 4. 针对跨图外部参照核查规则，在褪色 Xref 底图之上叠加绘制外部上版 B（亮橙 ACI=30）与外部勘测 C（亮黄 ACI=2）几何高亮与句柄标签
                         if (issue.RulePayload is MaintenanceIssuePayload maintPayload)
                         {
-                            DrawMaintenanceReferenceHighlights(maintPayload, badgePlacer);
+                            DrawMaintenanceReferenceHighlights(maintPayload, badgePlacer, PeerReferenceOrangeColor, SurveyReferenceYellowColor);
+                        }
+                        else if (issue.RulePayload is MatchPipeSegmentCheckItem matchPipeSeg)
+                        {
+                            DrawMatchPipeSurveyHighlight(matchPipeSeg, badgePlacer, SurveyReferenceYellowColor);
+                        }
+                        else if (issue.RulePayload is HomologousPipeComparisonItem prevPair)
+                        {
+                            DrawCompareSegmentPreviousHighlight(prevPair, badgePlacer, PeerReferenceOrangeColor);
+                        }
+                        else if (issue.RulePayload is IEnumerable<CadSegment> missingSegs &&
+                                 string.Equals(issue.RuleId, CompareSegmentService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            DrawCompareSegmentMissingHighlight(issue, missingSegs, badgePlacer, PeerReferenceOrangeColor);
                         }
 
                         // 5. 绘制红色配对辅助连线与管线落点锚定圆圈
@@ -302,14 +306,113 @@ namespace process_pipeline.Utils
             }
         }
 
+        private static void DrawMatchPipeSurveyHighlight(
+            MatchPipeSegmentCheckItem segItem,
+            HandleBadgePlacementContext badgePlacer,
+            short surveyColor)
+        {
+            if (segItem == null) return;
+
+            var surveyGeom = segItem.RawCompareResult?.BestBasePolyline?.Geometry;
+            if (surveyGeom != null)
+            {
+                AddTransientLineString(surveyGeom, surveyColor, LineWeight.LineWeight040);
+            }
+
+            if (badgePlacer != null && segItem.SurveyHandles != null && segItem.SurveyHandles.Count > 0)
+            {
+                Point3d anchor;
+                if (!TryGetLineStringMidpoint(surveyGeom, out anchor))
+                {
+                    anchor = segItem.RepresentativeLocation;
+                }
+
+                string hSummary = segItem.SurveyHandles.Count <= 3
+                    ? string.Join(",", segItem.SurveyHandles)
+                    : $"{string.Join(",", segItem.SurveyHandles.Take(3))}等{segItem.SurveyHandles.Count}段";
+                string diamSuffix = segItem.SurveyDiameter.HasValue && segItem.SurveyDiameter.Value > 0
+                    ? $" DN{segItem.SurveyDiameter.Value:0}"
+                    : string.Empty;
+                AddHandleBadge(badgePlacer, anchor, $"C[{hSummary}]{diamSuffix}", surveyColor);
+            }
+        }
+
+        private static void DrawCompareSegmentPreviousHighlight(
+            HomologousPipeComparisonItem pair,
+            HandleBadgePlacementContext badgePlacer,
+            short prevColor)
+        {
+            if (pair == null) return;
+
+            if (pair.PreviousGeometry != null)
+            {
+                AddTransientLineString(pair.PreviousGeometry, prevColor, LineWeight.LineWeight050);
+            }
+
+            if (badgePlacer != null && !string.IsNullOrWhiteSpace(pair.PreviousHandle))
+            {
+                Point3d anchor;
+                if (!TryGetLineStringMidpoint(pair.PreviousGeometry, out anchor))
+                {
+                    anchor = pair.RepresentativeLocation;
+                }
+
+                string diamSuffix = pair.PreviousDiameter.HasValue && pair.PreviousDiameter.Value > 0
+                    ? $" DN{pair.PreviousDiameter.Value:0}"
+                    : string.Empty;
+                AddHandleBadge(badgePlacer, anchor, $"B[{pair.PreviousHandle.Trim()}]{diamSuffix}", prevColor);
+            }
+        }
+
+        private static void DrawCompareSegmentMissingHighlight(
+            CheckIssueItem issue,
+            IEnumerable<CadSegment> segments,
+            HandleBadgePlacementContext badgePlacer,
+            short prevColor)
+        {
+            if (segments == null) return;
+
+            var segList = segments.Where(s => s != null).ToList();
+            if (segList.Count == 0) return;
+
+            foreach (CadSegment seg in segList)
+            {
+                Point3d p1 = new Point3d(seg.Start.X, seg.Start.Y, 0.0);
+                Point3d p2 = new Point3d(seg.End.X, seg.End.Y, 0.0);
+                if (p1.DistanceTo(p2) > 1e-4)
+                {
+                    AddScreenConstantPolyline(new[] { p1, p2 }, prevColor, pixelThickness: 3.0);
+                }
+            }
+
+            if (badgePlacer != null && !string.IsNullOrWhiteSpace(issue?.TargetHandle))
+            {
+                string rawHandle = issue.TargetHandle.Trim();
+                if (rawHandle.StartsWith("上版_", StringComparison.OrdinalIgnoreCase))
+                {
+                    rawHandle = rawHandle.Substring(3);
+                }
+
+                CadSegment longest = segList.OrderByDescending(s => s.Length).First();
+                Point3d anchor = new Point3d(
+                    (longest.Start.X + longest.End.X) * 0.5,
+                    (longest.Start.Y + longest.End.Y) * 0.5,
+                    0.0);
+                string diamSuffix = issue.Diameter > 0 ? $" DN{issue.Diameter:0}" : string.Empty;
+                AddHandleBadge(badgePlacer, anchor, $"B[{rawHandle}]{diamSuffix}", prevColor);
+            }
+        }
+
         private static void DrawMaintenanceReferenceHighlights(
             MaintenanceIssuePayload payload,
-            HandleBadgePlacementContext badgePlacer)
+            HandleBadgePlacementContext badgePlacer,
+            short previousBColor,
+            short surveyCColor)
         {
             if (payload == null) return;
 
-            const short PreviousBCyanColor = 4; // 4 = 青色 (Cyan)，高亮上版管线 B 及其 ws 属性块外框
-            const short SurveyCYellowColor = 2; // 2 = 黄色 (Yellow)，高亮勘测合并管段 C
+            short PreviousBCyanColor = previousBColor;
+            short SurveyCYellowColor = surveyCColor;
 
             // 构建 B / C 句柄到领域特征的索引表（用于组装 B[handle] DNxxx / C[handle] DNxxx 标签）
             var featureBByHandle = new Dictionary<string, PipeFeature>(StringComparer.OrdinalIgnoreCase);
@@ -396,7 +499,7 @@ namespace process_pipeline.Utils
                             Point3d minPt = visB.AttachmentMinPoint.Value;
                             Point3d maxPt = visB.AttachmentMaxPoint.Value;
                             Point3d attAnchor = new Point3d((minPt.X + maxPt.X) * 0.5, maxPt.Y + 0.5, minPt.Z);
-                            AddHandleBadge(badgePlacer, attAnchor, $"ws[{featB.AttributeBlockHandle.Trim()}]", PreviousBCyanColor);
+                            AddHandleBadge(badgePlacer, attAnchor, $"ws[{featB.AttributeBlockHandle.Trim()}]", PreviousBCyanColor, aboveAnchor: false);
                         }
                     }
                 }
@@ -583,7 +686,8 @@ namespace process_pipeline.Utils
             HandleBadgePlacementContext placer,
             Point3d anchorPoint,
             string labelText,
-            short colorIndex)
+            short colorIndex,
+            bool aboveAnchor = true)
         {
             if (placer == null || string.IsNullOrWhiteSpace(labelText))
                 return;
@@ -596,7 +700,8 @@ namespace process_pipeline.Utils
                 anchorPoint,
                 trimmed,
                 colorIndex,
-                verticalSlotOffset: slot);
+                verticalSlotOffset: slot,
+                aboveAnchor: aboveAnchor);
 
             DBPoint badgePoint = TransientHandleBadgeHost.CreateRegisteredBadgePoint(spec);
             if (badgePoint == null)
@@ -610,7 +715,7 @@ namespace process_pipeline.Utils
             }
             else
             {
-                TransientHandleBadgeHost.UnregisterBadgePoint(badgePoint);
+                TransientHandleBadgeHost.UnregisterDrawable(badgePoint);
             }
         }
 
@@ -633,9 +738,10 @@ namespace process_pipeline.Utils
             return string.Empty;
         }
 
-        private static bool TryGetEntityBadgeAnchor(Entity ent, out Point3d anchor)
+        private static bool TryGetEntityBadgeAnchor(Entity ent, out Point3d anchor, out bool isBoxAttachment)
         {
             anchor = Point3d.Origin;
+            isBoxAttachment = ent is BlockReference || ent is DBText || ent is MText;
             if (ent == null)
                 return false;
 
@@ -755,34 +861,86 @@ namespace process_pipeline.Utils
                 return;
 
             var coords = lineString.Coordinates;
-            for (int i = 0; i < coords.Length - 1; i++)
+            var pts = new List<Point3d>(coords.Length);
+            for (int i = 0; i < coords.Length; i++)
             {
-                Point3d p1 = new Point3d(coords[i].X, coords[i].Y, 0.0);
-                Point3d p2 = new Point3d(coords[i + 1].X, coords[i + 1].Y, 0.0);
-                if (p1.DistanceTo(p2) > 1e-4)
+                Point3d pt = new Point3d(coords[i].X, coords[i].Y, 0.0);
+                if (pts.Count == 0 || pts[pts.Count - 1].DistanceTo(pt) > 1e-4)
                 {
-                    AddGraphic(new Line(p1, p2) { ColorIndex = colorIndex, LineWeight = weight });
+                    pts.Add(pt);
                 }
+            }
+
+            if (pts.Count >= 2)
+            {
+                AddScreenConstantPolyline(pts, colorIndex, pixelThickness: 3.0);
             }
         }
 
         private static void AddTransientBoundsRect(Point3d minPt, Point3d maxPt, short colorIndex, LineWeight weight)
         {
             double pad = 0.5;
-            Point3d p1 = new Point3d(minPt.X - pad, minPt.Y - pad, minPt.Z);
-            Point3d p2 = new Point3d(maxPt.X + pad, minPt.Y - pad, minPt.Z);
-            Point3d p3 = new Point3d(maxPt.X + pad, maxPt.Y + pad, minPt.Z);
-            Point3d p4 = new Point3d(minPt.X - pad, maxPt.Y + pad, minPt.Z);
-            AddGraphic(new Line(p1, p2) { ColorIndex = colorIndex, LineWeight = weight });
-            AddGraphic(new Line(p2, p3) { ColorIndex = colorIndex, LineWeight = weight });
-            AddGraphic(new Line(p3, p4) { ColorIndex = colorIndex, LineWeight = weight });
-            AddGraphic(new Line(p4, p1) { ColorIndex = colorIndex, LineWeight = weight });
+            Point3d pMin = new Point3d(minPt.X - pad, minPt.Y - pad, minPt.Z);
+            Point3d pMax = new Point3d(maxPt.X + pad, maxPt.Y + pad, minPt.Z);
+            AddScreenConstantBoundsRect(pMin, pMax, colorIndex, pixelThickness: 3.0);
+        }
+
+        private static void AddScreenConstantBoundsRect(Point3d minPt, Point3d maxPt, short colorIndex, double pixelThickness = 3.0)
+        {
+            var spec = new TransientScreenRectSpec(minPt, maxPt, colorIndex, pixelThickness);
+            var rectPoly = TransientHandleBadgeHost.CreateRegisteredRectPolyline(spec);
+            if (rectPoly == null)
+                return;
+
+            int beforeCount = _tempGraphics.Count;
+            AddGraphic(rectPoly);
+            if (_tempGraphics.Count <= beforeCount)
+            {
+                TransientHandleBadgeHost.UnregisterDrawable(rectPoly);
+            }
+        }
+
+        private static void AddScreenConstantPolyline(IReadOnlyList<Point3d> points, short colorIndex, double pixelThickness = 3.0, bool isClosed = false)
+        {
+            if (points == null || points.Count < 2)
+                return;
+
+            var spec = new TransientScreenPolylineSpec(points, colorIndex, pixelThickness, isClosed);
+            var screenPoly = TransientHandleBadgeHost.CreateRegisteredScreenPolyline(spec);
+            if (screenPoly == null)
+                return;
+
+            int beforeCount = _tempGraphics.Count;
+            AddGraphic(screenPoly);
+            if (_tempGraphics.Count <= beforeCount)
+            {
+                TransientHandleBadgeHost.UnregisterDrawable(screenPoly);
+            }
+        }
+
+        private static void AddScreenConstantCircle(Point3d center, double radius, short colorIndex, double pixelThickness = 2.0)
+        {
+            if (radius <= 1e-4)
+                return;
+
+            const int Segments = 24;
+            var pts = new List<Point3d>(Segments);
+            for (int i = 0; i < Segments; i++)
+            {
+                double ang = (2.0 * Math.PI * i) / Segments;
+                pts.Add(new Point3d(
+                    center.X + Math.Cos(ang) * radius,
+                    center.Y + Math.Sin(ang) * radius,
+                    center.Z));
+            }
+
+            AddScreenConstantPolyline(pts, colorIndex, pixelThickness, isClosed: true);
         }
 
         /// <summary>
-        /// 在内存中创建不依赖数据库 LayerId / TextStyleId 的纯几何 Line 原语加入 TransientManager：
-        /// - 针对管线（Polyline / Line）：按各管段顶点生成洋红色加粗 Line 原语；
-        /// - 针对属性块/文字（BlockReference / DBText / MText）：按方案 B 生成包围盒（GeometricExtents）同色洋红色矩形外框。
+        /// 在内存中创建不依赖数据库 LayerId / TextStyleId 的屏幕恒定像素宽瞬态高亮图元加入 TransientManager：
+        /// - 针对管线（Polyline / Line）：生成 3px 屏幕恒定宽高亮折线带（折点自动圆滑衔接，不随缩放变化）；
+        /// - 针对属性块/文字（BlockReference / DBText / MText）：生成 3px 屏幕恒定宽矩形高亮外框。
         /// </summary>
         private static void AddTransientEntityDrawables(Entity ent, short colorIndex, LineWeight lineWeight)
         {
@@ -793,42 +951,44 @@ namespace process_pipeline.Utils
                 if (ent is Autodesk.AutoCAD.DatabaseServices.Polyline pl && pl.NumberOfVertices >= 2)
                 {
                     int segCount = pl.Closed ? pl.NumberOfVertices : pl.NumberOfVertices - 1;
+                    var sampledPts = new List<Point3d>(segCount + 1);
                     for (int i = 0; i < segCount; i++)
                     {
                         SegmentType segType = pl.GetSegmentType(i);
                         if (segType == SegmentType.Line)
                         {
                             LineSegment3d seg = pl.GetLineSegmentAt(i);
-                            AddGraphic(new Line(seg.StartPoint, seg.EndPoint)
-                            {
-                                ColorIndex = colorIndex,
-                                LineWeight = lineWeight
-                            });
+                            if (sampledPts.Count == 0 || sampledPts[sampledPts.Count - 1].DistanceTo(seg.StartPoint) > 1e-4)
+                                sampledPts.Add(seg.StartPoint);
+                            if (sampledPts[sampledPts.Count - 1].DistanceTo(seg.EndPoint) > 1e-4)
+                                sampledPts.Add(seg.EndPoint);
                         }
                         else if (segType == SegmentType.Arc)
                         {
                             CircularArc3d arc = pl.GetArcSegmentAt(i);
-                            PointOnCurve3d[] samplePts = arc.GetSamplePoints(13);
-                            for (int k = 0; k < samplePts.Length - 1; k++)
+                            PointOnCurve3d[] arcPts = arc.GetSamplePoints(13);
+                            for (int k = 0; k < arcPts.Length; k++)
                             {
-                                AddGraphic(new Line(samplePts[k].Point, samplePts[k + 1].Point)
-                                {
-                                    ColorIndex = colorIndex,
-                                    LineWeight = lineWeight
-                                });
+                                Point3d p = arcPts[k].Point;
+                                if (sampledPts.Count == 0 || sampledPts[sampledPts.Count - 1].DistanceTo(p) > 1e-4)
+                                    sampledPts.Add(p);
                             }
                         }
+                    }
+
+                    if (sampledPts.Count >= 2)
+                    {
+                        AddScreenConstantPolyline(sampledPts, colorIndex, pixelThickness: 3.0, isClosed: pl.Closed);
                     }
                     return;
                 }
 
                 if (ent is Line ln)
                 {
-                    AddGraphic(new Line(ln.StartPoint, ln.EndPoint)
+                    if (ln.StartPoint.DistanceTo(ln.EndPoint) > 1e-4)
                     {
-                        ColorIndex = colorIndex,
-                        LineWeight = lineWeight
-                    });
+                        AddScreenConstantPolyline(new[] { ln.StartPoint, ln.EndPoint }, colorIndex, pixelThickness: 3.0);
+                    }
                     return;
                 }
 
@@ -876,15 +1036,9 @@ namespace process_pipeline.Utils
             double span = Math.Max(maxX - minX, maxY - minY);
             double pad = Math.Max(0.4, Math.Min(1.5, span * 0.03));
 
-            Point3d p1 = new Point3d(minX - pad, minY - pad, z);
-            Point3d p2 = new Point3d(maxX + pad, minY - pad, z);
-            Point3d p3 = new Point3d(maxX + pad, maxY + pad, z);
-            Point3d p4 = new Point3d(minX - pad, maxY + pad, z);
-
-            AddGraphic(new Line(p1, p2) { ColorIndex = colorIndex, LineWeight = lineWeight });
-            AddGraphic(new Line(p2, p3) { ColorIndex = colorIndex, LineWeight = lineWeight });
-            AddGraphic(new Line(p3, p4) { ColorIndex = colorIndex, LineWeight = lineWeight });
-            AddGraphic(new Line(p4, p1) { ColorIndex = colorIndex, LineWeight = lineWeight });
+            Point3d pMin = new Point3d(minX - pad, minY - pad, z);
+            Point3d pMax = new Point3d(maxX + pad, maxY + pad, z);
+            AddScreenConstantBoundsRect(pMin, pMax, colorIndex, pixelThickness: 3.0);
         }
 
         public static void RefreshDataGrid(

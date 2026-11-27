@@ -1632,9 +1632,9 @@ namespace Cad.Plugin
                                             var badgeC2 = maintBadges.FirstOrDefault(b => b.LabelText == "C[3420,33AE] DN500");
 
                                             bool singleMaintBadgesOk =
-                                                badgeA != null && badgeA.BorderColorIndex == 6 &&
-                                                badgeB != null && badgeB.BorderColorIndex == 4 &&
-                                                badgeBAtt != null && badgeBAtt.BorderColorIndex == 4 &&
+                                                badgeA != null && badgeA.BorderColorIndex == 4 &&
+                                                badgeB != null && badgeB.BorderColorIndex == 30 &&
+                                                badgeBAtt != null && badgeBAtt.BorderColorIndex == 30 && !badgeBAtt.AboveAnchor &&
                                                 badgeC1 != null && badgeC1.BorderColorIndex == 2 &&
                                                 badgeC2 != null && badgeC2.BorderColorIndex == 2 &&
                                                 badgeA.VerticalSlotOffset == 0 &&
@@ -1704,9 +1704,9 @@ namespace Cad.Plugin
                                                             !id.IsNull && string.Equals(id.Handle.ToString(), "102", StringComparison.OrdinalIgnoreCase));
 
                                                         real105SharedOk =
-                                                            b105 != null && b105.BorderColorIndex == 6 &&
-                                                            b162 != null && b162.BorderColorIndex == 6 &&
-                                                            b102 != null && b102.BorderColorIndex == 4 &&
+                                                            b105 != null && b105.BorderColorIndex == 4 && b105.AboveAnchor &&
+                                                            b162 != null && b162.BorderColorIndex == 3 && !b162.AboveAnchor &&
+                                                            b102 != null && b102.BorderColorIndex == 30 && b102.AboveAnchor &&
                                                             notInRelated;
                                                         process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphics();
                                                     }
@@ -1744,12 +1744,52 @@ namespace Cad.Plugin
                                             process_pipeline.Utils.GraphicManager.DrawIssueHighlights(badgeDb, new[] { descFallbackIssue });
                                             var fbBadges = process_pipeline.Utils.GraphicManager.ActiveTransientBadges.ToList();
                                             var bFbExtra = fbBadges.FirstOrDefault(b => b.LabelText == $"[{hDescFallback}]");
-                                            bool descFallbackOk = bFbExtra != null && bFbExtra.BorderColorIndex == 4;
+                                            bool descFallbackOk = bFbExtra != null && bFbExtra.BorderColorIndex == 30;
+
+                                            //    5c) 外部参考 CHKSURV (勘测管 C) 与 CHKPREV (上版管 B) 瞬态句柄标签验证
+                                            var survIssue = new CheckIssueItem
+                                            {
+                                                IssueId = $"MatchPipe:{hMainA}:0",
+                                                RuleId = "MatchPipe",
+                                                TargetObjectId = oidMainA,
+                                                TargetHandle = hMainA,
+                                                RulePayload = new process_pipeline.Commands.MatchPipeSegmentCheckItem
+                                                {
+                                                    SurveyHandles = new List<string> { "3420", "33AE" },
+                                                    SurveyDiameter = 500,
+                                                    RepresentativeLocation = new Point3d(50, 0, 0),
+                                                    RawCompareResult = new process_pipeline.Models.CompareResult
+                                                    {
+                                                        BestBasePolyline = new process_pipeline.Models.CadPolyline { Geometry = coincidentLine }
+                                                    }
+                                                }
+                                            };
+                                            process_pipeline.Utils.GraphicManager.DrawIssueHighlights(badgeDb, new[] { survIssue });
+                                            var survBadges = process_pipeline.Utils.GraphicManager.ActiveTransientBadges.ToList();
+                                            bool externalCOk = survBadges.Any(b => b.LabelText == "C[3420,33AE] DN500" && b.BorderColorIndex == 2);
+
+                                            var prevCompIssue = new CheckIssueItem
+                                            {
+                                                IssueId = $"CompareSegment:{hMainA}:ATTR_0",
+                                                RuleId = "CompareSegment",
+                                                TargetObjectId = oidMainA,
+                                                TargetHandle = hMainA,
+                                                RulePayload = new process_pipeline.Commands.HomologousPipeComparisonItem
+                                                {
+                                                    PreviousHandle = "1B31",
+                                                    PreviousDiameter = 1000,
+                                                    PreviousGeometry = coincidentLine,
+                                                    RepresentativeLocation = new Point3d(50, 0, 0)
+                                                }
+                                            };
+                                            process_pipeline.Utils.GraphicManager.DrawIssueHighlights(badgeDb, new[] { prevCompIssue });
+                                            var prevBadges = process_pipeline.Utils.GraphicManager.ActiveTransientBadges.ToList();
+                                            bool externalBOk = prevBadges.Any(b => b.LabelText == "B[1B31] DN1000" && b.BorderColorIndex == 30);
                                             process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphics();
 
                                             AssertTrue(
-                                                real105SharedOk && claimedLockBadgeOk && descFallbackOk,
-                                                "[描述提及句柄全量高亮] 实图105多段共标同步青色高亮并标出[102]且不污染反查、CHKRULE占锁管A1绿色标出、描述兜底自动提取本图句柄");
+                                                real105SharedOk && claimedLockBadgeOk && descFallbackOk && externalCOk && externalBOk,
+                                                "[描述提及与外部参考句柄全量高亮] 实图105亮青+162亮绿贴边+102亮橙不污染反查、CHKRULE占锁A1亮绿、CHKSURV外部C亮黄与CHKPREV外部B亮橙全部标出");
                                         }
                                     }
                                 }
