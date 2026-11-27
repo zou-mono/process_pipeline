@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Text;
 using Autodesk.AutoCAD.ApplicationServices;
@@ -261,6 +262,32 @@ namespace process_pipeline.Core.Config
         }
 
         /// <summary>
+        /// 更新并持久化主核查窗口 DataGrid 隐藏列配置至 Config.json（无头测试模式下仅更新内存，不污染宿主磁盘配置）。
+        /// </summary>
+        public static void SaveHiddenGridColumns(IEnumerable<string> hiddenColumns, bool persistToDisk = true)
+        {
+            lock (_syncRoot)
+            {
+                var cfg = Current;
+                if (cfg.Ui == null)
+                {
+                    cfg.Ui = new UiSettings();
+                }
+
+                cfg.Ui.HiddenGridColumns = (hiddenColumns ?? Enumerable.Empty<string>())
+                    .Where(k => !string.IsNullOrWhiteSpace(k))
+                    .Select(k => k.Trim())
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                if (persistToDisk && !IsHeadlessOrSuppressedUi)
+                {
+                    TryWriteCommentedConfigFile(ActiveConfigFilePath, cfg);
+                }
+            }
+        }
+
+        /// <summary>
         /// 校验 JSON 根节点中是否包含必要的图层配置节，防止用户将整个节点删空或拼写错误而静默失效。
         /// </summary>
         private static void ValidateRootJsonObject(JObject rootObj)
@@ -304,6 +331,11 @@ namespace process_pipeline.Core.Config
             if (config.Algorithms.PipeCompare == null) config.Algorithms.PipeCompare = new PipeCompareSettings();
             if (config.DataSources == null) config.DataSources = new DataSourceMemorySettings();
             if (config.Maintenance == null) config.Maintenance = new MaintenanceRuleSettings();
+            if (config.Ui == null) config.Ui = new UiSettings();
+            if (config.Ui.HiddenGridColumns == null)
+            {
+                config.Ui.HiddenGridColumns = new List<string>(UiSettings.DefaultHiddenGridColumns);
+            }
             if (config.Maintenance.GhztValues == null) config.Maintenance.GhztValues = new GhztValueMapping();
             if (config.Maintenance.SjlyCodes == null) config.Maintenance.SjlyCodes = new SjlyCodeMapping();
             if (config.Maintenance.Specialties == null || config.Maintenance.Specialties.Count == 0)
@@ -453,7 +485,7 @@ namespace process_pipeline.Core.Config
             sb.AppendLine();
 
             // 3. PlanningData
-            sb.AppendLine("  // 【规划数据】图层、颜色优先级（1=红/规划新建，5=蓝/现状，6=洋红/规划改扩建）与标注图层配置");
+            sb.AppendLine("  // 【新版数据】图层、颜色优先级（1=红/规划新建，5=蓝/现状，6=洋红/规划改扩建）与标注图层配置");
             sb.AppendLine("  \"PlanningData\": " + IndentJson(cfg.PlanningData, 2) + ",");
             sb.AppendLine();
 
@@ -479,7 +511,12 @@ namespace process_pipeline.Core.Config
 
             // 8. Maintenance
             sb.AppendLine("  // 【动态维护规则】多专业 0{专业}-* 图层映射、属性块名称、GHZT 中文状态与 SJLY 数字代码配置");
-            sb.AppendLine("  \"Maintenance\": " + IndentJson(cfg.Maintenance, 2));
+            sb.AppendLine("  \"Maintenance\": " + IndentJson(cfg.Maintenance, 2) + ",");
+            sb.AppendLine();
+
+            // 9. Ui
+            sb.AppendLine("  // 主核查窗口界面偏好配置（DataGrid 隐藏列记忆，空数组表示显示全部列）");
+            sb.AppendLine("  \"Ui\": " + IndentJson(cfg.Ui ?? new UiSettings(), 2));
 
             sb.AppendLine("}");
             return sb.ToString();

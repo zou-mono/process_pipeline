@@ -28,6 +28,116 @@
         <ResourceDictionary Source="/process_pipeline;component/Controls/CompositeSplitter/Styles.xaml"/>
       </ResourceDictionary.MergedDictionaries>
 
+      <!-- DataGrid 列绑定代理（DataGridColumn 不在视觉树中，通过 BindingProxy 访问 ViewModel） -->
+      <vm:BindingProxy x:Key="GridVmProxy" Data="{Binding}"/>
+
+      <!-- 表头专属右键列显示控制菜单（无框勾风格 + StaysOpenOnClick 连续勾选 + 至少保留 1 列防呆） -->
+      <ContextMenu x:Key="DataGridHeaderColumnChooserMenu"
+                   Style="{StaticResource CadContextMenuStyle}"
+                   Opened="HeaderColumnChooserMenu_Opened">
+        <ContextMenu.Resources>
+          <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+              <ResourceDictionary Source="/process_pipeline;component/Themes/App.xaml"/>
+            </ResourceDictionary.MergedDictionaries>
+          </ResourceDictionary>
+        </ContextMenu.Resources>
+        <MenuItem Header="编号"
+                  Command="{Binding ToggleGridColumnCommand}"
+                  CommandParameter="Id"
+                  IsEnabled="{Binding CanToggleIdColumn}"
+                  StaysOpenOnClick="True">
+          <MenuItem.Icon>
+            <ContentControl Template="{StaticResource IconTemplate.CheckMarkSmall}"
+                            Width="12" Height="12"
+                            HorizontalAlignment="Center" VerticalAlignment="Center"
+                            Focusable="False"
+                            Visibility="{Binding IdColumnVisibility}"/>
+          </MenuItem.Icon>
+        </MenuItem>
+        <MenuItem Header="核查类型"
+                  Command="{Binding ToggleGridColumnCommand}"
+                  CommandParameter="RuleName"
+                  IsEnabled="{Binding CanToggleRuleNameColumn}"
+                  StaysOpenOnClick="True">
+          <MenuItem.Icon>
+            <ContentControl Template="{StaticResource IconTemplate.CheckMarkSmall}"
+                            Width="12" Height="12"
+                            HorizontalAlignment="Center" VerticalAlignment="Center"
+                            Focusable="False"
+                            Visibility="{Binding RuleNameColumnVisibility}"/>
+          </MenuItem.Icon>
+        </MenuItem>
+        <MenuItem Header="状态"
+                  Command="{Binding ToggleGridColumnCommand}"
+                  CommandParameter="Status"
+                  IsEnabled="{Binding CanToggleStatusColumn}"
+                  StaysOpenOnClick="True">
+          <MenuItem.Icon>
+            <ContentControl Template="{StaticResource IconTemplate.CheckMarkSmall}"
+                            Width="12" Height="12"
+                            HorizontalAlignment="Center" VerticalAlignment="Center"
+                            Focusable="False"
+                            Visibility="{Binding StatusColumnVisibility}"/>
+          </MenuItem.Icon>
+        </MenuItem>
+        <MenuItem Header="数据源"
+                  Command="{Binding ToggleGridColumnCommand}"
+                  CommandParameter="DataSource"
+                  IsEnabled="{Binding CanToggleDataSourceColumn}"
+                  StaysOpenOnClick="True">
+          <MenuItem.Icon>
+            <ContentControl Template="{StaticResource IconTemplate.CheckMarkSmall}"
+                            Width="12" Height="12"
+                            HorizontalAlignment="Center" VerticalAlignment="Center"
+                            Focusable="False"
+                            Visibility="{Binding DataSourceColumnVisibility}"/>
+          </MenuItem.Icon>
+        </MenuItem>
+        <MenuItem Header="图层"
+                  Command="{Binding ToggleGridColumnCommand}"
+                  CommandParameter="Layer"
+                  IsEnabled="{Binding CanToggleLayerColumn}"
+                  StaysOpenOnClick="True">
+          <MenuItem.Icon>
+            <ContentControl Template="{StaticResource IconTemplate.CheckMarkSmall}"
+                            Width="12" Height="12"
+                            HorizontalAlignment="Center" VerticalAlignment="Center"
+                            Focusable="False"
+                            Visibility="{Binding LayerColumnVisibility}"/>
+          </MenuItem.Icon>
+        </MenuItem>
+        <MenuItem Header="位置坐标"
+                  Command="{Binding ToggleGridColumnCommand}"
+                  CommandParameter="Location"
+                  IsEnabled="{Binding CanToggleLocationColumn}"
+                  StaysOpenOnClick="True">
+          <MenuItem.Icon>
+            <ContentControl Template="{StaticResource IconTemplate.CheckMarkSmall}"
+                            Width="12" Height="12"
+                            HorizontalAlignment="Center" VerticalAlignment="Center"
+                            Focusable="False"
+                            Visibility="{Binding LocationColumnVisibility}"/>
+          </MenuItem.Icon>
+        </MenuItem>
+        <MenuItem Header="问题描述"
+                  Command="{Binding ToggleGridColumnCommand}"
+                  CommandParameter="Remark"
+                  IsEnabled="{Binding CanToggleRemarkColumn}"
+                  StaysOpenOnClick="True">
+          <MenuItem.Icon>
+            <ContentControl Template="{StaticResource IconTemplate.CheckMarkSmall}"
+                            Width="12" Height="12"
+                            HorizontalAlignment="Center" VerticalAlignment="Center"
+                            Focusable="False"
+                            Visibility="{Binding RemarkColumnVisibility}"/>
+          </MenuItem.Icon>
+        </MenuItem>
+        <Separator Style="{StaticResource CadContextMenuSeparatorStyle}"/>
+        <MenuItem Header="恢复默认列" Command="{Binding ResetDefaultColumnsCommand}"/>
+        <MenuItem Header="显示全部列" Command="{Binding ShowAllColumnsCommand}"/>
+      </ContextMenu>
+
       <!-- 统一尺寸（对标 AutoCAD 2019 AcLayer.dll 图层特性管理器：工具栏 26px，分区标题栏与表头同高 24px，状态栏 24px） -->
       <sys:Double x:Key="ToolbarHeight">26</sys:Double>
       <sys:Double x:Key="StatusBarHeight">24</sys:Double>
@@ -324,6 +434,7 @@
       <Style x:Key="{ComponentResourceKey ResourceId=DataGridSelectAllButtonStyle, TypeInTargetAssembly={x:Type DataGrid}}"
              TargetType="{x:Type Button}">
         <Setter Property="Background" Value="{DynamicResource Brush.DataGrid.Header.Background}" />
+        <Setter Property="ContextMenu" Value="{StaticResource DataGridHeaderColumnChooserMenu}"/>
         <Setter Property="Template">
           <Setter.Value>
             <ControlTemplate TargetType="{x:Type Button}">
@@ -360,6 +471,7 @@
       <Style TargetType="DataGridColumnHeader">
         <Setter Property="Background" Value="{DynamicResource Brush.DataGrid.Header.Background}"/>
         <Setter Property="Foreground" Value="{DynamicResource Brush.DataGrid.Header.Foreground}"/>
+        <Setter Property="ContextMenu" Value="{StaticResource DataGridHeaderColumnChooserMenu}"/>
         <Setter Property="FontWeight" Value="Normal"/>
         <Setter Property="FontSize" Value="12"/>
         <Setter Property="Height" Value="24"/>
@@ -1215,12 +1327,14 @@
                                   Binding="{Binding Id}"
                                   Width="64"
                                   MinWidth="50"
+                                  Visibility="{Binding Data.IdColumnVisibility, Source={StaticResource GridVmProxy}}"
                                   CellStyle="{StaticResource IdCellStyle}"
                                   ElementStyle="{StaticResource CenterText}"/>
               <DataGridTextColumn Header="核查类型"
                                   Binding="{Binding RuleName}"
                                   Width="96"
                                   MinWidth="76"
+                                  Visibility="{Binding Data.RuleNameColumnVisibility, Source={StaticResource GridVmProxy}}"
                                   CellStyle="{StaticResource RuleNameCellStyle}"
                                   ElementStyle="{StaticResource CenterText}"/>
               <!-- 状态列：渲染与左侧树一致的红/黄/蓝/灰白/翠绿彩色矢量圆点 -->
@@ -1229,6 +1343,7 @@
                                       MinWidth="72"
                                       SortMemberPath="Status"
                                       ClipboardContentBinding="{Binding Status}"
+                                      Visibility="{Binding Data.StatusColumnVisibility, Source={StaticResource GridVmProxy}}"
                                       CellStyle="{StaticResource StatusCellStyle}">
                 <DataGridTemplateColumn.CellTemplate>
                   <DataTemplate>
@@ -1250,25 +1365,29 @@
                                   Binding="{Binding DataSourceName}"
                                   Width="68"
                                   MinWidth="58"
+                                  Visibility="{Binding Data.DataSourceColumnVisibility, Source={StaticResource GridVmProxy}}"
                                   CellStyle="{StaticResource DataSourceCellStyle}"
                                   ElementStyle="{StaticResource CenterText}"/>
               <DataGridTextColumn Header="图层"
                                   Binding="{Binding Type}"
                                   Width="120"
                                   MinWidth="80"
+                                  Visibility="{Binding Data.LayerColumnVisibility, Source={StaticResource GridVmProxy}}"
                                   CellStyle="{StaticResource LayerCellStyle}"
                                   ElementStyle="{StaticResource CenterText}"/>
               <DataGridTextColumn Header="位置坐标"
                                   Binding="{Binding LocationText}"
                                   Width="130"
                                   MinWidth="90"
+                                  Visibility="{Binding Data.LocationColumnVisibility, Source={StaticResource GridVmProxy}}"
                                   CellStyle="{StaticResource LocationCellStyle}"
                                   ElementStyle="{StaticResource CenterText}"/>
               <DataGridTextColumn x:Name="colRemark"
-                                  Header="问题描述 / 备注"
+                                  Header="问题描述"
                                   Binding="{Binding Remark}"
                                   Width="Auto"
                                   MinWidth="280"
+                                  Visibility="{Binding Data.RemarkColumnVisibility, Source={StaticResource GridVmProxy}}"
                                   CellStyle="{StaticResource RemarkCellStyle}"
                                   ElementStyle="{StaticResource RemarkCellText}"/>
             </DataGrid.Columns>

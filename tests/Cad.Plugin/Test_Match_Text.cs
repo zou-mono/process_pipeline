@@ -769,20 +769,110 @@ namespace Cad.Plugin
                     submenu265Ok,
                     "[规划文字多候选右展开子菜单] 265(6候选标注)自动切换为右展开子菜单(6项)，选定后立即归档并支持Undo还原");
 
-                // 6. WPF XAML 实例化冒烟验证：在 STA 线程真实执行 new ucMainCheckWindow()（InitializeComponent），
-                //    杜绝任何缺失 StaticResource 键或 XAML 模板错误在编译期漏检
+                // 6. WPF XAML 实例化冒烟验证 + 表头右键列显示控制（BindingProxy / 默认 5 列 / 连续勾选 / 至少保留 1 列防呆 / Config.json 持久化）
                 System.Exception xamlLoadEx = null;
                 bool xamlWindowInitialized = false;
+                bool columnChooserVerified = false;
                 var staThread = new System.Threading.Thread(() =>
                 {
+                    var prevHiddenBackup = process_pipeline.Core.Config.ConfigManager.Current?.Ui?.HiddenGridColumns != null
+                        ? new List<string>(process_pipeline.Core.Config.ConfigManager.Current.Ui.HiddenGridColumns)
+                        : null;
                     try
                     {
+                        // 恢复默认隐藏列配置，验证真实 WPF DataGrid 通过 BindingProxy 自动应用默认 5 列显隐
+                        process_pipeline.Core.Config.ConfigManager.SaveHiddenGridColumns(
+                            process_pipeline.Core.Config.UiSettings.DefaultHiddenGridColumns,
+                            persistToDisk: false);
+
                         var win = new process_pipeline.Forms.ucMainCheckWindow();
-                        xamlWindowInitialized = win != null && win.DataContext != null;
+                        var vm = win.DataContext as process_pipeline.Forms.MainCheckWindowViewModel;
+                        var dg = win.FindName("dgIssues") as System.Windows.Controls.DataGrid;
+                        var headerMenu = win.TryFindResource("DataGridHeaderColumnChooserMenu") as System.Windows.Controls.ContextMenu;
+
+                        xamlWindowInitialized = win != null && vm != null && dg != null && headerMenu != null;
+
+                        if (xamlWindowInitialized && dg.Columns.Count == 7)
+                        {
+                            // 默认显示：编号(0)、状态(2)、数据源(3)、图层(4)、问题描述(6)；隐藏：核查类型(1)、位置坐标(5)
+                            bool defaultVisOk =
+                                dg.Columns[0].Visibility == System.Windows.Visibility.Visible &&
+                                dg.Columns[1].Visibility == System.Windows.Visibility.Collapsed &&
+                                dg.Columns[2].Visibility == System.Windows.Visibility.Visible &&
+                                dg.Columns[3].Visibility == System.Windows.Visibility.Visible &&
+                                dg.Columns[4].Visibility == System.Windows.Visibility.Visible &&
+                                dg.Columns[5].Visibility == System.Windows.Visibility.Collapsed &&
+                                dg.Columns[6].Visibility == System.Windows.Visibility.Visible &&
+                                string.Equals(dg.Columns[6].Header?.ToString(), "问题描述", StringComparison.Ordinal);
+
+                            // 验证表头右键菜单 7 个列开关均开启 StaysOpenOnClick="True"
+                            var toggleMenuItems = headerMenu.Items.OfType<System.Windows.Controls.MenuItem>()
+                                .Where(m => m.CommandParameter is string)
+                                .ToList();
+                            bool staysOpenOk = toggleMenuItems.Count == 7 && toggleMenuItems.All(m => m.StaysOpenOnClick);
+
+                            // 勾选显示“核查类型”和“位置坐标” -> 实际 DataGrid 列立即 Visible
+                            vm.ToggleGridColumnCommand.Execute("RuleName");
+                            vm.ToggleGridColumnCommand.Execute("Location");
+                            bool toggleShowOk =
+                                dg.Columns[1].Visibility == System.Windows.Visibility.Visible &&
+                                dg.Columns[5].Visibility == System.Windows.Visibility.Visible &&
+                                vm.VisibleGridColumnCount == 7;
+
+                            // 连续隐藏 6 列仅留最后 1 列（问题描述）-> 最后 1 列自动锁定不可取消
+                            vm.ToggleGridColumnCommand.Execute("Id");
+                            vm.ToggleGridColumnCommand.Execute("RuleName");
+                            vm.ToggleGridColumnCommand.Execute("Status");
+                            vm.ToggleGridColumnCommand.Execute("DataSource");
+                            vm.ToggleGridColumnCommand.Execute("Layer");
+                            vm.ToggleGridColumnCommand.Execute("Location");
+                            bool lastColLockedOk =
+                                vm.VisibleGridColumnCount == 1 &&
+                                !vm.CanToggleRemarkColumn &&
+                                !vm.ToggleGridColumnCommand.CanExecute("Remark");
+                            vm.ToggleGridColumn("Remark"); // 强制调用也必须被防呆拦截
+                            bool stillOneVisible = vm.VisibleGridColumnCount == 1 && dg.Columns[6].Visibility == System.Windows.Visibility.Visible;
+
+                            // 显示全部列 -> 7 列全显，且内存中 HiddenGridColumns 为空集合 []
+                            vm.ShowAllColumnsCommand.Execute(null);
+                            bool showAllOk =
+                                vm.VisibleGridColumnCount == 7 &&
+                                dg.Columns.All(c => c.Visibility == System.Windows.Visibility.Visible) &&
+                                process_pipeline.Core.Config.ConfigManager.Current.Ui.HiddenGridColumns.Count == 0;
+
+                            // 恢复默认列 -> 还原默认 5 列可见、2 列隐藏
+                            vm.ResetDefaultColumnsCommand.Execute(null);
+                            bool resetDefOk =
+                                vm.VisibleGridColumnCount == 5 &&
+                                dg.Columns[1].Visibility == System.Windows.Visibility.Collapsed &&
+                                dg.Columns[5].Visibility == System.Windows.Visibility.Collapsed;
+
+                            // 验证重新实例化新窗口时能自动记忆上次保存的隐藏列（如仅隐藏“图层”）
+                            vm.ToggleGridColumnCommand.Execute("RuleName");
+                            vm.ToggleGridColumnCommand.Execute("Location");
+                            vm.ToggleGridColumnCommand.Execute("Layer");
+                            var winReloaded = new process_pipeline.Forms.ucMainCheckWindow();
+                            var dgReloaded = winReloaded.FindName("dgIssues") as System.Windows.Controls.DataGrid;
+                            bool persistReloadOk =
+                                dgReloaded != null &&
+                                dgReloaded.Columns[1].Visibility == System.Windows.Visibility.Visible &&
+                                dgReloaded.Columns[4].Visibility == System.Windows.Visibility.Collapsed &&
+                                dgReloaded.Columns[5].Visibility == System.Windows.Visibility.Visible;
+
+                            columnChooserVerified = defaultVisOk && staysOpenOk && toggleShowOk &&
+                                                    lastColLockedOk && stillOneVisible && showAllOk &&
+                                                    resetDefOk && persistReloadOk;
+                        }
                     }
                     catch (System.Exception ex)
                     {
                         xamlLoadEx = ex;
+                    }
+                    finally
+                    {
+                        process_pipeline.Core.Config.ConfigManager.SaveHiddenGridColumns(
+                            prevHiddenBackup ?? new List<string>(process_pipeline.Core.Config.UiSettings.DefaultHiddenGridColumns),
+                            persistToDisk: false);
                     }
                 });
                 staThread.SetApartmentState(System.Threading.ApartmentState.STA);
@@ -794,6 +884,10 @@ namespace Cad.Plugin
                     xamlLoadEx == null
                         ? "[WPF XAML 实例化冒烟] STA 线程真实初始化 ucMainCheckWindow 成功，所有 StaticResource 与控件模板零解析异常"
                         : $"[WPF XAML 实例化冒烟] ucMainCheckWindow 初始化失败：{xamlLoadEx.GetBaseException().Message}");
+
+                AssertTrue(
+                    columnChooserVerified,
+                    "[表头右键列显示控制闭环] 默认5列显示/2列隐藏、StaysOpenOnClick连续勾选、至少保留1列防呆、全部显示/恢复默认及配置记忆100%生效");
             }
 
             string summaryText = $"[test_match_text] 测试完成：通过 {passedChecks} 项，失败 {failedChecks} 项。";

@@ -51,6 +51,11 @@ namespace process_pipeline.Core.Config
         public MaintenanceRuleSettings Maintenance { get; set; } = new MaintenanceRuleSettings();
 
         /// <summary>
+        /// 主核查窗口界面偏好配置（如右侧 DataGrid 列显示记忆）。
+        /// </summary>
+        public UiSettings Ui { get; set; } = new UiSettings();
+
+        /// <summary>
         /// 创建一份完整的标准默认配置实例。
         /// </summary>
         public static AppConfig CreateDefault()
@@ -73,6 +78,22 @@ namespace process_pipeline.Core.Config
         /// 跨图纸预核查时，平面坐标范围（Extents3d）最小重叠比例阈值（0~1）。
         /// </summary>
         public double MinExtentOverlapRatio { get; set; } = 0.05;
+    }
+
+    /// <summary>
+    /// 主核查窗口界面交互偏好配置（持久化至 Config.json 的 Ui 节点）。
+    /// </summary>
+    public class UiSettings
+    {
+        /// <summary>
+        /// 默认隐藏的 DataGrid 列标识（首次使用或点击“恢复默认列”时生效：隐藏核查类型与位置坐标，默认展示编号/状态/数据源/图层/问题描述）。
+        /// </summary>
+        public static readonly string[] DefaultHiddenGridColumns = { "RuleName", "Location" };
+
+        /// <summary>
+        /// 当前隐藏的 DataGrid 列标识列表（允许值：Id / RuleName / Status / DataSource / Layer / Location / Remark；空列表表示显示全部列）。
+        /// </summary>
+        public List<string> HiddenGridColumns { get; set; } = new List<string>(DefaultHiddenGridColumns);
     }
 
     /// <summary>

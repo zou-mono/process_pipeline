@@ -34,6 +34,23 @@ using AcadDb = Autodesk.AutoCAD.DatabaseServices;
 namespace process_pipeline.Forms
 {
     /// <summary>
+    /// WPF 绑定代理（用于将不在 VisualTree 中的 DataGridColumn.Visibility 干净绑定至 MainCheckWindowViewModel）。
+    /// </summary>
+    public sealed class BindingProxy : Freezable
+    {
+        protected override Freezable CreateInstanceCore() => new BindingProxy();
+
+        public object Data
+        {
+            get => GetValue(DataProperty);
+            set => SetValue(DataProperty, value);
+        }
+
+        public static readonly DependencyProperty DataProperty =
+            DependencyProperty.Register(nameof(Data), typeof(object), typeof(BindingProxy), new UIPropertyMetadata(null));
+    }
+
+    /// <summary>
     /// 图层选择二级菜单左侧色块模型（对应 CAD 原生图层管理器中的 11×11 真实颜色填充小方块）。
     /// </summary>
     public sealed class PlanLayerColorSwatch
@@ -81,6 +98,16 @@ namespace process_pipeline.Forms
                 }
             }
             this.DataContext = _vm;
+            if (TryFindResource("GridVmProxy") is BindingProxy gridProxy)
+            {
+                gridProxy.Data = _vm;
+            }
+            _vm.GridColumnsVisibilityChanged += () =>
+            {
+                Dispatcher.BeginInvoke(
+                    new Action(UpdateRemarkColumnMinWidth),
+                    System.Windows.Threading.DispatcherPriority.Loaded);
+            };
         }
 
         // 【保留】：接口实现，用于外部更新数据
@@ -226,6 +253,7 @@ namespace process_pipeline.Forms
         private void UpdateRemarkColumnMinWidth()
         {
             if (dgIssues == null || colRemark == null || dgIssues.ActualWidth <= 0) return;
+            if (colRemark.Visibility != System.Windows.Visibility.Visible) return;
 
             double otherColsWidth = dgIssues.RowHeaderWidth;
             foreach (DataGridColumn col in dgIssues.Columns)
@@ -249,12 +277,48 @@ namespace process_pipeline.Forms
             _vm.ContextTargetRow = null;
 
             DependencyObject dep = e.OriginalSource as DependencyObject;
-            while (dep != null && !(dep is DataGridRow))
+            DependencyObject headerHit = null;
+            DataGridRow hitRow = null;
+            while (dep != null)
             {
+                if (dep is System.Windows.Controls.Primitives.DataGridColumnHeader ||
+                    dep is System.Windows.Controls.Primitives.DataGridColumnHeadersPresenter)
+                {
+                    headerHit = dep;
+                    break;
+                }
+                if (dep is Button btn &&
+                    btn.Command == DataGrid.SelectAllCommand)
+                {
+                    headerHit = btn;
+                    break;
+                }
+                if (dep is DataGridRow foundRow)
+                {
+                    hitRow = foundRow;
+                    break;
+                }
                 dep = VisualTreeHelper.GetParent(dep);
             }
 
-            if (dep is DataGridRow row)
+            if (headerHit != null)
+            {
+                // 表头区域右键：彻底交由专属表头列显示菜单处理，绝不触发行右键逻辑
+                if (headerHit is System.Windows.Controls.Primitives.DataGridColumnHeadersPresenter)
+                {
+                    e.Handled = true;
+                    if (TryFindResource("DataGridHeaderColumnChooserMenu") is ContextMenu headerMenu)
+                    {
+                        CadThemes.SyncContextMenuTheme(headerMenu);
+                        headerMenu.DataContext = _vm;
+                        headerMenu.PlacementTarget = headerHit as UIElement ?? dgIssues;
+                        headerMenu.IsOpen = true;
+                    }
+                }
+                return;
+            }
+
+            if (hitRow is DataGridRow row)
             {
                 dgIssues.Tag = row;
                 _vm.ContextTargetRow = row.Item as PipeRowVm;
@@ -305,13 +369,17 @@ namespace process_pipeline.Forms
             }
             else
             {
-                // 点击在表格空白处或表头时：保持菜单 DataContext 正确并刷新按钮可用性（不清空跨节点选择快照）
-                if (dgIssues.ContextMenu != null)
-                {
-                    CadThemes.SyncContextMenuTheme(dgIssues.ContextMenu);
-                    dgIssues.ContextMenu.DataContext = _vm;
-                }
-                _vm.NotifyUndoRedoStateChanged();
+                // 点击在表格数据区空白处（非表头且无数据行）：不弹出失效的行级操作菜单
+                e.Handled = true;
+            }
+        }
+
+        private void HeaderColumnChooserMenu_Opened(object sender, RoutedEventArgs e)
+        {
+            if (sender is ContextMenu cm)
+            {
+                CadThemes.SyncContextMenuTheme(cm);
+                cm.DataContext = _vm;
             }
         }
 
@@ -731,6 +799,175 @@ namespace process_pipeline.Forms
         public ICommand CadSelectionChangedCommand { get; }
         public ICommand ShowAllRowsCommand { get; }
         public ICommand ShowSelectedRowsCommand { get; }
+        public ICommand ToggleGridColumnCommand { get; }
+        public ICommand ResetDefaultColumnsCommand { get; }
+        public ICommand ShowAllColumnsCommand { get; }
+
+        /// <summary>
+        /// 当 DataGrid 任意列显隐状态变化时触发（通知 View 重算“问题描述”列剩余宽度）。
+        /// </summary>
+        public event Action GridColumnsVisibilityChanged;
+
+        public const string ColKeyId = "Id";
+        public const string ColKeyRuleName = "RuleName";
+        public const string ColKeyStatus = "Status";
+        public const string ColKeyDataSource = "DataSource";
+        public const string ColKeyLayer = "Layer";
+        public const string ColKeyLocation = "Location";
+        public const string ColKeyRemark = "Remark";
+
+        private static readonly string[] AllGridColumnKeys =
+        {
+            ColKeyId,
+            ColKeyRuleName,
+            ColKeyStatus,
+            ColKeyDataSource,
+            ColKeyLayer,
+            ColKeyLocation,
+            ColKeyRemark
+        };
+
+        private readonly HashSet<string> _hiddenGridColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        public System.Windows.Visibility IdColumnVisibility => GetGridColumnVisibility(ColKeyId);
+        public System.Windows.Visibility RuleNameColumnVisibility => GetGridColumnVisibility(ColKeyRuleName);
+        public System.Windows.Visibility StatusColumnVisibility => GetGridColumnVisibility(ColKeyStatus);
+        public System.Windows.Visibility DataSourceColumnVisibility => GetGridColumnVisibility(ColKeyDataSource);
+        public System.Windows.Visibility LayerColumnVisibility => GetGridColumnVisibility(ColKeyLayer);
+        public System.Windows.Visibility LocationColumnVisibility => GetGridColumnVisibility(ColKeyLocation);
+        public System.Windows.Visibility RemarkColumnVisibility => GetGridColumnVisibility(ColKeyRemark);
+
+        public bool CanToggleIdColumn => CanToggleGridColumn(ColKeyId);
+        public bool CanToggleRuleNameColumn => CanToggleGridColumn(ColKeyRuleName);
+        public bool CanToggleStatusColumn => CanToggleGridColumn(ColKeyStatus);
+        public bool CanToggleDataSourceColumn => CanToggleGridColumn(ColKeyDataSource);
+        public bool CanToggleLayerColumn => CanToggleGridColumn(ColKeyLayer);
+        public bool CanToggleLocationColumn => CanToggleGridColumn(ColKeyLocation);
+        public bool CanToggleRemarkColumn => CanToggleGridColumn(ColKeyRemark);
+
+        public int VisibleGridColumnCount => AllGridColumnKeys.Count(k => !_hiddenGridColumns.Contains(k));
+
+        public bool IsGridColumnVisible(string columnKey) =>
+            !string.IsNullOrWhiteSpace(columnKey) && !_hiddenGridColumns.Contains(columnKey);
+
+        private System.Windows.Visibility GetGridColumnVisibility(string columnKey) =>
+            IsGridColumnVisible(columnKey) ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+
+        public bool CanToggleGridColumn(string columnKey)
+        {
+            if (string.IsNullOrWhiteSpace(columnKey))
+                return false;
+
+            // 若该列当前隐藏，随时允许勾选显示；若当前显示，至少保留 1 列可见（防全关后表头消失）
+            if (_hiddenGridColumns.Contains(columnKey))
+                return true;
+
+            return VisibleGridColumnCount > 1;
+        }
+
+        public void LoadGridColumnVisibilityFromConfig()
+        {
+            _hiddenGridColumns.Clear();
+            var configured = ConfigManager.Current?.Ui?.HiddenGridColumns;
+            IEnumerable<string> source = configured ?? (IEnumerable<string>)UiSettings.DefaultHiddenGridColumns;
+
+            foreach (string key in source)
+            {
+                if (!string.IsNullOrWhiteSpace(key) &&
+                    AllGridColumnKeys.Any(valid => string.Equals(valid, key.Trim(), StringComparison.OrdinalIgnoreCase)))
+                {
+                    _hiddenGridColumns.Add(key.Trim());
+                }
+            }
+
+            // 防呆兜底：若配置文件被人工改坏导致全部 7 列隐藏，自动回退至默认 5 列
+            if (VisibleGridColumnCount == 0)
+            {
+                _hiddenGridColumns.Clear();
+                foreach (string defHidden in UiSettings.DefaultHiddenGridColumns)
+                {
+                    _hiddenGridColumns.Add(defHidden);
+                }
+            }
+
+            NotifyGridColumnVisibilityChanged();
+        }
+
+        public void ToggleGridColumn(string columnKey, bool persist = true)
+        {
+            if (string.IsNullOrWhiteSpace(columnKey))
+                return;
+
+            string canonical = AllGridColumnKeys.FirstOrDefault(
+                k => string.Equals(k, columnKey.Trim(), StringComparison.OrdinalIgnoreCase));
+            if (string.IsNullOrEmpty(canonical))
+                return;
+
+            if (_hiddenGridColumns.Contains(canonical))
+            {
+                _hiddenGridColumns.Remove(canonical);
+            }
+            else
+            {
+                if (VisibleGridColumnCount <= 1)
+                    return;
+                _hiddenGridColumns.Add(canonical);
+            }
+
+            NotifyGridColumnVisibilityChanged();
+            if (persist)
+            {
+                ConfigManager.SaveHiddenGridColumns(_hiddenGridColumns);
+            }
+        }
+
+        public void ResetDefaultGridColumns(bool persist = true)
+        {
+            _hiddenGridColumns.Clear();
+            foreach (string defHidden in UiSettings.DefaultHiddenGridColumns)
+            {
+                _hiddenGridColumns.Add(defHidden);
+            }
+
+            NotifyGridColumnVisibilityChanged();
+            if (persist)
+            {
+                ConfigManager.SaveHiddenGridColumns(_hiddenGridColumns);
+            }
+        }
+
+        public void ShowAllGridColumns(bool persist = true)
+        {
+            _hiddenGridColumns.Clear();
+            NotifyGridColumnVisibilityChanged();
+            if (persist)
+            {
+                ConfigManager.SaveHiddenGridColumns(_hiddenGridColumns);
+            }
+        }
+
+        private void NotifyGridColumnVisibilityChanged()
+        {
+            OnPropertyChanged(nameof(IdColumnVisibility));
+            OnPropertyChanged(nameof(RuleNameColumnVisibility));
+            OnPropertyChanged(nameof(StatusColumnVisibility));
+            OnPropertyChanged(nameof(DataSourceColumnVisibility));
+            OnPropertyChanged(nameof(LayerColumnVisibility));
+            OnPropertyChanged(nameof(LocationColumnVisibility));
+            OnPropertyChanged(nameof(RemarkColumnVisibility));
+
+            OnPropertyChanged(nameof(CanToggleIdColumn));
+            OnPropertyChanged(nameof(CanToggleRuleNameColumn));
+            OnPropertyChanged(nameof(CanToggleStatusColumn));
+            OnPropertyChanged(nameof(CanToggleDataSourceColumn));
+            OnPropertyChanged(nameof(CanToggleLayerColumn));
+            OnPropertyChanged(nameof(CanToggleLocationColumn));
+            OnPropertyChanged(nameof(CanToggleRemarkColumn));
+            OnPropertyChanged(nameof(VisibleGridColumnCount));
+
+            (ToggleGridColumnCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            GridColumnsVisibilityChanged?.Invoke();
+        }
 
         public MainCheckWindowViewModel()
         {
@@ -773,6 +1010,13 @@ namespace process_pipeline.Forms
             CadSelectionChangedCommand = new RelayCommand(_ => OnImpliedSelectionChanged());
             ShowAllRowsCommand = new RelayCommand(_ => SetShowSelectedOnlyMode(false));
             ShowSelectedRowsCommand = new RelayCommand(_ => SetShowSelectedOnlyMode(true));
+            ToggleGridColumnCommand = new RelayCommand(
+                param => ToggleGridColumn(param as string),
+                param => CanToggleGridColumn(param as string));
+            ResetDefaultColumnsCommand = new RelayCommand(_ => ResetDefaultGridColumns());
+            ShowAllColumnsCommand = new RelayCommand(_ => ShowAllGridColumns());
+
+            LoadGridColumnVisibilityFromConfig();
 
             // 挂载默认集合视图过滤器（WPF DataGrid 绑定 Rows 时会自动使用此 DefaultView）
             _rowsView = CollectionViewSource.GetDefaultView(Rows);
