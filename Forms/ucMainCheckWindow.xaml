@@ -266,41 +266,9 @@
         <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
       </Style>
 
-      <Style x:Key="IdCellText" TargetType="TextBlock" BasedOn="{StaticResource CenterText}">
-        <Setter Property="ToolTip" Value="{Binding IdToolTipText}"/>
-        <Setter Property="ToolTipService.InitialShowDelay" Value="180"/>
-        <Setter Property="ToolTipService.BetweenShowDelay" Value="60"/>
-        <Setter Property="ToolTipService.ShowDuration" Value="20000"/>
-      </Style>
-
-      <Style x:Key="RuleNameCellText" TargetType="TextBlock" BasedOn="{StaticResource CenterText}">
-        <Setter Property="ToolTip" Value="{Binding RuleNameToolTipText}"/>
-        <Setter Property="ToolTipService.InitialShowDelay" Value="180"/>
-        <Setter Property="ToolTipService.BetweenShowDelay" Value="60"/>
-        <Setter Property="ToolTipService.ShowDuration" Value="20000"/>
-      </Style>
-
-      <Style x:Key="LayerCellText" TargetType="TextBlock" BasedOn="{StaticResource CenterText}">
-        <Setter Property="ToolTip" Value="{Binding LayerToolTipText}"/>
-        <Setter Property="ToolTipService.InitialShowDelay" Value="180"/>
-        <Setter Property="ToolTipService.BetweenShowDelay" Value="60"/>
-        <Setter Property="ToolTipService.ShowDuration" Value="20000"/>
-      </Style>
-
-      <Style x:Key="LocationCellText" TargetType="TextBlock" BasedOn="{StaticResource CenterText}">
-        <Setter Property="ToolTip" Value="{Binding LocationToolTipText}"/>
-        <Setter Property="ToolTipService.InitialShowDelay" Value="180"/>
-        <Setter Property="ToolTipService.BetweenShowDelay" Value="60"/>
-        <Setter Property="ToolTipService.ShowDuration" Value="20000"/>
-      </Style>
-
       <Style x:Key="RemarkCellText" TargetType="TextBlock" BasedOn="{StaticResource LeftText}">
         <Setter Property="TextWrapping" Value="NoWrap"/>
         <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
-        <Setter Property="ToolTip" Value="{Binding RemarkToolTipText}"/>
-        <Setter Property="ToolTipService.InitialShowDelay" Value="150"/>
-        <Setter Property="ToolTipService.BetweenShowDelay" Value="50"/>
-        <Setter Property="ToolTipService.ShowDuration" Value="25000"/>
         <Style.Triggers>
           <!-- 选中行自动多行换行展开，未选中行保持 22px 单行紧凑高密度显示 -->
           <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=DataGridRow}}" Value="True">
@@ -509,12 +477,16 @@
       </Style>
 
       <!-- 单元格与整行选中/悬停样式（对齐 AutoCAD 2019 AcLayer.dll 22px 紧凑行高 + ListBoxSelectBackground / ListBoxHoverBackground） -->
-      <Style TargetType="DataGridCell">
+      <Style x:Key="BaseDataGridCellStyle" TargetType="DataGridCell">
         <Setter Property="BorderThickness" Value="0"/>
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="Foreground" Value="{DynamicResource Brush.DataGrid.Text.Foreground}"/>
         <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
         <Setter Property="SnapsToDevicePixels" Value="True"/>
+        <Setter Property="ToolTipService.InitialShowDelay" Value="200"/>
+        <Setter Property="ToolTipService.BetweenShowDelay" Value="600"/>
+        <Setter Property="ToolTipService.ShowDuration" Value="25000"/>
+        <EventSetter Event="RequestBringIntoView" Handler="DataGridCell_RequestBringIntoView"/>
         <Setter Property="Template">
           <Setter.Value>
             <ControlTemplate TargetType="DataGridCell">
@@ -539,6 +511,31 @@
             <Setter Property="Foreground" Value="{DynamicResource Brush.DataGrid.SelectedText.Foreground}"/>
           </DataTrigger>
         </Style.Triggers>
+      </Style>
+
+      <Style TargetType="DataGridCell" BasedOn="{StaticResource BaseDataGridCellStyle}"/>
+
+      <!-- 将悬停提示直接挂载至整格 DataGridCell（消除文字四周空白盲区，单元格间平滑切换零中断） -->
+      <Style x:Key="IdCellStyle" TargetType="DataGridCell" BasedOn="{StaticResource BaseDataGridCellStyle}">
+        <Setter Property="ToolTip" Value="{Binding IdToolTipText}"/>
+      </Style>
+      <Style x:Key="RuleNameCellStyle" TargetType="DataGridCell" BasedOn="{StaticResource BaseDataGridCellStyle}">
+        <Setter Property="ToolTip" Value="{Binding RuleNameToolTipText}"/>
+      </Style>
+      <Style x:Key="StatusCellStyle" TargetType="DataGridCell" BasedOn="{StaticResource BaseDataGridCellStyle}">
+        <Setter Property="ToolTip" Value="{Binding StatusToolTipText}"/>
+      </Style>
+      <Style x:Key="DataSourceCellStyle" TargetType="DataGridCell" BasedOn="{StaticResource BaseDataGridCellStyle}">
+        <Setter Property="ToolTip" Value="{Binding DataSourceToolTipText}"/>
+      </Style>
+      <Style x:Key="LayerCellStyle" TargetType="DataGridCell" BasedOn="{StaticResource BaseDataGridCellStyle}">
+        <Setter Property="ToolTip" Value="{Binding LayerToolTipText}"/>
+      </Style>
+      <Style x:Key="LocationCellStyle" TargetType="DataGridCell" BasedOn="{StaticResource BaseDataGridCellStyle}">
+        <Setter Property="ToolTip" Value="{Binding LocationToolTipText}"/>
+      </Style>
+      <Style x:Key="RemarkCellStyle" TargetType="DataGridCell" BasedOn="{StaticResource BaseDataGridCellStyle}">
+        <Setter Property="ToolTip" Value="{Binding RemarkToolTipText}"/>
       </Style>
 
       <Style TargetType="DataGridRow">
@@ -1218,28 +1215,27 @@
                                   Binding="{Binding Id}"
                                   Width="64"
                                   MinWidth="50"
-                                  ElementStyle="{StaticResource IdCellText}"/>
+                                  CellStyle="{StaticResource IdCellStyle}"
+                                  ElementStyle="{StaticResource CenterText}"/>
               <DataGridTextColumn Header="核查类型"
                                   Binding="{Binding RuleName}"
                                   Width="96"
                                   MinWidth="76"
-                                  ElementStyle="{StaticResource RuleNameCellText}"/>
+                                  CellStyle="{StaticResource RuleNameCellStyle}"
+                                  ElementStyle="{StaticResource CenterText}"/>
               <!-- 状态列：渲染与左侧树一致的红/黄/蓝/灰白/翠绿彩色矢量圆点 -->
               <DataGridTemplateColumn Header="状态"
                                       Width="84"
                                       MinWidth="72"
                                       SortMemberPath="Status"
-                                      ClipboardContentBinding="{Binding Status}">
+                                      ClipboardContentBinding="{Binding Status}"
+                                      CellStyle="{StaticResource StatusCellStyle}">
                 <DataGridTemplateColumn.CellTemplate>
                   <DataTemplate>
                     <StackPanel Orientation="Horizontal"
                                 HorizontalAlignment="Center"
                                 VerticalAlignment="Center"
-                                Margin="4,0,4,0"
-                                ToolTip="{Binding StatusToolTipText}"
-                                ToolTipService.InitialShowDelay="180"
-                                ToolTipService.BetweenShowDelay="60"
-                                ToolTipService.ShowDuration="20000">
+                                Margin="4,0,4,0">
                       <Ellipse Width="8"
                                Height="8"
                                Fill="{Binding StatusBrush}"
@@ -1250,21 +1246,30 @@
                   </DataTemplate>
                 </DataGridTemplateColumn.CellTemplate>
               </DataGridTemplateColumn>
+              <DataGridTextColumn Header="数据源"
+                                  Binding="{Binding DataSourceName}"
+                                  Width="68"
+                                  MinWidth="58"
+                                  CellStyle="{StaticResource DataSourceCellStyle}"
+                                  ElementStyle="{StaticResource CenterText}"/>
               <DataGridTextColumn Header="图层"
                                   Binding="{Binding Type}"
                                   Width="120"
                                   MinWidth="80"
-                                  ElementStyle="{StaticResource LayerCellText}"/>
+                                  CellStyle="{StaticResource LayerCellStyle}"
+                                  ElementStyle="{StaticResource CenterText}"/>
               <DataGridTextColumn Header="位置坐标"
                                   Binding="{Binding LocationText}"
                                   Width="130"
                                   MinWidth="90"
-                                  ElementStyle="{StaticResource LocationCellText}"/>
+                                  CellStyle="{StaticResource LocationCellStyle}"
+                                  ElementStyle="{StaticResource CenterText}"/>
               <DataGridTextColumn x:Name="colRemark"
                                   Header="问题描述 / 备注"
                                   Binding="{Binding Remark}"
                                   Width="Auto"
                                   MinWidth="280"
+                                  CellStyle="{StaticResource RemarkCellStyle}"
                                   ElementStyle="{StaticResource RemarkCellText}"/>
             </DataGrid.Columns>
           </DataGrid>

@@ -99,6 +99,12 @@ namespace process_pipeline.Models
         public string TargetHandle { get; set; }
 
         /// <summary>
+        /// 问题所属数据源名称（统一口径："新版数据" / "上版数据" / "勘测数据"）。
+        /// 用于左侧【图层】树按“数据源 -> 图层”两级分组筛选及右侧表格【数据源】列展示，防止新版与上版同名图层混淆。
+        /// </summary>
+        public string DataSourceName { get; set; } = "新版数据";
+
+        /// <summary>
         /// 管线所属图层或业务分类名称（如 "给水"、"排水"、"3-污水管-现状"）。
         /// 对应主核查窗口（ucMainCheckWindow）左侧图层树节点与表格的“类型/图层”列。
         /// </summary>
@@ -227,6 +233,14 @@ namespace process_pipeline.Models
         }
 
         /// <summary>
+        /// 获取规范化的数据源显示名称（默认 "新版数据"）。
+        /// </summary>
+        public string GetDataSourceDisplayName()
+        {
+            return !string.IsNullOrWhiteSpace(DataSourceName) ? DataSourceName.Trim() : "新版数据";
+        }
+
+        /// <summary>
         /// 获取当前问题所属核查类型的中文显示名称（Commit 5.1）。
         /// </summary>
         public string GetRuleDisplayName()
@@ -245,7 +259,7 @@ namespace process_pipeline.Models
                 case "MatchPipe":
                     return "勘测管径核查";
                 case "CompareSegment":
-                    return "上版管线核查";
+                    return "上版数据核查";
                 case "MaintainPipe":
                     return "业务规则核查";
                 default:
@@ -358,6 +372,7 @@ namespace process_pipeline.Models
                 Level = this.Level,
                 TargetObjectId = this.TargetObjectId,
                 TargetHandle = this.TargetHandle,
+                DataSourceName = this.DataSourceName,
                 LayerName = this.LayerName,
                 RelatedObjectIds = this.RelatedObjectIds != null
                     ? new List<ObjectId>(this.RelatedObjectIds)

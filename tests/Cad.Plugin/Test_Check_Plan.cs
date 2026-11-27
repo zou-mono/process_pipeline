@@ -926,6 +926,113 @@ namespace Cad.Plugin
                 }
             }
 
+            // =========================================================================
+            // 场景 9：验证左侧【图层】树按“数据源 -> 图层”两级分组、点击数据源节点按数据文件筛选及新版/上版同名图层隔离
+            // =========================================================================
+            Logger.Info("--- 场景 9：验证左侧【图层】树两级分组（数据源 -> 图层）、数据源筛选与同名图层彻底隔离 ---");
+            {
+                var mixedIssues = new List<CheckIssueItem>
+                {
+                    new CheckIssueItem
+                    {
+                        IssueId = "CheckPlan:NEW_1:0",
+                        RuleId = PlanDataCheckService.DefaultRuleId,
+                        RuleName = PlanDataCheckService.DefaultRuleName,
+                        TargetHandle = "1A3",
+                        DataSourceName = "新版数据",
+                        LayerName = "0污水-已核实需新增",
+                        Status = IssueReviewStatus.Pending,
+                        Description = "新版未入库管线",
+                        Remark = "新版未入库管线"
+                    },
+                    new CheckIssueItem
+                    {
+                        IssueId = "CheckPlan:NEW_2:0",
+                        RuleId = PlanDataCheckService.DefaultRuleId,
+                        RuleName = PlanDataCheckService.DefaultRuleName,
+                        TargetHandle = "139",
+                        DataSourceName = "新版数据",
+                        LayerName = "3-污水管-现状",
+                        Status = IssueReviewStatus.Pending,
+                        Description = "新版颜色不一致",
+                        Remark = "新版颜色不一致"
+                    },
+                    new CheckIssueItem
+                    {
+                        IssueId = "CompareSegment:PREV_B1:MISSING",
+                        RuleId = CompareSegmentService.DefaultRuleId,
+                        RuleName = CompareSegmentService.DefaultRuleName,
+                        TargetHandle = "上版_B1",
+                        DataSourceName = "上版数据",
+                        LayerName = "0污水-已核实需新增",
+                        Status = IssueReviewStatus.Pending,
+                        Description = "上版管段在新版中缺失",
+                        Remark = "上版管段在新版中缺失"
+                    },
+                    new CheckIssueItem
+                    {
+                        IssueId = "CompareSegment:PREV_B2:MISSING",
+                        RuleId = CompareSegmentService.DefaultRuleId,
+                        RuleName = CompareSegmentService.DefaultRuleName,
+                        TargetHandle = "上版_B2",
+                        DataSourceName = "上版数据",
+                        LayerName = "0污水-规划新建",
+                        Status = IssueReviewStatus.Pending,
+                        Description = "上版管段在新版中缺失2",
+                        Remark = "上版管段在新版中缺失2"
+                    }
+                };
+
+                var vm9 = new process_pipeline.Forms.MainCheckWindowViewModel();
+                vm9.UpdateFromIssueItems(mixedIssues, isIncremental: false);
+
+                var layerRoot9 = vm9.TreeNodes.FirstOrDefault(n => n.FilterKind == process_pipeline.Forms.TreeFilterKind.LayerRoot);
+                var newDsNode = layerRoot9?.Children.FirstOrDefault(c => c.FilterKind == process_pipeline.Forms.TreeFilterKind.DataSourceCategory && c.DataSourceFilter == "新版数据");
+                var prevDsNode = layerRoot9?.Children.FirstOrDefault(c => c.FilterKind == process_pipeline.Forms.TreeFilterKind.DataSourceCategory && c.DataSourceFilter == "上版数据");
+                var newSameLayerNode = newDsNode?.Children.FirstOrDefault(c => c.FilterKind == process_pipeline.Forms.TreeFilterKind.LayerItem && c.LayerFilter == "0污水-已核实需新增");
+                var prevSameLayerNode = prevDsNode?.Children.FirstOrDefault(c => c.FilterKind == process_pipeline.Forms.TreeFilterKind.LayerItem && c.LayerFilter == "0污水-已核实需新增");
+
+                bool treeStructureOk =
+                    layerRoot9 != null &&
+                    layerRoot9.Children.Count == 2 &&
+                    ReferenceEquals(layerRoot9.Children[0], newDsNode) &&
+                    ReferenceEquals(layerRoot9.Children[1], prevDsNode) &&
+                    newDsNode.CountText == "(2)" &&
+                    prevDsNode.CountText == "(2)" &&
+                    newSameLayerNode != null && newSameLayerNode.CountText == "(1)" &&
+                    prevSameLayerNode != null && prevSameLayerNode.CountText == "(1)";
+
+                // 1) 点击【新版数据】节点 -> 仅显示新版数据 2 行
+                vm9.SelectedTreeNode = newDsNode;
+                var visNewDs = vm9.GetVisibleRows();
+                bool filterNewDsOk = visNewDs.Count == 2 && visNewDs.All(r => r.DataSourceName == "新版数据");
+
+                // 2) 点击【上版数据】节点 -> 仅显示上版数据 2 行
+                vm9.SelectedTreeNode = prevDsNode;
+                var visPrevDs = vm9.GetVisibleRows();
+                bool filterPrevDsOk = visPrevDs.Count == 2 && visPrevDs.All(r => r.DataSourceName == "上版数据");
+
+                // 3) 点击【上版数据 -> 0污水-已核实需新增】-> 仅显示上版同名图层 1 行（严禁混入新版 1A3）
+                vm9.SelectedTreeNode = prevSameLayerNode;
+                var visPrevSameLayer = vm9.GetVisibleRows();
+                bool isolatePrevLayerOk = visPrevSameLayer.Count == 1 && visPrevSameLayer[0].Id == "上版_B1" && visPrevSameLayer[0].DataSourceName == "上版数据";
+
+                // 4) 点击【新版数据 -> 0污水-已核实需新增】-> 仅显示新版同名图层 1 行（严禁混入上版_B1）
+                vm9.SelectedTreeNode = newSameLayerNode;
+                var visNewSameLayer = vm9.GetVisibleRows();
+                bool isolateNewLayerOk = visNewSameLayer.Count == 1 && visNewSameLayer[0].Id == "1A3" && visNewSameLayer[0].DataSourceName == "新版数据";
+
+                // 5) 点击【图层】根节点 -> 显示全部 4 条活动行；关键字搜“上版数据” -> 过滤为 2 行
+                vm9.SelectedTreeNode = layerRoot9;
+                bool filterRootOk = vm9.GetVisibleRows().Count == 4;
+                vm9.Keyword = "上版数据";
+                bool filterKeywordDsOk = vm9.GetVisibleRows().Count == 2 && vm9.GetVisibleRows().All(r => r.DataSourceName == "上版数据");
+
+                AssertTrue(
+                    treeStructureOk && filterNewDsOk && filterPrevDsOk && isolatePrevLayerOk && isolateNewLayerOk && filterRootOk && filterKeywordDsOk,
+                    "[数据源->图层两级树与筛选隔离] 点击数据源节点按数据文件筛选，点击子图层按(数据源+图层)精准隔离新版/上版同名图层");
+            }
+
             string finalSummary = $"[test_check_plan] 测试完成：通过 {passedChecks} 项，失败 {failedChecks} 项。";
             if (failedChecks == 0)
             {

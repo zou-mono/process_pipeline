@@ -147,6 +147,68 @@ namespace process_pipeline.Forms
             _vm?.NotifyUserGridInteraction();
         }
 
+        /// <summary>
+        /// 拦截 WPF DataGridCell 获得焦点时默认触发的 RequestBringIntoView：
+        /// 彻底消除点击较宽列（尤其是最后一列“问题描述 / 备注”）时表格自动向右横跳滚动的问题，
+        /// 将左右滚动控制权完全留给用户，同时保留键盘上下键切换行时的必要纵向滚动。
+        /// </summary>
+        private void DataGridCell_RequestBringIntoView(object sender, RequestBringIntoViewEventArgs e)
+        {
+            e.Handled = true;
+
+            if (dgIssues == null || !(sender is DataGridCell cell))
+                return;
+
+            // 仅在非鼠标点击（如键盘上下方向键）且目标行在视口纵向范围外时，执行纯纵向滚动（严格锁定 HorizontalOffset）
+            if (Mouse.LeftButton == MouseButtonState.Pressed || Mouse.RightButton == MouseButtonState.Pressed)
+                return;
+
+            DependencyObject cur = cell;
+            while (cur != null && !(cur is DataGridRow))
+            {
+                cur = VisualTreeHelper.GetParent(cur);
+            }
+
+            if (cur is DataGridRow row && row.Item != null)
+            {
+                ScrollViewer sv = FindVisualDescendant<ScrollViewer>(dgIssues);
+                if (sv != null && sv.ViewportHeight > 0)
+                {
+                    try
+                    {
+                        Point rel = row.TranslatePoint(new Point(0, 0), sv);
+                        bool verticallyVisible = rel.Y >= 0 && (rel.Y + row.ActualHeight) <= sv.ViewportHeight;
+                        if (!verticallyVisible)
+                        {
+                            double savedH = sv.HorizontalOffset;
+                            dgIssues.ScrollIntoView(row.Item);
+                            if (Math.Abs(sv.HorizontalOffset - savedH) > 0.5)
+                            {
+                                sv.ScrollToHorizontalOffset(savedH);
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        private static T FindVisualDescendant<T>(DependencyObject root) where T : DependencyObject
+        {
+            if (root == null) return null;
+            int count = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                DependencyObject child = VisualTreeHelper.GetChild(root, i);
+                if (child is T typed)
+                    return typed;
+                T nested = FindVisualDescendant<T>(child);
+                if (nested != null)
+                    return nested;
+            }
+            return null;
+        }
+
         private bool _suppressRightClickSelectionChanged;
 
         private void DataGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1148,8 +1210,14 @@ namespace process_pipeline.Forms
 
                         if (scrollIntoView)
                         {
+                            ScrollViewer sv = FindGridScrollViewer(_grid);
+                            double savedH = sv?.HorizontalOffset ?? 0.0;
                             _grid.ScrollIntoView(targetList[0]);
                             _grid.UpdateLayout();
+                            if (sv != null && Math.Abs(sv.HorizontalOffset - savedH) > 0.5)
+                            {
+                                sv.ScrollToHorizontalOffset(savedH);
+                            }
                         }
 
                         if (_grid.SelectedItems.Count != targetList.Count)
@@ -1294,6 +1362,22 @@ namespace process_pipeline.Forms
         /// <summary>
         /// 编程方式设置当前多选行集合（供自动化测试或批量操作直接指定目标行集合）。
         /// </summary>
+        private static ScrollViewer FindGridScrollViewer(DependencyObject root)
+        {
+            if (root == null) return null;
+            int count = VisualTreeHelper.GetChildrenCount(root);
+            for (int i = 0; i < count; i++)
+            {
+                DependencyObject child = VisualTreeHelper.GetChild(root, i);
+                if (child is ScrollViewer sv)
+                    return sv;
+                ScrollViewer nested = FindGridScrollViewer(child);
+                if (nested != null)
+                    return nested;
+            }
+            return null;
+        }
+
         public void SetSelectedRows(IEnumerable<PipeRowVm> rows, bool syncCadSelection = false)
         {
             _pendingFilterSelectionGuard = true;
@@ -1579,13 +1663,22 @@ namespace process_pipeline.Forms
                         break;
 
                     case TreeFilterKind.LayerRoot:
-                        // 点击底部“按管线图层辅助筛选”根节点时：展示所有未归档的活动记录
+                        // 点击底部【图层】根节点时：展示所有未归档的活动记录
                         if (rowStatus == IssueReviewStatus.Resolved)
                             return false;
                         break;
 
+                    case TreeFilterKind.DataSourceCategory:
+                        // 点击【数据源】二级节点（如“新版数据”/“上版数据”/“勘测数据”）时：按数据文件来源精准筛选
+                        if (!string.Equals(row.DataSourceName, selectedNode.DataSourceFilter, StringComparison.OrdinalIgnoreCase))
+                            return false;
+                        break;
+
                     case TreeFilterKind.LayerItem:
-                        // 点击具体图层子节点时：匹配所属图层
+                        // 点击具体图层子节点时：同时匹配所属数据源与图层名称，彻底隔离新版/上版同名图层
+                        if (!string.IsNullOrWhiteSpace(selectedNode.DataSourceFilter) &&
+                            !string.Equals(row.DataSourceName, selectedNode.DataSourceFilter, StringComparison.OrdinalIgnoreCase))
+                            return false;
                         if (!string.Equals(row.Type, selectedNode.LayerFilter, StringComparison.OrdinalIgnoreCase))
                             return false;
                         break;
@@ -1622,12 +1715,13 @@ namespace process_pipeline.Forms
                 string kw = _keyword.Trim();
                 bool matchId = row.Id != null && row.Id.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0;
                 bool matchRule = row.RuleName != null && row.RuleName.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0;
+                bool matchDataSource = row.DataSourceName != null && row.DataSourceName.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0;
                 bool matchType = row.Type != null && row.Type.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0;
                 bool matchStatus = row.Status != null && row.Status.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0;
                 bool matchLoc = row.LocationText != null && row.LocationText.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0;
                 bool matchRemark = row.Remark != null && row.Remark.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0;
 
-                if (!matchId && !matchRule && !matchType && !matchStatus && !matchLoc && !matchRemark)
+                if (!matchId && !matchRule && !matchDataSource && !matchType && !matchStatus && !matchLoc && !matchRemark)
                     return false;
             }
 
@@ -2332,6 +2426,7 @@ namespace process_pipeline.Forms
             string prevRule = _selectedTreeNode?.RuleNameFilter;
             IssueReviewStatus? prevStatus = _selectedTreeNode?.StatusFilter;
             TreeFilterKind? prevKind = _selectedTreeNode?.FilterKind;
+            string prevDataSource = _selectedTreeNode?.DataSourceFilter;
             string prevLayer = _selectedTreeNode?.LayerFilter;
 
             TreeNodes.Clear();
@@ -2440,33 +2535,69 @@ namespace process_pipeline.Forms
                 TreeNodes.Add(ruleNode);
             }
 
-            // 2. 构建底部【图层】节点
+            // 2. 构建底部【图层】节点（按“数据源 -> 图层”两级分组，支持按数据源整组筛选与同名图层隔离）
             var layerRoot = new TreeNodeVm("图层")
             {
                 FilterKind = TreeFilterKind.LayerRoot,
                 IsExpanded = false
             };
 
-            var distinctLayers = Rows
-                .Select(r => r.Type)
-                .Where(t => !string.IsNullOrWhiteSpace(t))
-                .Distinct(StringComparer.OrdinalIgnoreCase);
+            var dataSourceGroups = Rows
+                .Where(r => r != null && !string.IsNullOrWhiteSpace(r.Type))
+                .GroupBy(
+                    r => !string.IsNullOrWhiteSpace(r.DataSourceName) ? r.DataSourceName.Trim() : "新版数据",
+                    StringComparer.OrdinalIgnoreCase)
+                .OrderBy(g => GetDataSourceSortOrder(g.Key))
+                .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase);
 
-            foreach (string layer in distinctLayers)
+            foreach (var dsGroup in dataSourceGroups)
             {
-                var layerNode = new TreeNodeVm(layer)
+                string dsName = dsGroup.Key;
+                var dsNode = new TreeNodeVm(dsName)
                 {
-                    FilterKind = TreeFilterKind.LayerItem,
-                    LayerFilter = layer
+                    FilterKind = TreeFilterKind.DataSourceCategory,
+                    DataSourceFilter = dsName,
+                    IsExpanded = true
                 };
-                layerRoot.Children.Add(layerNode);
 
-                if (prevKind == TreeFilterKind.LayerItem &&
-                    string.Equals(prevLayer, layer, StringComparison.OrdinalIgnoreCase))
+                var distinctLayers = dsGroup
+                    .Select(r => r.Type)
+                    .Where(t => !string.IsNullOrWhiteSpace(t))
+                    .Distinct(StringComparer.OrdinalIgnoreCase);
+
+                foreach (string layer in distinctLayers)
+                {
+                    var layerNode = new TreeNodeVm(layer)
+                    {
+                        FilterKind = TreeFilterKind.LayerItem,
+                        DataSourceFilter = dsName,
+                        LayerFilter = layer
+                    };
+                    dsNode.Children.Add(layerNode);
+
+                    if (prevKind == TreeFilterKind.LayerItem &&
+                        string.Equals(prevDataSource, dsName, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(prevLayer, layer, StringComparison.OrdinalIgnoreCase))
+                    {
+                        layerRoot.IsExpanded = true;
+                        dsNode.IsExpanded = true;
+                        nodeToSelect = layerNode;
+                    }
+                }
+
+                if (prevKind == TreeFilterKind.DataSourceCategory &&
+                    string.Equals(prevDataSource, dsName, StringComparison.OrdinalIgnoreCase))
                 {
                     layerRoot.IsExpanded = true;
-                    nodeToSelect = layerNode;
+                    nodeToSelect = dsNode;
                 }
+
+                layerRoot.Children.Add(dsNode);
+            }
+
+            if (prevKind == TreeFilterKind.LayerRoot)
+            {
+                nodeToSelect = layerRoot;
             }
 
             TreeNodes.Add(layerRoot);
@@ -2512,16 +2643,40 @@ namespace process_pipeline.Forms
                     int totalLayerActive = Rows.Count(r => (r.SourceIssue?.Status ?? IssueReviewStatus.Pending) != IssueReviewStatus.Resolved);
                     topNode.CountText = $"({totalLayerActive})";
 
-                    foreach (TreeNodeVm layerChild in topNode.Children)
+                    foreach (TreeNodeVm child in topNode.Children)
                     {
-                        if (layerChild.FilterKind == TreeFilterKind.LayerItem)
+                        if (child.FilterKind == TreeFilterKind.DataSourceCategory)
                         {
-                            int cnt = Rows.Count(r => string.Equals(r.Type, layerChild.LayerFilter, StringComparison.OrdinalIgnoreCase));
-                            layerChild.CountText = $"({cnt})";
+                            var dsRows = Rows
+                                .Where(r => string.Equals(r.DataSourceName, child.DataSourceFilter, StringComparison.OrdinalIgnoreCase))
+                                .ToList();
+                            child.CountText = $"({dsRows.Count})";
+
+                            foreach (TreeNodeVm layerChild in child.Children)
+                            {
+                                if (layerChild.FilterKind == TreeFilterKind.LayerItem)
+                                {
+                                    int cnt = dsRows.Count(r => string.Equals(r.Type, layerChild.LayerFilter, StringComparison.OrdinalIgnoreCase));
+                                    layerChild.CountText = $"({cnt})";
+                                }
+                            }
+                        }
+                        else if (child.FilterKind == TreeFilterKind.LayerItem)
+                        {
+                            int cnt = Rows.Count(r => string.Equals(r.Type, child.LayerFilter, StringComparison.OrdinalIgnoreCase));
+                            child.CountText = $"({cnt})";
                         }
                     }
                 }
             }
+        }
+
+        private static int GetDataSourceSortOrder(string dataSourceName)
+        {
+            if (string.Equals(dataSourceName, "新版数据", StringComparison.OrdinalIgnoreCase)) return 0;
+            if (string.Equals(dataSourceName, "上版数据", StringComparison.OrdinalIgnoreCase)) return 1;
+            if (string.Equals(dataSourceName, "勘测数据", StringComparison.OrdinalIgnoreCase)) return 2;
+            return 3;
         }
 
         public event PropertyChangedEventHandler PropertyChanged;
@@ -5916,7 +6071,8 @@ namespace process_pipeline.Forms
         RuleCategory = 1,
         RuleStatus = 2,
         LayerRoot = 3,
-        LayerItem = 4
+        LayerItem = 4,
+        DataSourceCategory = 5
     }
 
     /// <summary>
@@ -6058,6 +6214,7 @@ namespace process_pipeline.Forms
         public TreeFilterKind FilterKind { get; set; } = TreeFilterKind.AllSummary;
         public string RuleNameFilter { get; set; }
         public IssueReviewStatus? StatusFilter { get; set; }
+        public string DataSourceFilter { get; set; }
         public string LayerFilter { get; set; }
 
         public ObservableCollection<TreeNodeVm> Children { get; set; } = new ObservableCollection<TreeNodeVm>();
@@ -6082,6 +6239,7 @@ namespace process_pipeline.Forms
     {
         private string _id;
         private string _ruleName;
+        private string _dataSourceName = "新版数据";
         private string _type;
         private string _status;
         private string _locationText;
@@ -6108,6 +6266,7 @@ namespace process_pipeline.Forms
                 {
                     OnPropertyChanged(nameof(IdToolTipText));
                     OnPropertyChanged(nameof(RuleNameToolTipText));
+                    OnPropertyChanged(nameof(DataSourceToolTipText));
                     OnPropertyChanged(nameof(StatusToolTipText));
                     OnPropertyChanged(nameof(LayerToolTipText));
                     OnPropertyChanged(nameof(LocationToolTipText));
@@ -6129,6 +6288,24 @@ namespace process_pipeline.Forms
                     if (SourceIssue != null) SourceIssue.RuleName = value;
                     OnPropertyChanged(nameof(RuleNameToolTipText));
                     OnPropertyChanged(nameof(RemarkToolTipText));
+                }
+            }
+        }
+
+        /// <summary>
+        /// 问题所属数据源名称（新版数据 / 上版数据 / 勘测数据）。
+        /// </summary>
+        public string DataSourceName
+        {
+            get => _dataSourceName;
+            set
+            {
+                string normalized = !string.IsNullOrWhiteSpace(value) ? value.Trim() : "新版数据";
+                if (SetField(ref _dataSourceName, normalized))
+                {
+                    if (SourceIssue != null) SourceIssue.DataSourceName = normalized;
+                    OnPropertyChanged(nameof(DataSourceToolTipText));
+                    OnPropertyChanged(nameof(LayerToolTipText));
                 }
             }
         }
@@ -6245,10 +6422,18 @@ namespace process_pipeline.Forms
             string.IsNullOrWhiteSpace(_status) ? null : $"核查状态 [{_id}]\n{_status}";
 
         /// <summary>
+        /// 数据源单元格双层卡片悬停提示文本。
+        /// </summary>
+        public string DataSourceToolTipText =>
+            string.IsNullOrWhiteSpace(_dataSourceName) ? null : $"数据来源 [{_id}]\n{_dataSourceName}";
+
+        /// <summary>
         /// 图层单元格双层卡片悬停提示文本。
         /// </summary>
         public string LayerToolTipText =>
-            string.IsNullOrWhiteSpace(_type) ? null : $"所属图层 [{_id}]\n{_type}";
+            string.IsNullOrWhiteSpace(_type)
+                ? null
+                : $"所属图层 [{_id}]\n{(string.IsNullOrWhiteSpace(_dataSourceName) ? _type : $"{_dataSourceName} · {_type}")}";
 
         /// <summary>
         /// 位置坐标单元格双层卡片悬停提示文本。
@@ -6288,6 +6473,7 @@ namespace process_pipeline.Forms
             SourceIssue = issue;
             Id = !string.IsNullOrWhiteSpace(issue.TargetHandle) ? issue.TargetHandle : issue.IssueId;
             RuleName = issue.GetRuleDisplayName();
+            DataSourceName = issue.GetDataSourceDisplayName();
             Type = !string.IsNullOrWhiteSpace(issue.LayerName) ? issue.LayerName : issue.GetRuleDisplayName();
             Status = issue.GetStatusDisplayText();
             LocationText = issue.LocationText;

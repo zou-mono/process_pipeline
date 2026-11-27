@@ -86,7 +86,7 @@ namespace process_pipeline.Core.Config
         public string CheckPlan { get; set; } = "新版数据核查";
         public string MatchGroup { get; set; } = "图属标注核查";
         public string MatchPipe { get; set; } = "勘测管径核查";
-        public string CompareSegment { get; set; } = "上版管线核查";
+        public string CompareSegment { get; set; } = "上版数据核查";
         public string MaintainPipe { get; set; } = "业务规则核查";
         public string CheckQuality { get; set; } = "成果质量核验";
         public string SelectByHandle { get; set; } = "句柄定位选择";

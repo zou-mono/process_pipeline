@@ -63,6 +63,7 @@ namespace process_pipeline.Utils
             "编号",
             "核查类型",
             "核查状态",
+            "数据来源",
             "所属图层",
             "位置坐标",
             "问题描述 / 备注",
@@ -75,6 +76,7 @@ namespace process_pipeline.Utils
             "核查类型",
             "编号",
             "核查状态",
+            "数据来源",
             "所属图层",
             "位置坐标",
             "问题描述 / 备注",
@@ -226,6 +228,7 @@ namespace process_pipeline.Utils
                         string ruleName = !string.IsNullOrWhiteSpace(row.RuleName) ? row.RuleName : fallbackRuleName;
                         string id = row.Id ?? string.Empty;
                         string status = row.Status ?? string.Empty;
+                        string dataSource = !string.IsNullOrWhiteSpace(row.DataSourceName) ? row.DataSourceName : "新版数据";
                         string layer = row.Type ?? string.Empty;
                         string location = row.LocationText ?? "-";
                         string remark = row.Remark ?? string.Empty;
@@ -237,6 +240,7 @@ namespace process_pipeline.Utils
                             EscapeCsvField(ruleName),
                             EscapeCsvField(id),
                             EscapeCsvField(status),
+                            EscapeCsvField(dataSource),
                             EscapeCsvField(layer),
                             EscapeCsvField(location),
                             EscapeCsvField(remark),
@@ -365,7 +369,7 @@ namespace process_pipeline.Utils
             IReadOnlyList<PipeRowVm> rows,
             Encoding encoding)
         {
-            double[] colWidths = { 8.0, 12.0, 18.0, 12.0, 22.0, 22.0, 48.0, 44.0 };
+            double[] colWidths = { 8.0, 12.0, 18.0, 12.0, 12.0, 22.0, 22.0, 48.0, 44.0 };
             for (int c = 0; c < SheetColumnHeaders.Length; c++)
             {
                 colWidths[c] = Math.Max(colWidths[c], EstimateDisplayWidth(SheetColumnHeaders[c]) + 4.0);
@@ -377,13 +381,15 @@ namespace process_pipeline.Utils
                 {
                     if (row == null) continue;
                     string ruleName = !string.IsNullOrWhiteSpace(row.RuleName) ? row.RuleName : fallbackRuleName;
+                    string dataSource = !string.IsNullOrWhiteSpace(row.DataSourceName) ? row.DataSourceName : "新版数据";
                     colWidths[1] = Math.Min(24.0, Math.Max(colWidths[1], EstimateDisplayWidth(row.Id) + 3.0));
                     colWidths[2] = Math.Min(28.0, Math.Max(colWidths[2], EstimateDisplayWidth(ruleName) + 3.0));
                     colWidths[3] = Math.Min(16.0, Math.Max(colWidths[3], EstimateDisplayWidth(row.Status) + 3.0));
-                    colWidths[4] = Math.Min(36.0, Math.Max(colWidths[4], EstimateDisplayWidth(row.Type) + 3.0));
-                    colWidths[5] = Math.Min(32.0, Math.Max(colWidths[5], EstimateDisplayWidth(row.LocationText) + 3.0));
-                    colWidths[6] = Math.Min(75.0, Math.Max(colWidths[6], EstimateDisplayWidth(row.Remark) + 4.0));
-                    colWidths[7] = Math.Min(65.0, Math.Max(colWidths[7], EstimateDisplayWidth(row.SolutionText) + 4.0));
+                    colWidths[4] = Math.Min(18.0, Math.Max(colWidths[4], EstimateDisplayWidth(dataSource) + 3.0));
+                    colWidths[5] = Math.Min(36.0, Math.Max(colWidths[5], EstimateDisplayWidth(row.Type) + 3.0));
+                    colWidths[6] = Math.Min(32.0, Math.Max(colWidths[6], EstimateDisplayWidth(row.LocationText) + 3.0));
+                    colWidths[7] = Math.Min(75.0, Math.Max(colWidths[7], EstimateDisplayWidth(row.Remark) + 4.0));
+                    colWidths[8] = Math.Min(65.0, Math.Max(colWidths[8], EstimateDisplayWidth(row.SolutionText) + 4.0));
                 }
             }
 
@@ -445,10 +451,11 @@ namespace process_pipeline.Utils
                         WriteInlineStringCell(writer, "B" + rowNumStr, row.Id ?? string.Empty, styleIndex: 2);
                         WriteInlineStringCell(writer, "C" + rowNumStr, ruleName ?? string.Empty, styleIndex: 2);
                         WriteInlineStringCell(writer, "D" + rowNumStr, row.Status ?? string.Empty, styleIndex: 2);
-                        WriteInlineStringCell(writer, "E" + rowNumStr, row.Type ?? string.Empty, styleIndex: 3);
-                        WriteInlineStringCell(writer, "F" + rowNumStr, row.LocationText ?? "-", styleIndex: 2);
-                        WriteInlineStringCell(writer, "G" + rowNumStr, row.Remark ?? string.Empty, styleIndex: 3);
-                        WriteInlineStringCell(writer, "H" + rowNumStr, row.SolutionText ?? string.Empty, styleIndex: 3);
+                        WriteInlineStringCell(writer, "E" + rowNumStr, !string.IsNullOrWhiteSpace(row.DataSourceName) ? row.DataSourceName : "新版数据", styleIndex: 2);
+                        WriteInlineStringCell(writer, "F" + rowNumStr, row.Type ?? string.Empty, styleIndex: 3);
+                        WriteInlineStringCell(writer, "G" + rowNumStr, row.LocationText ?? "-", styleIndex: 2);
+                        WriteInlineStringCell(writer, "H" + rowNumStr, row.Remark ?? string.Empty, styleIndex: 3);
+                        WriteInlineStringCell(writer, "I" + rowNumStr, row.SolutionText ?? string.Empty, styleIndex: 3);
 
                         writer.Write("</row>");
                         rowNumber++;

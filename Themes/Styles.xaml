@@ -29,7 +29,7 @@
     <Setter Property="BorderBrush" Value="{DynamicResource Brush.ToolTip.Border}"/>
     <Setter Property="BorderThickness" Value="1"/>
     <Setter Property="Padding" Value="1"/>
-    <Setter Property="HasDropShadow" Value="True"/>
+    <Setter Property="HasDropShadow" Value="False"/>
     <Setter Property="SnapsToDevicePixels" Value="True"/>
     <Setter Property="UseLayoutRounding" Value="True"/>
     <Setter Property="TextOptions.TextFormattingMode" Value="Display"/>

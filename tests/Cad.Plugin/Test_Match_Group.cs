@@ -964,7 +964,7 @@ namespace Cad.Plugin
                             AssertTrue(
                                 csvExported &&
                                 hasUtf8Bom &&
-                                csvText.Contains("序号,核查类型,编号,核查状态,所属图层,位置坐标,问题描述 / 备注,推荐解决方案") &&
+                                csvText.Contains("序号,核查类型,编号,核查状态,数据来源,所属图层,位置坐标,问题描述 / 备注,推荐解决方案") &&
                                 csvText.Contains("图属标注核查") &&
                                 csvText.Contains("流向箭头核查") &&
                                 csvText.Contains("流向与箭头相反"),

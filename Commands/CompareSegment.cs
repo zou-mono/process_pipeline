@@ -36,7 +36,7 @@ namespace process_pipeline.Commands
                 showDialogOnBlocking: !ConfigManager.IsHeadlessOrSuppressedUi);
             if (planPreCheck.HasBlockingIssues)
             {
-                Doc.Editor?.WriteMessage("\n[上版管线核查] 当前图纸未检测到有效规划管线数据，已中止核查。\n");
+                Doc.Editor?.WriteMessage("\n[上版数据核查] 当前图纸未检测到有效新版数据管线，已中止核查。\n");
                 return;
             }
 
@@ -49,7 +49,7 @@ namespace process_pipeline.Commands
                     out _,
                     allowInteractiveDialog: true))
             {
-                Doc.Editor?.WriteMessage("\n[上版管线核查] 未指定有效的上版数据 DWG，操作已取消。\n");
+                Doc.Editor?.WriteMessage("\n[上版数据核查] 未指定有效的上版数据 DWG，操作已取消。\n");
                 return;
             }
 
@@ -202,7 +202,7 @@ namespace process_pipeline.Commands
     public class CompareSegmentService : CadBase<Dictionary<ObjectId, CheckIssueItem>>, ICheckRule
     {
         public const string DefaultRuleId = "CompareSegment";
-        public const string DefaultRuleName = "上版管线核查";
+        public const string DefaultRuleName = "上版数据核查";
 
         public const double DefaultDiameterToleranceMm = 1.0;
 
@@ -1062,7 +1062,8 @@ namespace process_pipeline.Commands
                     desc,
                     null,
                     grp.ToList(),
-                    existingIssuesById);
+                    existingIssuesById,
+                    dataSourceName: "上版数据");
 
                 report.PreviousMissingSegmentIssues.Add(missingIssue);
                 report.AllIssueItems.Add(missingIssue);
@@ -1241,7 +1242,8 @@ namespace process_pipeline.Commands
             string description,
             MatchItem helperLine,
             object payload,
-            Dictionary<string, CheckIssueItem> existingIssuesById)
+            Dictionary<string, CheckIssueItem> existingIssuesById,
+            string dataSourceName = "新版数据")
         {
             IssueReviewStatus status = IssueReviewStatus.Pending;
             string remark = description;
@@ -1271,6 +1273,7 @@ namespace process_pipeline.Commands
                 Level = level,
                 TargetObjectId = targetId,
                 TargetHandle = targetHandle,
+                DataSourceName = string.IsNullOrWhiteSpace(dataSourceName) ? "新版数据" : dataSourceName,
                 LayerName = layerName,
                 Location = location,
                 Diameter = diameter,
