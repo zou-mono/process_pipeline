@@ -122,7 +122,10 @@ namespace process_pipeline.Utils
 
             EnsureOverrulesRegistered();
 
-            var point = new DBPoint(spec.AnchorPoint);
+            var point = new DBPoint(spec.AnchorPoint)
+            {
+                ColorIndex = spec.BorderColorIndex
+            };
             if (point.UnmanagedObject != IntPtr.Zero)
             {
                 ActiveBadgeSpecs[point.UnmanagedObject] = spec;
@@ -144,6 +147,7 @@ namespace process_pipeline.Utils
             pl.AddVertexAt(3, new Point2d(spec.MinPoint.X, spec.MaxPoint.Y), 0, 0, 0);
             pl.Closed = true;
             pl.Elevation = spec.MinPoint.Z;
+            pl.ColorIndex = spec.ColorIndex;
 
             if (pl.UnmanagedObject != IntPtr.Zero)
             {
@@ -166,6 +170,7 @@ namespace process_pipeline.Utils
             }
             pl.Closed = spec.IsClosed;
             pl.Elevation = spec.Points[0].Z;
+            pl.ColorIndex = spec.ColorIndex;
 
             if (pl.UnmanagedObject != IntPtr.Zero)
             {
@@ -277,16 +282,16 @@ namespace process_pipeline.Utils
             {
                 case 4: // ArcGIS 亮青 (#00FFFF)：当前选中主目标管线（A / 本图主管线）
                     return new EntityColor(0, 255, 255);
-                case 3: // 亮绿 (#00FF66)：关联文字标注/属性块/箭头外框，及 CHKRULE 占锁对照规划管 A1
+                case 3: // 醒目亮绿 (#00FF66)：关联文字标注/属性块/箭头外框，及 CHKRULE 占锁对照规划管 A1
                     return new EntityColor(0, 255, 102);
-                case 30: // 亮橙 (#FF9E2C)：外部上版管线 B 及其 ws 块，及非维护规则对照/占用相邻管线
+                case 30: // 亮橙 (#FF9E2C)：外部上版管线 B 及其 ws 块，及非维护规则对照/占用相邻管线（如 [102]）
                     return new EntityColor(255, 158, 44);
                 case 2: // 亮黄 (#FFE600)：外部勘测管线 C
                     return new EntityColor(255, 230, 0);
+                case 6: // 亮洋红 (#FF55FF)
+                    return new EntityColor(255, 85, 255);
                 case 1: // 亮红 (#FF5555)：告警/配对连线锚定
                     return new EntityColor(255, 85, 85);
-                case 6: // 洋红（保留兼容）
-                    return new EntityColor(255, 95, 255);
                 default:
                     return new EntityColor(230, 235, 242);
             }
@@ -294,23 +299,8 @@ namespace process_pipeline.Utils
 
         internal static EntityColor ResolveRoleTextColor(short aciColorIndex)
         {
-            switch (aciColorIndex)
-            {
-                case 4:
-                    return new EntityColor(165, 255, 255);
-                case 3:
-                    return new EntityColor(155, 255, 190);
-                case 30:
-                    return new EntityColor(255, 214, 150);
-                case 2:
-                    return new EntityColor(255, 246, 145);
-                case 1:
-                    return new EntityColor(255, 175, 175);
-                case 6:
-                    return new EntityColor(255, 175, 255);
-                default:
-                    return new EntityColor(245, 248, 252);
-            }
+            // 句柄编号文字直接使用与外框完全一致的醒目高亮色，在深炭灰底框上高对比度一致呈现
+            return ResolveRoleBorderColor(aciColorIndex);
         }
 
         /// <summary>
@@ -435,6 +425,16 @@ namespace process_pipeline.Utils
             {
                 return false;
             }
+        }
+
+        public override int SetAttributes(Drawable drawable, DrawableTraits traits)
+        {
+            int attrs = base.SetAttributes(drawable, traits);
+            if (drawable != null && TransientHandleBadgeHost.HasPolySpec(drawable.UnmanagedObject))
+            {
+                attrs |= (int)(DrawableAttributes.ViewDependentViewportDraw | DrawableAttributes.RegenDraw);
+            }
+            return attrs;
         }
 
         public override bool WorldDraw(Drawable drawable, WorldDraw wd)
@@ -633,7 +633,16 @@ namespace process_pipeline.Utils
 
         public override int SetAttributes(Drawable drawable, DrawableTraits traits)
         {
-            return base.SetAttributes(drawable, traits);
+            int attrs = base.SetAttributes(drawable, traits);
+            if (drawable != null && TransientHandleBadgeHost.TryGetBadgeSpec(drawable.UnmanagedObject, out TransientHandleBadgeSpec spec) && spec != null)
+            {
+                attrs |= (int)(DrawableAttributes.ViewDependentViewportDraw | DrawableAttributes.RegenDraw);
+                if (traits is SubEntityTraits subTraits)
+                {
+                    subTraits.Color = spec.BorderColorIndex;
+                }
+            }
+            return attrs;
         }
 
         public override bool WorldDraw(Drawable drawable, WorldDraw wd)
@@ -709,7 +718,6 @@ namespace process_pipeline.Utils
                 Point3d p3 = origin + up * boxH;
 
                 EntityColor borderColor = TransientHandleBadgeHost.ResolveRoleBorderColor(spec.BorderColorIndex);
-                EntityColor textColor = TransientHandleBadgeHost.ResolveRoleTextColor(spec.BorderColorIndex);
 
                 // 1. 仅当标签因防重叠抬升错行（slot > 0）时绘制细引导短线，零缝隙贴边角标无需引导线
                 if (spec.VerticalSlotOffset > 0)
@@ -745,11 +753,13 @@ namespace process_pipeline.Utils
                     borderHalfT,
                     borderColor);
 
-                // 4. 清晰高对比度句柄文本
-                vd.SubEntityTraits.FillType = FillType.FillNever;
-                vd.SubEntityTraits.TrueColor = textColor;
-                Point3d textPos = origin + right * padX + up * (padY + textHeight * 0.08);
-                DrawBadgeText(vd, textPos, normal, right, textHeight, spec.LabelText);
+                // 4. 句柄文本：彻底绕开 AutoCAD 2019 DirectTopmost 下 Geometry.Text 忽略颜色固定变蓝的 AcGi 底层缺陷，
+                //    直接使用与外框完全一致的 Polygon 填充笔画矢量字库渲染（1.7px 屏幕恒定粗细、100% 精确与外框同色、零字体加载开销）
+                vd.SubEntityTraits.FillType = FillType.FillAlways;
+                vd.SubEntityTraits.Transparency = new Transparency(255);
+                vd.SubEntityTraits.TrueColor = borderColor;
+                Point3d textPos = origin + right * padX + up * padY;
+                DrawPolygonVectorText(vd, textPos, right, up, textHeight, worldPerPixel, spec.LabelText);
             }
             catch
             {
@@ -757,32 +767,110 @@ namespace process_pipeline.Utils
             }
         }
 
-        private static void DrawBadgeText(
+        private static readonly Dictionary<char, (double Advance, double[][][] Polylines)> VectorGlyphs = BuildVectorGlyphs();
+
+        private static void DrawPolygonVectorText(
             ViewportDraw vd,
-            Point3d textPos,
-            Vector3d normal,
-            Vector3d direction,
+            Point3d startPos,
+            Vector3d right,
+            Vector3d up,
             double textHeight,
+            double worldPerPixel,
             string labelText)
         {
-            try
+            if (string.IsNullOrEmpty(labelText))
+                return;
+
+            double halfStroke = 0.85 * worldPerPixel; // 1.7px 清晰加粗屏幕恒定笔画
+            double cursorX = 0.0;
+            double charSpacing = 0.14 * textHeight;
+
+            foreach (char rawCh in labelText)
             {
-                using (var textStyle = new TextStyle())
+                if (rawCh == ' ')
                 {
-                    textStyle.Font = new FontDescriptor("Microsoft YaHei", true, false, 134, 0);
-                    textStyle.TextSize = textHeight;
-                    textStyle.XScale = 1.0;
-                    byte _ = textStyle.LoadStyleRec;
-                    vd.Geometry.Text(textPos, normal, direction, labelText, false, textStyle);
-                    return;
+                    cursorX += 0.42 * textHeight;
+                    continue;
                 }
+
+                char key = VectorGlyphs.ContainsKey(rawCh) ? rawCh : char.ToUpperInvariant(rawCh);
+                if (!VectorGlyphs.TryGetValue(key, out var glyph))
+                {
+                    // 极少数非 ASCII 字符回退至原生 Geometry.Text
+                    vd.Geometry.Text(
+                        startPos + right * cursorX,
+                        right.CrossProduct(up).GetNormal(),
+                        right,
+                        textHeight,
+                        0.85,
+                        0.0,
+                        rawCh.ToString());
+                    cursorX += 0.95 * textHeight;
+                    continue;
+                }
+
+                Point3d glyphOrigin = startPos + right * cursorX;
+                foreach (double[][] stroke in glyph.Polylines)
+                {
+                    for (int i = 0; i < stroke.Length - 1; i++)
+                    {
+                        Point3d a = glyphOrigin + right * (stroke[i][0] * textHeight) + up * (stroke[i][1] * textHeight);
+                        Point3d b = glyphOrigin + right * (stroke[i + 1][0] * textHeight) + up * (stroke[i + 1][1] * textHeight);
+                        DrawStrokeQuad(vd, a, b, right, up, halfStroke);
+                    }
+                }
+
+                cursorX += glyph.Advance * textHeight + charSpacing;
             }
-            catch
+        }
+
+        private static void DrawStrokeQuad(
+            ViewportDraw vd,
+            Point3d a,
+            Point3d b,
+            Vector3d right,
+            Vector3d up,
+            double halfT)
+        {
+            Vector3d seg = b - a;
+            double len = seg.Length;
+            if (len <= 1e-8)
             {
-                // 若系统字体样式初始化失败，自动回退至原生矢量文字渲染
+                // 点状字符（如小数点）绘制小方块
+                using (var dotPts = new Point3dCollection
+                {
+                    a - right * halfT - up * halfT,
+                    a + right * halfT - up * halfT,
+                    a + right * halfT + up * halfT,
+                    a - right * halfT + up * halfT
+                })
+                {
+                    vd.Geometry.Polygon(dotPts);
+                }
+                return;
             }
 
-            vd.Geometry.Text(textPos, normal, direction, textHeight, 1.0, 0.0, labelText);
+            Vector3d dir = seg / len;
+            Vector3d normal = right.CrossProduct(up);
+            Vector3d perp = normal.CrossProduct(dir);
+            if (perp.Length <= 1e-9)
+                return;
+
+            perp = perp.GetNormal() * halfT;
+            Vector3d cap = dir * (halfT * 0.72);
+            Point3d aExt = a - cap;
+            Point3d bExt = b + cap;
+
+            using (var quad = new Point3dCollection
+            {
+                aExt - perp,
+                bExt - perp,
+                bExt + perp,
+                aExt + perp
+            })
+            {
+                vd.Geometry.Polygon(quad);
+            }
         }
 
         internal static double EstimateTextWidth(string text, double textHeight)
@@ -790,18 +878,98 @@ namespace process_pipeline.Utils
             if (string.IsNullOrEmpty(text))
                 return textHeight;
 
-            double units = 0.0;
-            foreach (char ch in text)
+            double total = 0.0;
+            double charSpacing = 0.14 * textHeight;
+            for (int i = 0; i < text.Length; i++)
             {
-                if (ch == ' ' || ch == ',' || ch == '.' || ch == ':' || ch == '[' || ch == ']')
-                    units += 0.44;
-                else if (ch <= 0x7F)
-                    units += 0.66;
+                char rawCh = text[i];
+                if (rawCh == ' ')
+                {
+                    total += 0.42 * textHeight;
+                    continue;
+                }
+
+                char key = VectorGlyphs.ContainsKey(rawCh) ? rawCh : char.ToUpperInvariant(rawCh);
+                if (VectorGlyphs.TryGetValue(key, out var glyph))
+                {
+                    total += glyph.Advance * textHeight;
+                    if (i < text.Length - 1)
+                        total += charSpacing;
+                }
                 else
-                    units += 1.05;
+                {
+                    total += 0.95 * textHeight;
+                }
             }
 
-            return Math.Max(textHeight * 1.4, units * textHeight);
+            return Math.Max(textHeight * 1.2, total);
+        }
+
+        private static Dictionary<char, (double Advance, double[][][] Polylines)> BuildVectorGlyphs()
+        {
+            double[] P(double x, double y) => new[] { x, y };
+            double[][] S(params double[][] pts) => pts;
+
+            return new Dictionary<char, (double, double[][][])>
+            {
+                // 数字 0-9（标准工程等宽 0.62）
+                ['0'] = (0.62, new[] { S(P(0.18, 0.0), P(0.44, 0.0), P(0.58, 0.16), P(0.58, 0.84), P(0.44, 1.0), P(0.18, 1.0), P(0.04, 0.84), P(0.04, 0.16), P(0.18, 0.0)), S(P(0.14, 0.22), P(0.48, 0.78)) }),
+                ['1'] = (0.54, new[] { S(P(0.14, 0.80), P(0.32, 1.0), P(0.32, 0.0)), S(P(0.10, 0.0), P(0.52, 0.0)) }),
+                ['2'] = (0.62, new[] { S(P(0.06, 0.80), P(0.18, 1.0), P(0.46, 1.0), P(0.58, 0.84), P(0.58, 0.64), P(0.06, 0.0), P(0.60, 0.0)) }),
+                ['3'] = (0.62, new[] { S(P(0.06, 0.84), P(0.18, 1.0), P(0.46, 1.0), P(0.58, 0.86), P(0.58, 0.64), P(0.44, 0.52), P(0.24, 0.52)), S(P(0.44, 0.52), P(0.58, 0.38), P(0.58, 0.14), P(0.46, 0.0), P(0.18, 0.0), P(0.06, 0.14)) }),
+                ['4'] = (0.64, new[] { S(P(0.46, 0.0), P(0.46, 1.0), P(0.04, 0.32), P(0.60, 0.32)) }),
+                ['5'] = (0.62, new[] { S(P(0.56, 1.0), P(0.10, 1.0), P(0.08, 0.54), P(0.44, 0.54), P(0.58, 0.40), P(0.58, 0.14), P(0.44, 0.0), P(0.16, 0.0), P(0.06, 0.14)) }),
+                ['6'] = (0.62, new[] { S(P(0.54, 0.88), P(0.42, 1.0), P(0.20, 1.0), P(0.06, 0.82), P(0.06, 0.16), P(0.18, 0.0), P(0.46, 0.0), P(0.58, 0.16), P(0.58, 0.42), P(0.46, 0.54), P(0.18, 0.54), P(0.06, 0.42)) }),
+                ['7'] = (0.60, new[] { S(P(0.04, 1.0), P(0.58, 1.0), P(0.22, 0.0)) }),
+                ['8'] = (0.62, new[] { S(P(0.18, 0.52), P(0.06, 0.64), P(0.06, 0.86), P(0.18, 1.0), P(0.44, 1.0), P(0.56, 0.86), P(0.56, 0.64), P(0.44, 0.52), P(0.18, 0.52), P(0.04, 0.38), P(0.04, 0.14), P(0.18, 0.0), P(0.44, 0.0), P(0.58, 0.14), P(0.58, 0.38), P(0.44, 0.52)) }),
+                ['9'] = (0.62, new[] { S(P(0.08, 0.12), P(0.20, 0.0), P(0.44, 0.0), P(0.58, 0.18), P(0.58, 0.84), P(0.46, 1.0), P(0.18, 1.0), P(0.06, 0.84), P(0.06, 0.58), P(0.18, 0.46), P(0.46, 0.46), P(0.58, 0.58)) }),
+
+                // 大写字母 A-Z（十六进制 A-F、角色前缀 A/B/C、DN 等）
+                ['A'] = (0.66, new[] { S(P(0.04, 0.0), P(0.33, 1.0), P(0.62, 0.0)), S(P(0.14, 0.32), P(0.52, 0.32)) }),
+                ['B'] = (0.64, new[] { S(P(0.06, 0.0), P(0.06, 1.0), P(0.44, 1.0), P(0.58, 0.88), P(0.58, 0.64), P(0.44, 0.52), P(0.06, 0.52)), S(P(0.44, 0.52), P(0.60, 0.38), P(0.60, 0.14), P(0.44, 0.0), P(0.06, 0.0)) }),
+                ['C'] = (0.62, new[] { S(P(0.58, 0.84), P(0.44, 1.0), P(0.20, 1.0), P(0.06, 0.82), P(0.06, 0.18), P(0.20, 0.0), P(0.44, 0.0), P(0.58, 0.16)) }),
+                ['D'] = (0.64, new[] { S(P(0.06, 0.0), P(0.06, 1.0), P(0.40, 1.0), P(0.58, 0.80), P(0.58, 0.20), P(0.40, 0.0), P(0.06, 0.0)) }),
+                ['E'] = (0.58, new[] { S(P(0.54, 1.0), P(0.06, 1.0), P(0.06, 0.0), P(0.56, 0.0)), S(P(0.06, 0.52), P(0.46, 0.52)) }),
+                ['F'] = (0.56, new[] { S(P(0.54, 1.0), P(0.06, 1.0), P(0.06, 0.0)), S(P(0.06, 0.52), P(0.44, 0.52)) }),
+                ['G'] = (0.64, new[] { S(P(0.58, 0.84), P(0.44, 1.0), P(0.20, 1.0), P(0.06, 0.82), P(0.06, 0.18), P(0.20, 0.0), P(0.46, 0.0), P(0.58, 0.14), P(0.58, 0.46), P(0.34, 0.46)) }),
+                ['H'] = (0.64, new[] { S(P(0.06, 0.0), P(0.06, 1.0)), S(P(0.58, 0.0), P(0.58, 1.0)), S(P(0.06, 0.52), P(0.58, 0.52)) }),
+                ['I'] = (0.36, new[] { S(P(0.18, 0.0), P(0.18, 1.0)), S(P(0.04, 1.0), P(0.32, 1.0)), S(P(0.04, 0.0), P(0.32, 0.0)) }),
+                ['J'] = (0.56, new[] { S(P(0.50, 1.0), P(0.50, 0.18), P(0.36, 0.0), P(0.16, 0.0), P(0.04, 0.16)) }),
+                ['K'] = (0.62, new[] { S(P(0.06, 0.0), P(0.06, 1.0)), S(P(0.58, 1.0), P(0.06, 0.44)), S(P(0.22, 0.60), P(0.58, 0.0)) }),
+                ['L'] = (0.56, new[] { S(P(0.06, 1.0), P(0.06, 0.0), P(0.54, 0.0)) }),
+                ['M'] = (0.76, new[] { S(P(0.06, 0.0), P(0.06, 1.0), P(0.38, 0.36), P(0.70, 1.0), P(0.70, 0.0)) }),
+                ['N'] = (0.64, new[] { S(P(0.06, 0.0), P(0.06, 1.0), P(0.58, 0.0), P(0.58, 1.0)) }),
+                ['O'] = (0.64, new[] { S(P(0.20, 0.0), P(0.44, 0.0), P(0.58, 0.18), P(0.58, 0.82), P(0.44, 1.0), P(0.20, 1.0), P(0.06, 0.82), P(0.06, 0.18), P(0.20, 0.0)) }),
+                ['P'] = (0.62, new[] { S(P(0.06, 0.0), P(0.06, 1.0), P(0.44, 1.0), P(0.58, 0.86), P(0.58, 0.60), P(0.44, 0.46), P(0.06, 0.46)) }),
+                ['Q'] = (0.66, new[] { S(P(0.20, 0.0), P(0.44, 0.0), P(0.58, 0.18), P(0.58, 0.82), P(0.44, 1.0), P(0.20, 1.0), P(0.06, 0.82), P(0.06, 0.18), P(0.20, 0.0)), S(P(0.38, 0.24), P(0.62, -0.06)) }),
+                ['R'] = (0.64, new[] { S(P(0.06, 0.0), P(0.06, 1.0), P(0.44, 1.0), P(0.58, 0.86), P(0.58, 0.62), P(0.44, 0.48), P(0.06, 0.48)), S(P(0.36, 0.48), P(0.60, 0.0)) }),
+                ['S'] = (0.62, new[] { S(P(0.56, 0.86), P(0.44, 1.0), P(0.18, 1.0), P(0.06, 0.86), P(0.06, 0.66), P(0.18, 0.54), P(0.46, 0.46), P(0.58, 0.34), P(0.58, 0.14), P(0.46, 0.0), P(0.18, 0.0), P(0.04, 0.14)) }),
+                ['T'] = (0.60, new[] { S(P(0.04, 1.0), P(0.56, 1.0)), S(P(0.30, 1.0), P(0.30, 0.0)) }),
+                ['U'] = (0.64, new[] { S(P(0.06, 1.0), P(0.06, 0.18), P(0.20, 0.0), P(0.44, 0.0), P(0.58, 0.18), P(0.58, 1.0)) }),
+                ['V'] = (0.64, new[] { S(P(0.04, 1.0), P(0.32, 0.0), P(0.60, 1.0)) }),
+                ['W'] = (0.80, new[] { S(P(0.04, 1.0), P(0.20, 0.0), P(0.40, 0.62), P(0.60, 0.0), P(0.76, 1.0)) }),
+                ['X'] = (0.62, new[] { S(P(0.06, 1.0), P(0.56, 0.0)), S(P(0.56, 1.0), P(0.06, 0.0)) }),
+                ['Y'] = (0.62, new[] { S(P(0.04, 1.0), P(0.31, 0.52), P(0.58, 1.0)), S(P(0.31, 0.52), P(0.31, 0.0)) }),
+                ['Z'] = (0.60, new[] { S(P(0.06, 1.0), P(0.56, 1.0), P(0.06, 0.0), P(0.56, 0.0)) }),
+
+                // 常用小写（ws[...] / d400 等）
+                ['w'] = (0.72, new[] { S(P(0.04, 0.68), P(0.18, 0.0), P(0.36, 0.48), P(0.54, 0.0), P(0.68, 0.68)) }),
+                ['s'] = (0.52, new[] { S(P(0.48, 0.58), P(0.38, 0.68), P(0.14, 0.68), P(0.06, 0.58), P(0.06, 0.44), P(0.16, 0.36), P(0.38, 0.30), P(0.48, 0.22), P(0.48, 0.10), P(0.38, 0.0), P(0.14, 0.0), P(0.04, 0.10)) }),
+                ['d'] = (0.56, new[] { S(P(0.50, 1.0), P(0.50, 0.0)), S(P(0.50, 0.56), P(0.38, 0.68), P(0.18, 0.68), P(0.06, 0.54), P(0.06, 0.14), P(0.18, 0.0), P(0.38, 0.0), P(0.50, 0.14)) }),
+
+                // 标点符号
+                ['['] = (0.40, new[] { S(P(0.34, 1.0), P(0.10, 1.0), P(0.10, 0.0), P(0.34, 0.0)) }),
+                [']'] = (0.40, new[] { S(P(0.06, 1.0), P(0.30, 1.0), P(0.30, 0.0), P(0.06, 0.0)) }),
+                [','] = (0.30, new[] { S(P(0.18, 0.14), P(0.08, -0.14)) }),
+                ['.'] = (0.28, new[] { S(P(0.14, 0.06), P(0.14, 0.06)) }),
+                ['-'] = (0.50, new[] { S(P(0.06, 0.50), P(0.44, 0.50)) }),
+                ['+'] = (0.58, new[] { S(P(0.06, 0.50), P(0.52, 0.50)), S(P(0.29, 0.22), P(0.29, 0.78)) }),
+                ['_'] = (0.54, new[] { S(P(0.04, 0.0), P(0.50, 0.0)) }),
+                [':'] = (0.28, new[] { S(P(0.14, 0.64), P(0.14, 0.64)), S(P(0.14, 0.16), P(0.14, 0.16)) }),
+                ['/'] = (0.50, new[] { S(P(0.06, 0.0), P(0.44, 1.0)) }),
+                ['('] = (0.40, new[] { S(P(0.32, 1.0), P(0.14, 0.74), P(0.14, 0.26), P(0.32, 0.0)) }),
+                [')'] = (0.40, new[] { S(P(0.08, 1.0), P(0.26, 0.74), P(0.26, 0.26), P(0.08, 0.0)) })
+            };
         }
     }
 }

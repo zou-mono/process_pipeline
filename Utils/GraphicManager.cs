@@ -27,6 +27,9 @@ namespace process_pipeline.Utils
         // 全局静态列表，保存所有当前显示的临时图形
         private static List<Drawable> _tempGraphics = new List<Drawable>();
         private static List<TransientHandleBadgeSpec> _activeBadges = new List<TransientHandleBadgeSpec>();
+        private static Document _viewSubscribedDoc;
+        private static double _lastSubscribedViewSize = -1.0;
+        private static bool _isUpdatingViewTransients;
 
         /// <summary>
         /// 当前活动瞬态图形数量（供诊断与自动化测试断言）。
@@ -62,6 +65,7 @@ namespace process_pipeline.Utils
 
                 // 加入全局列表以便后续清理
                 _tempGraphics.Add(drawable);
+                EnsureViewChangedHooked();
             }
             catch
             {
@@ -69,8 +73,128 @@ namespace process_pipeline.Utils
             }
         }
 
+        private static void EnsureViewChangedHooked()
+        {
+            if (_tempGraphics.Count == 0 || process_pipeline.Core.Config.ConfigManager.IsHeadlessOrSuppressedUi)
+                return;
+
+            try
+            {
+                Document activeDoc = AcadApp.DocumentManager?.MdiActiveDocument;
+                if (activeDoc == null)
+                    return;
+
+                if (!ReferenceEquals(_viewSubscribedDoc, activeDoc))
+                {
+                    UnhookViewChanged();
+                    _viewSubscribedDoc = activeDoc;
+                    _viewSubscribedDoc.ViewChanged += OnActiveDocumentViewChanged;
+                    _lastSubscribedViewSize = TryGetCurrentViewSize();
+                }
+                else if (_lastSubscribedViewSize <= 0.0)
+                {
+                    _lastSubscribedViewSize = TryGetCurrentViewSize();
+                }
+            }
+            catch
+            {
+                // 忽略无头或文档切换瞬态异常
+            }
+        }
+
+        private static void UnhookViewChanged()
+        {
+            if (_viewSubscribedDoc != null)
+            {
+                try
+                {
+                    _viewSubscribedDoc.ViewChanged -= OnActiveDocumentViewChanged;
+                }
+                catch
+                {
+                }
+                _viewSubscribedDoc = null;
+            }
+            _lastSubscribedViewSize = -1.0;
+        }
+
+        private static double TryGetCurrentViewSize()
+        {
+            try
+            {
+                object val = AcadApp.GetSystemVariable("VIEWSIZE");
+                if (val != null)
+                {
+                    double size = Convert.ToDouble(val, CultureInfo.InvariantCulture);
+                    if (!double.IsNaN(size) && !double.IsInfinity(size) && size > 0.0)
+                        return size;
+                }
+            }
+            catch
+            {
+            }
+            return -1.0;
+        }
+
+        /// <summary>
+        /// 监听视口缩放变化（滚轮缩放 / ZOOM）：
+        /// 纯平移时 VIEWSIZE 不变直接零开销跳过；仅当缩放比例变化时对瞬态图形调用 UpdateTransient，
+        /// 强制 AutoCAD 2019 DirectX 显示列表按新缩放比例重跑 ViewportDraw，保持句柄字号、外框与高亮线宽恒定屏幕像素。
+        /// </summary>
+        private static void OnActiveDocumentViewChanged(object sender, EventArgs e)
+        {
+            if (_isUpdatingViewTransients || _tempGraphics.Count == 0)
+                return;
+
+            double curViewSize = TryGetCurrentViewSize();
+            if (curViewSize <= 0.0)
+                return;
+
+            if (_lastSubscribedViewSize > 0.0 &&
+                Math.Abs(curViewSize - _lastSubscribedViewSize) / _lastSubscribedViewSize < 0.005)
+            {
+                // 纯平移操作，缩放比例未变化，无需刷新
+                return;
+            }
+
+            _isUpdatingViewTransients = true;
+            try
+            {
+                _lastSubscribedViewSize = curViewSize;
+                var tm = TransientManager.CurrentTransientManager;
+                if (tm == null)
+                    return;
+
+                var emptyVps = new IntegerCollection();
+                for (int i = 0; i < _tempGraphics.Count; i++)
+                {
+                    Drawable d = _tempGraphics[i];
+                    if (d == null || d.IsDisposed)
+                        continue;
+
+                    try
+                    {
+                        tm.UpdateTransient(d, emptyVps);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略视口快速缩放期间的偶发重入异常
+            }
+            finally
+            {
+                _isUpdatingViewTransients = false;
+            }
+        }
+
         public static void ClearAuxiliaryGraphics()
         {
+            UnhookViewChanged();
+
             if (_tempGraphics.Count == 0 && _activeBadges.Count == 0)
                 return;
 
@@ -174,7 +298,7 @@ namespace process_pipeline.Utils
                             issue.RulePayload is MaintenanceIssuePayload ||
                             string.Equals(issue.RuleId, "MaintainPipe", StringComparison.OrdinalIgnoreCase);
 
-                        // 1. 高亮主目标图元（管线=亮青 ACI=4，孤立标注/块外框=亮绿 ACI=3）
+                        // 1. 高亮主目标图元（管线=ArcGIS 亮青 #00FFFF，孤立标注/块外框=亮绿 #00FF66）
                         bool drewMainTargetBadge = false;
                         if (!issue.TargetObjectId.IsNull && issue.TargetObjectId.IsValid && !issue.TargetObjectId.IsErased &&
                             highlightedEntities.Add(issue.TargetObjectId))
@@ -209,7 +333,7 @@ namespace process_pipeline.Utils
                             AddHandleBadge(badgePlacer, issue.Location, mainLabel, PrimaryPipeCyanColor);
                         }
 
-                        // 2. 收集并高亮直接关联图元（文字标注/ws块/流向箭头=亮绿 ACI=3 外框，关联管线=亮青 ACI=4）
+                        // 2. 收集并高亮直接关联图元（文字标注/ws块/流向箭头外框=亮绿 #00FF66，关联管线=亮青 #00FFFF）
                         var relIds = new List<ObjectId>();
                         if (issue.RelatedObjectIds != null)
                         {
@@ -329,7 +453,7 @@ namespace process_pipeline.Utils
 
                 string hSummary = segItem.SurveyHandles.Count <= 3
                     ? string.Join(",", segItem.SurveyHandles)
-                    : $"{string.Join(",", segItem.SurveyHandles.Take(3))}等{segItem.SurveyHandles.Count}段";
+                    : $"{string.Join(",", segItem.SurveyHandles.Take(3))}+{segItem.SurveyHandles.Count - 3}";
                 string diamSuffix = segItem.SurveyDiameter.HasValue && segItem.SurveyDiameter.Value > 0
                     ? $" DN{segItem.SurveyDiameter.Value:0}"
                     : string.Empty;
