@@ -688,4 +688,80 @@
       </DrawingGroup>
     </DrawingImage.Drawing>
   </DrawingImage>
+  <!-- NativeIcon.LayerLightBulbOn (AcLayer.dll:ListView_Images_dark[9]) -->
+  <DrawingImage x:Key="NativeIcon.LayerLightBulbOn" RenderOptions.EdgeMode="Aliased">
+    <DrawingImage.Drawing>
+      <DrawingGroup>
+        <GeometryDrawing Brush="#00000000" Geometry="M0,0 H16 V16 H0 Z"/>
+        <GeometryDrawing Brush="#59000000" Geometry="M7,1 H9 V2 H7 Z M4,3 H5 V4 H4 Z M11,3 H12 V4 H11 Z M4,6 H5 V7 H4 Z M11,6 H12 V7 H11 Z"/>
+        <GeometryDrawing Brush="#7F5D6166" Geometry="M5,2 H6 V3 H5 Z"/>
+        <GeometryDrawing Brush="#7F000000" Geometry="M6,2 H7 V3 H6 Z M9,2 H10 V3 H9 Z M4,4 H5 V5 H4 Z M11,4 H12 V5 H11 Z M4,5 H5 V6 H4 Z M11,5 H12 V6 H11 Z M6,9 H7 V10 H6 Z M9,9 H10 V10 H9 Z M6,10 H7 V11 H6 Z M9,10 H10 V11 H9 Z M6,11 H7 V12 H6 Z M9,11 H10 V12 H9 Z M6,12 H7 V13 H6 Z M9,12 H10 V13 H9 Z M6,13 H7 V14 H6 Z M9,13 H10 V14 H9 Z M7,14 H9 V15 H7 Z"/>
+        <GeometryDrawing Brush="#FFFBEFA1" Geometry="M7,2 H9 V3 H7 Z"/>
+        <GeometryDrawing Brush="#FF5C5E61" Geometry="M10,2 H11 V3 H10 Z"/>
+        <GeometryDrawing Brush="#FF9B9072" Geometry="M5,3 H6 V4 H5 Z M10,3 H11 V4 H10 Z"/>
+        <GeometryDrawing Brush="#FFFEF8AC" Geometry="M6,3 H7 V4 H6 Z M9,3 H10 V4 H9 Z"/>
+        <GeometryDrawing Brush="#FFFFFFFF" Geometry="M7,3 H8 V4 H7 Z M6,4 H8 V5 H6 Z M7,11 H8 V12 H7 Z M7,12 H8 V13 H7 Z M7,13 H8 V14 H7 Z"/>
+        <GeometryDrawing Brush="#FFFEFEF0" Geometry="M8,3 H9 V4 H8 Z M8,4 H10 V5 H8 Z M6,5 H10 V6 H6 Z M6,6 H10 V7 H6 Z M7,7 H9 V8 H7 Z M7,8 H9 V9 H7 Z"/>
+        <GeometryDrawing Brush="#FFFBF1A0" Geometry="M5,4 H6 V5 H5 Z M10,4 H11 V5 H10 Z"/>
+        <GeometryDrawing Brush="#FFFEFAB0" Geometry="M5,5 H6 V6 H5 Z"/>
+        <GeometryDrawing Brush="#FFFEFAAA" Geometry="M10,5 H11 V6 H10 Z"/>
+        <GeometryDrawing Brush="#FFEFE290" Geometry="M5,6 H6 V7 H5 Z"/>
+        <GeometryDrawing Brush="#FFFCF39F" Geometry="M10,6 H11 V7 H10 Z"/>
+        <GeometryDrawing Brush="#FF787561" Geometry="M5,7 H6 V8 H5 Z"/>
+        <GeometryDrawing Brush="#FFFEF9A4" Geometry="M6,7 H7 V8 H6 Z M9,7 H10 V8 H9 Z M7,9 H8 V10 H7 Z"/>
+        <GeometryDrawing Brush="#FF9D9571" Geometry="M10,7 H11 V8 H10 Z"/>
+        <GeometryDrawing Brush="#FF696C70" Geometry="M5,8 H6 V9 H5 Z"/>
+        <GeometryDrawing Brush="#FFEFE48F" Geometry="M6,8 H7 V9 H6 Z"/>
+        <GeometryDrawing Brush="#FFF9EF9A" Geometry="M9,8 H10 V9 H9 Z"/>
+        <GeometryDrawing Brush="#FF717372" Geometry="M10,8 H11 V9 H10 Z"/>
+        <GeometryDrawing Brush="#FFFEFCA9" Geometry="M8,9 H9 V10 H8 Z"/>
+        <GeometryDrawing Brush="#FF868686" Geometry="M7,10 H9 V11 H7 Z"/>
+        <GeometryDrawing Brush="#FF949494" Geometry="M8,11 H9 V12 H8 Z M8,12 H9 V13 H8 Z M8,13 H9 V14 H8 Z"/>
+      </DrawingGroup>
+    </DrawingImage.Drawing>
+  </DrawingImage>
+  <!-- NativeIcon.LayerLightBulbOff (AcLayer.dll:ListView_Images_dark[2]) -->
+  <DrawingImage x:Key="NativeIcon.LayerLightBulbOff" RenderOptions.EdgeMode="Aliased">
+    <DrawingImage.Drawing>
+      <DrawingGroup>
+        <GeometryDrawing Brush="#00000000" Geometry="M0,0 H16 V16 H0 Z"/>
+        <GeometryDrawing Brush="#02AAADB0" Geometry="M6,0 H7 V1 H6 Z M9,0 H10 V1 H9 Z"/>
+        <GeometryDrawing Brush="#092F3C48" Geometry="M7,0 H9 V1 H7 Z"/>
+        <GeometryDrawing Brush="#16576A75" Geometry="M5,1 H6 V2 H5 Z"/>
+        <GeometryDrawing Brush="#FF32414D" Geometry="M6,1 H7 V2 H6 Z"/>
+        <GeometryDrawing Brush="#FF3F515F" Geometry="M7,1 H9 V2 H7 Z"/>
+        <GeometryDrawing Brush="#FF364652" Geometry="M9,1 H10 V2 H9 Z M5,2 H6 V3 H5 Z M10,6 H11 V7 H10 Z"/>
+        <GeometryDrawing Brush="#12526571" Geometry="M10,1 H11 V2 H10 Z"/>
+        <GeometryDrawing Brush="#04ABADB1" Geometry="M4,2 H5 V3 H4 Z"/>
+        <GeometryDrawing Brush="#FFBFDAE6" Geometry="M6,2 H7 V3 H6 Z"/>
+        <GeometryDrawing Brush="#FFE0EEF5" Geometry="M7,2 H8 V3 H7 Z"/>
+        <GeometryDrawing Brush="#FF94C1D5" Geometry="M8,2 H10 V3 H8 Z M8,3 H10 V4 H8 Z M8,4 H11 V5 H8 Z M6,5 H10 V6 H6 Z M6,6 H10 V7 H6 Z M7,7 H9 V8 H7 Z M8,8 H9 V9 H8 Z"/>
+        <GeometryDrawing Brush="#FF3D4F5C" Geometry="M10,2 H11 V3 H10 Z"/>
+        <GeometryDrawing Brush="#05ABADB1" Geometry="M11,2 H12 V3 H11 Z"/>
+        <GeometryDrawing Brush="#FF2D3A46" Geometry="M4,3 H5 V4 H4 Z M11,3 H12 V4 H11 Z M4,4 H5 V5 H4 Z M11,4 H12 V5 H11 Z"/>
+        <GeometryDrawing Brush="#FF88B0C3" Geometry="M5,3 H6 V4 H5 Z M10,3 H11 V4 H10 Z M10,5 H11 V6 H10 Z"/>
+        <GeometryDrawing Brush="#FFCBE3EE" Geometry="M6,3 H7 V4 H6 Z M7,4 H8 V5 H7 Z"/>
+        <GeometryDrawing Brush="#FFFFFFFF" Geometry="M7,3 H8 V4 H7 Z M7,10 H8 V11 H7 Z M7,11 H8 V12 H7 Z M7,12 H8 V13 H7 Z"/>
+        <GeometryDrawing Brush="#FF98C4D7" Geometry="M5,4 H6 V5 H5 Z"/>
+        <GeometryDrawing Brush="#FFD3E9F2" Geometry="M6,4 H7 V5 H6 Z"/>
+        <GeometryDrawing Brush="#FF50626E" Geometry="M4,5 H5 V6 H4 Z M11,5 H12 V6 H11 Z"/>
+        <GeometryDrawing Brush="#FF7496A8" Geometry="M5,5 H6 V6 H5 Z"/>
+        <GeometryDrawing Brush="#02C2C4C6" Geometry="M4,6 H5 V7 H4 Z"/>
+        <GeometryDrawing Brush="#FF313F4B" Geometry="M5,6 H6 V7 H5 Z"/>
+        <GeometryDrawing Brush="#03C2C4C6" Geometry="M11,6 H12 V7 H11 Z"/>
+        <GeometryDrawing Brush="#FF495B65" Geometry="M5,7 H6 V8 H5 Z"/>
+        <GeometryDrawing Brush="#FF627F8F" Geometry="M6,7 H7 V8 H6 Z"/>
+        <GeometryDrawing Brush="#FF6C8C9D" Geometry="M9,7 H10 V8 H9 Z"/>
+        <GeometryDrawing Brush="#FF4C5E6A" Geometry="M10,7 H11 V8 H10 Z"/>
+        <GeometryDrawing Brush="#02D9DADB" Geometry="M5,8 H6 V9 H5 Z"/>
+        <GeometryDrawing Brush="#FF303F4A" Geometry="M6,8 H7 V9 H6 Z"/>
+        <GeometryDrawing Brush="#FF8EB8CD" Geometry="M7,8 H8 V9 H7 Z"/>
+        <GeometryDrawing Brush="#FF3B4D59" Geometry="M9,8 H10 V9 H9 Z"/>
+        <GeometryDrawing Brush="#05CDCFD0" Geometry="M10,8 H11 V9 H10 Z"/>
+        <GeometryDrawing Brush="#7F000000" Geometry="M6,9 H7 V10 H6 Z M9,9 H10 V10 H9 Z M6,10 H7 V11 H6 Z M9,10 H10 V11 H9 Z M6,11 H7 V12 H6 Z M9,11 H10 V12 H9 Z M6,12 H7 V13 H6 Z M9,12 H10 V13 H9 Z M7,13 H9 V14 H7 Z"/>
+        <GeometryDrawing Brush="#FF868686" Geometry="M7,9 H9 V10 H7 Z"/>
+        <GeometryDrawing Brush="#FF949494" Geometry="M8,10 H9 V11 H8 Z M8,11 H9 V12 H8 Z M8,12 H9 V13 H8 Z"/>
+      </DrawingGroup>
+    </DrawingImage.Drawing>
+  </DrawingImage>
 </ResourceDictionary>

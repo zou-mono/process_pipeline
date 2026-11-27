@@ -735,7 +735,7 @@
                   SnapsToDevicePixels="True"
                   UseLayoutRounding="True">
             <StackPanel Orientation="Vertical">
-              <!-- 第 1 行：上版数据（左复选框管加载/卸载，右灯泡管显示/隐藏） -->
+              <!-- 第 1 行：上版数据（左侧无框勾模式管加载/卸载，右侧 CAD 图层管理器原生灯泡管显示/隐藏） -->
               <Grid Height="26" SnapsToDevicePixels="True">
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*"/>
@@ -747,12 +747,12 @@
                         Command="{Binding TogglePreviousXrefAttachCommand}"
                         ToolTip="{Binding PreviousXrefAttachToolTip}">
                   <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <Border Width="13" Height="13" Margin="0,0,7,0"
-                            Background="{DynamicResource Brush.TextBox.Background}"
-                            BorderBrush="{DynamicResource Brush.TextBox.Border}"
-                            BorderThickness="1" CornerRadius="0" SnapsToDevicePixels="True">
+                    <Grid Width="18" Height="16" Margin="0,0,5,0" VerticalAlignment="Center">
                       <ContentControl Template="{StaticResource IconTemplate.CheckMarkSmall}"
-                                      Width="11" Height="11" Focusable="False">
+                                      Width="12" Height="12"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center"
+                                      Focusable="False">
                         <ContentControl.Style>
                           <Style TargetType="ContentControl">
                             <Setter Property="Visibility" Value="Hidden"/>
@@ -764,7 +764,7 @@
                           </Style>
                         </ContentControl.Style>
                       </ContentControl>
-                    </Border>
+                    </Grid>
                     <TextBlock Text="上版数据" VerticalAlignment="Center"/>
                   </StackPanel>
                 </Button>
@@ -795,7 +795,7 @@
                 </Button>
               </Grid>
 
-              <!-- 第 2 行：勘测管（左复选框管加载/卸载，右灯泡管显示/隐藏） -->
+              <!-- 第 2 行：勘测管（左侧无框勾模式管加载/卸载，右侧 CAD 图层管理器原生灯泡管显示/隐藏） -->
               <Grid Height="26" SnapsToDevicePixels="True">
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*"/>
@@ -807,12 +807,12 @@
                         Command="{Binding ToggleSurveyXrefAttachCommand}"
                         ToolTip="{Binding SurveyXrefAttachToolTip}">
                   <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <Border Width="13" Height="13" Margin="0,0,7,0"
-                            Background="{DynamicResource Brush.TextBox.Background}"
-                            BorderBrush="{DynamicResource Brush.TextBox.Border}"
-                            BorderThickness="1" CornerRadius="0" SnapsToDevicePixels="True">
+                    <Grid Width="18" Height="16" Margin="0,0,5,0" VerticalAlignment="Center">
                       <ContentControl Template="{StaticResource IconTemplate.CheckMarkSmall}"
-                                      Width="11" Height="11" Focusable="False">
+                                      Width="12" Height="12"
+                                      HorizontalAlignment="Center"
+                                      VerticalAlignment="Center"
+                                      Focusable="False">
                         <ContentControl.Style>
                           <Style TargetType="ContentControl">
                             <Setter Property="Visibility" Value="Hidden"/>
@@ -824,7 +824,7 @@
                           </Style>
                         </ContentControl.Style>
                       </ContentControl>
-                    </Border>
+                    </Grid>
                     <TextBlock Text="勘测管" VerticalAlignment="Center"/>
                   </StackPanel>
                 </Button>
@@ -862,15 +862,11 @@
                       BorderThickness="0,0,0,1"
                       SnapsToDevicePixels="True"/>
 
-              <!-- 底部收尾项：卸载全部参考底图 -->
+              <!-- 底部收尾项：卸载全部参考底图（纯文字无图标，与上方菜单文字左对齐） -->
               <Button Style="{StaticResource CadRefXrefRowLeftButtonStyle}"
                       Command="{Binding DetachMaintenanceXrefsCommand}"
                       ToolTip="卸载全部参考底图&#x0a;彻底拆离当前图纸中挂载的 REF_上版数据 与 REF_勘测数据 外部参照及依赖图层，恢复纯净独立 DWG 成果。">
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                  <ContentControl Template="{StaticResource IconTemplate.ClearSelection}"
-                                  Width="14" Height="14" Margin="0,0,7,0" Focusable="False"/>
-                  <TextBlock Text="卸载全部参考底图" VerticalAlignment="Center"/>
-                </StackPanel>
+                <TextBlock Text="卸载全部参考底图" Margin="23,0,0,0" VerticalAlignment="Center"/>
               </Button>
             </StackPanel>
           </Border>
@@ -1098,49 +1094,26 @@
                     <ContentControl Template="{StaticResource IconTemplate.CopyClipboard}" Width="16" Height="16" Focusable="False"/>
                   </MenuItem.Icon>
                 </MenuItem>
-                <MenuItem Header="选择 / 取消选择该行" Click="CtxSelectRow_Click">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.SelectRow}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
-                <MenuItem Header="清空选择" Click="CtxClearSelected_Click">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.ClearSelection}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
+                <MenuItem Header="选择 / 取消选择该行" Click="CtxSelectRow_Click"/>
+                <MenuItem Header="清空选择" Click="CtxClearSelected_Click"/>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" />
-                <!-- 专属修复区：当选中行（单行或多行）包含流向冲突（DirectionConflict / OneToMany）时动态显示 -->
+                <!-- 专属修复区：流向冲突一键反转（纯文字清爽呈现） -->
                 <MenuItem Header="{Binding ReversePipeMenuHeader}"
                           Command="{Binding ReverseSelectedPipeCommand}"
-                          Visibility="{Binding ReversePipeMenuVisibility}">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.ReverseFlow}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
+                          Visibility="{Binding ReversePipeMenuVisibility}"/>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding ReversePipeMenuVisibility}" />
-                <!-- 专属修复区：当选中行（单行或多行）属于图属 Group 核查（MatchGroup，属性块模式）且存在可绑定候选属性块时动态显示 -->
+                <!-- 专属修复区：属性块模式一键绑定编组（纯文字清爽呈现） -->
                 <MenuItem Header="{Binding BindGroupMenuHeader}"
                           Command="{Binding BindSelectedGroupCommand}"
-                          Visibility="{Binding BindGroupMenuVisibility}">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.BindGroup}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
+                          Visibility="{Binding BindGroupMenuVisibility}"/>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding BindGroupMenuVisibility}" />
-                <!-- 专属修复区：规划文字标注关联（CHKATTR 规划文字模式，支持 N 条相邻管线共享同一文字标注，单候选一键直达 / 多候选右展开子菜单 / 图面拾取） -->
+                <!-- 专属修复区：规划文字标注关联（单候选一键直达 / 多候选右展开子菜单 / 图面拾取） -->
                 <MenuItem Header="{Binding SingleDirectTextLinkHeader}"
                           Command="{Binding LinkSingleDirectTextCommand}"
-                          Visibility="{Binding SingleDirectTextLinkVisibility}">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.BindGroup}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
+                          Visibility="{Binding SingleDirectTextLinkVisibility}"/>
                 <MenuItem Header="关联指定文字标注"
                           ItemsSource="{Binding TextAnnotationLinkOptions}"
                           Visibility="{Binding SubmenuTextLinkVisibility}">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.BindGroup}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
                   <MenuItem.ItemContainerStyle>
                     <Style TargetType="MenuItem" BasedOn="{StaticResource CadMenuItemStyle}">
                       <Setter Property="Header" Value="{Binding Header}"/>
@@ -1150,92 +1123,44 @@
                 </MenuItem>
                 <MenuItem Header="{Binding PickTextLinkMenuHeader}"
                           Command="{Binding PickTextAnnotationToLinkCommand}"
-                          Visibility="{Binding PickTextLinkMenuVisibility}">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.ZoomTarget}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
+                          Visibility="{Binding PickTextLinkMenuVisibility}"/>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding TextLinkSeparatorVisibility}" />
-                <!-- 动态维护专属操作区（MaintainPipe 上下文感知显隐，非动态维护行自动隐藏保持菜单克制清爽） -->
+                <!-- 动态维护专属操作区（上下文感知显隐，纯文字清爽呈现） -->
                 <MenuItem Header="{Binding ExecuteMaintenanceMenuHeader}"
                           Command="{Binding ExecuteSelectedMaintenanceCommand}"
-                          Visibility="{Binding ExecuteMaintenanceMenuVisibility}">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.StatusResolved}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
+                          Visibility="{Binding ExecuteMaintenanceMenuVisibility}"/>
                 <MenuItem Header="动态维护配对：确认无对应 B 与 C"
                           Command="{Binding ConfirmNoBAndNoCCommand}"
-                          Visibility="{Binding ConfirmNoBAndNoCMenuVisibility}">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.StatusRecheck}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
+                          Visibility="{Binding ConfirmNoBAndNoCMenuVisibility}"/>
                 <MenuItem Header="动态维护配对：确认无对应上版 B"
                           Command="{Binding ConfirmNoPreviousBCommand}"
-                          Visibility="{Binding ConfirmNoPreviousBMenuVisibility}">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.StatusRecheck}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
+                          Visibility="{Binding ConfirmNoPreviousBMenuVisibility}"/>
                 <MenuItem Header="动态维护配对：确认无对应勘测 C"
                           Command="{Binding ConfirmNoSurveyCCommand}"
-                          Visibility="{Binding ConfirmNoSurveyCMenuVisibility}">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.StatusRecheck}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
+                          Visibility="{Binding ConfirmNoSurveyCMenuVisibility}"/>
                 <MenuItem Header="{Binding MaintOption1Header}"
                           Command="{Binding MaintOption1Command}"
-                          Visibility="{Binding MaintOption1Visibility}">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.SingleCheck}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
+                          Visibility="{Binding MaintOption1Visibility}"/>
                 <MenuItem Header="{Binding MaintOption2Header}"
                           Command="{Binding MaintOption2Command}"
-                          Visibility="{Binding MaintOption2Visibility}">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.SingleCheck}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
+                          Visibility="{Binding MaintOption2Visibility}"/>
                 <MenuItem Header="{Binding MaintOption3Header}"
                           Command="{Binding MaintOption3Command}"
-                          Visibility="{Binding MaintOption3Visibility}">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.SingleCheck}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
+                          Visibility="{Binding MaintOption3Visibility}"/>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding MaintenanceSeparatorVisibility}" />
-                <!-- 人工判定状态切换区：根据当前树节点与选中行状态动态展示可切换的目标状态（隐藏已处于当前状态的按钮） -->
+                <!-- 人工判定状态切换区：根据当前树节点与选中行状态动态展示可切换的目标状态 -->
                 <MenuItem Header="人工判定：标记为【待核查】"
                           Command="{Binding MarkPendingCommand}"
-                          Visibility="{Binding MarkPendingMenuVisibility}">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.StatusPending}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
+                          Visibility="{Binding MarkPendingMenuVisibility}"/>
                 <MenuItem Header="人工判定：标记为【待复核】"
                           Command="{Binding MarkToRecheckCommand}"
-                          Visibility="{Binding MarkToRecheckMenuVisibility}">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.StatusRecheck}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
+                          Visibility="{Binding MarkToRecheckMenuVisibility}"/>
                 <MenuItem Header="人工判定：标记为【已忽略】"
                           Command="{Binding MarkIgnoredCommand}"
-                          Visibility="{Binding MarkIgnoredMenuVisibility}">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.StatusIgnored}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
+                          Visibility="{Binding MarkIgnoredMenuVisibility}"/>
                 <MenuItem Header="人工判定：标记为【已修复】"
                           Command="{Binding MarkModifiedCommand}"
-                          Visibility="{Binding MarkResolvedMenuVisibility}">
-                  <MenuItem.Icon>
-                    <ContentControl Template="{StaticResource IconTemplate.StatusResolved}" Width="16" Height="16" Focusable="False"/>
-                  </MenuItem.Icon>
-                </MenuItem>
+                          Visibility="{Binding MarkResolvedMenuVisibility}"/>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}"
                            Visibility="{Binding StatusMarkSeparatorVisibility}" />
                 <MenuItem Header="{Binding UndoMenuHeader}" Command="{Binding UndoCommand}" InputGestureText="Ctrl+Z">
