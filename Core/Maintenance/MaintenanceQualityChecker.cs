@@ -141,15 +141,6 @@ namespace process_pipeline.Core.Maintenance
                 }
             }
 
-            SpecialtyMaintenanceProfile resolvedProfile = profile ?? (CadConfig.Maintenance ?? new MaintenanceRuleSettings()).GetSpecialtyProfile();
-            var resultLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            {
-                resolvedProfile.ResultNoChangeLayer,
-                resolvedProfile.ResultAdjustedLayer,
-                resolvedProfile.ResultNewlyAddedLayer,
-                resolvedProfile.ResultImplementedLayer
-            };
-
             try
             {
                 using (OpenCloseTransaction tr = planDb.TransactionManager.StartOpenCloseTransaction())
@@ -170,17 +161,7 @@ namespace process_pipeline.Core.Maintenance
                         if (!(tr.GetObject(oid, OpenMode.ForRead, false) is Entity ent))
                             continue;
 
-                        SourceRoleRecord rec = SourceRoleRegistry.ReadRoleFromXData(ent);
-                        if (rec != null && rec.Role == PipeSourceRole.PlanA &&
-                            (rec.CommittedLengthMeters.HasValue || !string.IsNullOrWhiteSpace(rec.CommittedCaseId)))
-                        {
-                            return true;
-                        }
-
-                        if ((ent is Polyline || ent is Line) &&
-                            !string.IsNullOrWhiteSpace(ent.Layer) &&
-                            resultLayers.Contains(ent.Layer.Trim()) &&
-                            ReadCurveLength(ent) > 1e-3)
+                        if (SourceRoleRegistry.IsCommittedPlanEntity(ent))
                         {
                             return true;
                         }

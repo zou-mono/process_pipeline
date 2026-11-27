@@ -876,6 +876,31 @@ namespace process_pipeline.Core.Maintenance
                         cleanAttrs,
                         out ObjectId newGroupId);
 
+                    // 同步为新建的已入库属性块写入 PIPE_MAINT_ROLE 入库标记，确保与未标记的手工误置/旧版残留块严格区分
+                    if (!newBlockId.IsNull && newBlockId.IsValid)
+                    {
+                        using (Transaction trMarkBlk = planDb.TransactionManager.StartTransaction())
+                        {
+                            if (trMarkBlk.GetObject(newBlockId, OpenMode.ForWrite, false) is Entity blkEnt)
+                            {
+                                SourceRoleRegistry.WriteRoleToXData(planDb, trMarkBlk, blkEnt, new SourceRoleRecord
+                                {
+                                    Role = PipeSourceRole.PlanA,
+                                    PipeId = !string.IsNullOrWhiteSpace(planA.PipeId) ? planA.PipeId : $"A_{planA.Handle}",
+                                    LocalHandle = newBlockId.Handle.ToString(),
+                                    SourceDwgPath = receipt.PlanDwgPath,
+                                    SourcePipeHandle = planA.Handle,
+                                    SourceAttachmentHandle = newBlockId.Handle.ToString(),
+                                    CommittedLengthMeters = null,
+                                    CommittedLocationX = insertPt.X,
+                                    CommittedLocationY = insertPt.Y,
+                                    CommittedCaseId = candidate?.CaseId ?? string.Empty
+                                });
+                            }
+                            trMarkBlk.Commit();
+                        }
+                    }
+
                     receipt.CreatedPlanABlockId = newBlockId;
                     receipt.CreatedPlanABlockHandle = !newBlockId.IsNull && newBlockId.IsValid ? newBlockId.Handle.ToString() : string.Empty;
                     receipt.CreatedPlanAGroupId = newGroupId;

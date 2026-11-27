@@ -75,7 +75,7 @@ namespace process_pipeline.Forms
         public string PlanningLayersSummary { get; private set; } = string.Empty;
         public int PlanningCurveCount { get; private set; }
         public string PlanningStatusText =>
-            $"主核查图纸：{PlanningDocDisplayName}（检测到规划管线 {PlanningCurveCount} 条）";
+            $"主核查图纸：{PlanningDocDisplayName}（检测到新版数据管线 {PlanningCurveCount} 条）";
 
         // ============================================================
         // 2. 全局智能嗅探优先级开关（双向绑定 Config.json）

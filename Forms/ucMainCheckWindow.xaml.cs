@@ -34,6 +34,19 @@ using AcadDb = Autodesk.AutoCAD.DatabaseServices;
 namespace process_pipeline.Forms
 {
     /// <summary>
+    /// 图层选择二级菜单左侧色块模型（对应 CAD 原生图层管理器中的 11×11 真实颜色填充小方块）。
+    /// </summary>
+    public sealed class PlanLayerColorSwatch
+    {
+        public Brush FillBrush { get; }
+
+        public PlanLayerColorSwatch(Brush fillBrush)
+        {
+            FillBrush = fillBrush ?? Brushes.Transparent;
+        }
+    }
+
+    /// <summary>
     /// Interaction logic for ucMainCheckWindow.xaml
     /// </summary>
     // UserControl类，纯View类
@@ -248,6 +261,7 @@ namespace process_pipeline.Forms
                 cm.DataContext = _vm;
             }
             _vm?.NotifyUndoRedoStateChanged();
+            _vm?.RefreshPlanLayerSwatches();
         }
 
         private void UserControl_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -634,6 +648,8 @@ namespace process_pipeline.Forms
         public ICommand BindSelectedGroupCommand { get; }
         public ICommand LinkSingleDirectTextCommand { get; }
         public ICommand PickTextAnnotationToLinkCommand { get; }
+        public ICommand MoveToRecommendedPlanLayerCommand { get; }
+        public ICommand EraseSelectedPlanEntitiesCommand { get; }
         public ICommand ExecuteSelectedMaintenanceCommand { get; }
         public ICommand ConfirmNoBAndNoCCommand { get; }
         public ICommand ConfirmNoPreviousBCommand { get; }
@@ -674,6 +690,8 @@ namespace process_pipeline.Forms
             BindSelectedGroupCommand = new RelayCommand(_ => BindSelectedPipeGroups(), _ => CanBindSelectedGroup());
             LinkSingleDirectTextCommand = new RelayCommand(_ => ExecuteLinkSingleDirectText(), _ => GetSingleRowTextAnnotationCandidates().Count == 1);
             PickTextAnnotationToLinkCommand = new RelayCommand(_ => ExecutePickTextAnnotationToLink(), _ => GetLinkablePlanningTextPipeRows().Count > 0);
+            MoveToRecommendedPlanLayerCommand = new RelayCommand(_ => ExecuteMoveToRecommendedPlanLayer(), _ => CanMoveToRecommendedPlanLayer());
+            EraseSelectedPlanEntitiesCommand = new RelayCommand(_ => ExecuteEraseSelectedPlanEntities(), _ => CanEraseSelectedPlanEntities());
             ExecuteSelectedMaintenanceCommand = new RelayCommand(_ => ExecuteSelectedMaintenanceCases(), _ => GetExecutableMaintenanceRows().Count > 0);
             ConfirmNoBAndNoCCommand = new RelayCommand(_ => ConfirmMaintenanceNoPeer(confirmNoB: true, confirmNoC: true), _ => CanConfirmNoBAndNoC());
             ConfirmNoPreviousBCommand = new RelayCommand(_ => ConfirmMaintenanceNoPeer(confirmNoB: true, confirmNoC: false), _ => CanConfirmNoPreviousB());
@@ -3106,6 +3124,857 @@ namespace process_pipeline.Forms
                 : $"已批量关联 {batchItems.Count} 条管线至共享文字标注 {textDesc}，并归档至【已修复】";
         }
 
+        // ============================================================
+        // 新版数据核查（CHKCUR）上下文感知一键修复：移入标准图层（自动随层 ByLayer）与删除异常/残留/退化图元
+        // 严禁提供“一键打上已入库标记”以防绕过 CHKRULE 与 B.dwg 同步写入。
+        // ============================================================
+
+        public sealed class PlanLayerMenuOptionVm : INotifyPropertyChanged
+        {
+            private System.Windows.Media.Color _swatchColor;
+            private PlanLayerColorSwatch _swatch;
+
+            public string Header { get; }
+            public string TargetLayerName { get; }
+            public System.Windows.Media.Color SwatchColor => _swatchColor;
+            public PlanLayerColorSwatch Swatch => _swatch;
+            public ICommand SelectCommand { get; }
+
+            public event PropertyChangedEventHandler PropertyChanged;
+
+            public PlanLayerMenuOptionVm(
+                string header,
+                string targetLayerName,
+                System.Windows.Media.Color swatchColor,
+                Action execute)
+            {
+                Header = header;
+                TargetLayerName = targetLayerName;
+                _swatchColor = swatchColor;
+                var brush = new SolidColorBrush(swatchColor);
+                brush.Freeze();
+                _swatch = new PlanLayerColorSwatch(brush);
+                SelectCommand = new RelayCommand(_ => execute?.Invoke());
+            }
+
+            public bool UpdateSwatchIfChanged(System.Windows.Media.Color newColor)
+            {
+                if (_swatchColor == newColor)
+                    return false;
+
+                _swatchColor = newColor;
+                var brush = new SolidColorBrush(newColor);
+                brush.Freeze();
+                _swatch = new PlanLayerColorSwatch(brush);
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(SwatchColor)));
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Swatch)));
+                return true;
+            }
+        }
+
+        private readonly ObservableCollection<PlanLayerMenuOptionVm> _planLayerMoveOptions =
+            new ObservableCollection<PlanLayerMenuOptionVm>();
+        public ObservableCollection<PlanLayerMenuOptionVm> PlanLayerMoveOptions => _planLayerMoveOptions;
+
+        private int _planFixCacheVersion = -1;
+        private List<PipeRowVm> _cachedMovablePlanRows = new List<PipeRowVm>();
+        private List<PipeRowVm> _cachedErasablePlanRows = new List<PipeRowVm>();
+        private string _recommendedPlanLayerName = string.Empty;
+        private bool _recommendedIsPureColorFix = false;
+        private bool _erasableAllDegenerate = false;
+
+        public string RecommendedPlanLayerName
+        {
+            get
+            {
+                EnsurePlanFixCacheCurrent();
+                return _recommendedPlanLayerName;
+            }
+        }
+
+        public System.Windows.Visibility MoveToRecommendedPlanLayerVisibility
+        {
+            get
+            {
+                EnsurePlanFixCacheCurrent();
+                return !string.IsNullOrWhiteSpace(_recommendedPlanLayerName) && _cachedMovablePlanRows.Count > 0
+                    ? System.Windows.Visibility.Visible
+                    : System.Windows.Visibility.Collapsed;
+            }
+        }
+
+        public string MoveToRecommendedPlanLayerHeader
+        {
+            get
+            {
+                EnsurePlanFixCacheCurrent();
+                if (string.IsNullOrWhiteSpace(_recommendedPlanLayerName) || _cachedMovablePlanRows.Count == 0)
+                    return "移入推荐图层";
+
+                int count = _cachedMovablePlanRows.Count;
+                if (_recommendedIsPureColorFix)
+                {
+                    return count > 1
+                        ? $"批量修正颜色为随层：{_recommendedPlanLayerName} (共 {count} 条)"
+                        : $"修正颜色为随层：{_recommendedPlanLayerName}";
+                }
+
+                return count > 1
+                    ? $"批量移入推荐图层：{_recommendedPlanLayerName} (共 {count} 条)"
+                    : $"移入推荐图层：{_recommendedPlanLayerName}";
+            }
+        }
+
+        public System.Windows.Visibility MoveToSpecificPlanLayerVisibility
+        {
+            get
+            {
+                EnsurePlanFixCacheCurrent();
+                return _cachedMovablePlanRows.Count > 0 && _planLayerMoveOptions.Count > 0
+                    ? System.Windows.Visibility.Visible
+                    : System.Windows.Visibility.Collapsed;
+            }
+        }
+
+        public string MoveToSpecificPlanLayerHeader
+        {
+            get
+            {
+                EnsurePlanFixCacheCurrent();
+                return _cachedMovablePlanRows.Count > 1
+                    ? $"批量移入指定图层 (共 {_cachedMovablePlanRows.Count} 条)"
+                    : "移入指定图层";
+            }
+        }
+
+        public System.Windows.Visibility ErasePlanEntitiesVisibility
+        {
+            get
+            {
+                EnsurePlanFixCacheCurrent();
+                return _cachedErasablePlanRows.Count > 0
+                    ? System.Windows.Visibility.Visible
+                    : System.Windows.Visibility.Collapsed;
+            }
+        }
+
+        public string ErasePlanEntitiesHeader
+        {
+            get
+            {
+                EnsurePlanFixCacheCurrent();
+                int count = _cachedErasablePlanRows.Count;
+                if (count > 1)
+                {
+                    return _erasableAllDegenerate
+                        ? $"批量删除选中退化图元 (共 {count} 项)"
+                        : $"批量删除选中残留/异常图元 (共 {count} 项)";
+                }
+
+                return _erasableAllDegenerate
+                    ? "删除该退化图元"
+                    : "删除该残留图元";
+            }
+        }
+
+        public System.Windows.Visibility PlanFixSeparatorVisibility =>
+            MoveToRecommendedPlanLayerVisibility == System.Windows.Visibility.Visible ||
+            MoveToSpecificPlanLayerVisibility == System.Windows.Visibility.Visible ||
+            ErasePlanEntitiesVisibility == System.Windows.Visibility.Visible
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        public IReadOnlyList<PipeRowVm> GetFixableCheckPlanRows()
+        {
+            return GetActionTargetRows()
+                .Where(r => r?.SourceIssue != null &&
+                            string.Equals(r.SourceIssue.RuleId, PlanDataCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                            r.SourceIssue.Status != IssueReviewStatus.Resolved &&
+                            !r.TargetObjectId.IsNull &&
+                            r.TargetObjectId.IsValid &&
+                            !r.TargetObjectId.IsErased)
+                .ToList();
+        }
+
+        public bool CanMoveToRecommendedPlanLayer()
+        {
+            EnsurePlanFixCacheCurrent();
+            return !string.IsNullOrWhiteSpace(_recommendedPlanLayerName) && _cachedMovablePlanRows.Count > 0;
+        }
+
+        public bool CanEraseSelectedPlanEntities()
+        {
+            EnsurePlanFixCacheCurrent();
+            return _cachedErasablePlanRows.Count > 0;
+        }
+
+        private void EnsurePlanFixCacheCurrent()
+        {
+            if (_planFixCacheVersion == _actionTargetsCacheVersion)
+                return;
+            RecomputePlanFixMenuState();
+        }
+
+        private void RefreshPlanFixMenuState()
+        {
+            RecomputePlanFixMenuState();
+            OnPropertyChanged(nameof(RecommendedPlanLayerName));
+            OnPropertyChanged(nameof(MoveToRecommendedPlanLayerVisibility));
+            OnPropertyChanged(nameof(MoveToRecommendedPlanLayerHeader));
+            OnPropertyChanged(nameof(MoveToSpecificPlanLayerVisibility));
+            OnPropertyChanged(nameof(MoveToSpecificPlanLayerHeader));
+            OnPropertyChanged(nameof(ErasePlanEntitiesVisibility));
+            OnPropertyChanged(nameof(ErasePlanEntitiesHeader));
+            OnPropertyChanged(nameof(PlanFixSeparatorVisibility));
+        }
+
+        private void RecomputePlanFixMenuState()
+        {
+            _planFixCacheVersion = _actionTargetsCacheVersion;
+            _cachedMovablePlanRows = new List<PipeRowVm>();
+            _cachedErasablePlanRows = new List<PipeRowVm>();
+            _recommendedPlanLayerName = string.Empty;
+            _recommendedIsPureColorFix = false;
+            _erasableAllDegenerate = false;
+
+            var planRows = GetFixableCheckPlanRows();
+            if (planRows.Count == 0)
+                return;
+
+            var cfg = CadConfig.PlanningData;
+            var standardPipeLayers = cfg?.GetAllPipeLayers() ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            AcadDb.Database db = ResolvePlanFixDatabase(planRows);
+
+            var movable = new List<PipeRowVm>();
+            var erasable = new List<PipeRowVm>();
+            bool allDegenerate = true;
+            var recLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool allHaveRec = true;
+            bool allPureColorFix = true;
+
+            if (db != null)
+            {
+                try
+                {
+                    using (var tr = db.TransactionManager.StartOpenCloseTransaction())
+                    {
+                        // 仅按选中实体的 LayerId 做 O(1) 定点读取并去重缓存，严禁全表遍历 LayerTable
+                        var selectedLayerColorById = new Dictionary<ObjectId, Autodesk.AutoCAD.Colors.Color>();
+
+                        foreach (PipeRowVm row in planRows)
+                        {
+                            ClassifyCheckPlanRow(row, tr, selectedLayerColorById, cfg, standardPipeLayers,
+                                out bool isMovableCurve, out bool isErasable, out bool isDegenerate,
+                                out string recLayer, out bool isPureColorFix);
+
+                            if (isMovableCurve)
+                            {
+                                movable.Add(row);
+                                if (!string.IsNullOrWhiteSpace(recLayer))
+                                {
+                                    recLayers.Add(recLayer);
+                                    if (!isPureColorFix)
+                                        allPureColorFix = false;
+                                }
+                                else
+                                {
+                                    allHaveRec = false;
+                                }
+                            }
+
+                            if (isErasable)
+                            {
+                                erasable.Add(row);
+                                if (!isDegenerate)
+                                    allDegenerate = false;
+                            }
+                        }
+
+                        tr.Commit();
+                    }
+                }
+                catch
+                {
+                    movable.Clear();
+                    erasable.Clear();
+                }
+            }
+
+            // 仅当选中 CHKCUR 集合中全部条目均可移入标准管线图层时，才开放移入操作（防止误将属性块移至管线图层）
+            if (movable.Count > 0 && movable.Count == planRows.Count)
+            {
+                _cachedMovablePlanRows = movable;
+
+                if (allHaveRec && recLayers.Count == 1)
+                {
+                    _recommendedPlanLayerName = recLayers.First();
+                    _recommendedIsPureColorFix = allPureColorFix;
+                }
+
+                // 仅在首次为空时同步初始化 5 个标准图层项；后续仅在右键弹出前（RefreshPlanLayerSwatches）做 O(5) 色值差量校验
+                if (_planLayerMoveOptions.Count == 0)
+                {
+                    SyncPlanLayerMoveOptionsCore(db, cfg);
+                }
+            }
+
+            // 仅当选中 CHKCUR 集合中全部条目均属于退化图元或维护图层未入库残留图元时，才开放一键删除
+            if (erasable.Count > 0 && erasable.Count == planRows.Count)
+            {
+                _cachedErasablePlanRows = erasable;
+                _erasableAllDegenerate = allDegenerate;
+            }
+        }
+
+        /// <summary>
+        /// 在右键菜单弹出前执行极速 O(5) 定点图层色校验：
+        /// 通过 LayerTable 哈希直查仅读取 5 个标准图层的真实颜色，未变化时零分配复用原项，变化时原地更新色块。
+        /// </summary>
+        public void RefreshPlanLayerSwatches()
+        {
+            EnsurePlanFixCacheCurrent();
+            if (_cachedMovablePlanRows.Count == 0)
+                return;
+
+            var cfg = CadConfig.PlanningData;
+            AcadDb.Database db = ResolvePlanFixDatabase(_cachedMovablePlanRows);
+            SyncPlanLayerMoveOptionsCore(db, cfg);
+        }
+
+        private AcadDb.Database ResolvePlanFixDatabase(IReadOnlyList<PipeRowVm> planRows)
+        {
+            AcadDb.Database db = _activeDatabase;
+            if (db == null && planRows != null)
+            {
+                var firstWithDb = planRows.FirstOrDefault(r => !r.TargetObjectId.IsNull && r.TargetObjectId.Database != null);
+                db = firstWithDb?.TargetObjectId.Database;
+            }
+            if (db == null)
+            {
+                try { db = AcadApp.DocumentManager?.MdiActiveDocument?.Database; } catch { }
+            }
+            return db;
+        }
+
+        private void SyncPlanLayerMoveOptionsCore(AcadDb.Database db, PlanningDataSettings cfg)
+        {
+            if (cfg?.Categories == null)
+                return;
+
+            var desired = new List<(string LayerName, string Label, PlanPipeCategoryRule Category)>();
+            var addedLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var cat in cfg.Categories)
+            {
+                if (cat?.PipeLayers == null)
+                    continue;
+
+                foreach (string rawLayer in cat.PipeLayers)
+                {
+                    string layerName = rawLayer?.Trim();
+                    if (string.IsNullOrWhiteSpace(layerName) || !addedLayers.Add(layerName))
+                        continue;
+
+                    string label = string.IsNullOrWhiteSpace(cat.CategoryName)
+                        ? layerName
+                        : $"{layerName}（{cat.CategoryName}）";
+                    desired.Add((layerName, label, cat));
+                }
+            }
+
+            // O(5) 哈希直查当前图纸这 5 个标准图层的实时颜色（不遍历整张 LayerTable）
+            Dictionary<string, Autodesk.AutoCAD.Colors.Color> standardLayerColors = null;
+            if (db != null && desired.Count > 0)
+            {
+                try
+                {
+                    using (var tr = db.TransactionManager.StartOpenCloseTransaction())
+                    {
+                        if (tr.GetObject(db.LayerTableId, OpenMode.ForRead) is LayerTable lt)
+                        {
+                            standardLayerColors = new Dictionary<string, Autodesk.AutoCAD.Colors.Color>(desired.Count, StringComparer.OrdinalIgnoreCase);
+                            foreach (var entry in desired)
+                            {
+                                if (lt.Has(entry.LayerName) &&
+                                    tr.GetObject(lt[entry.LayerName], OpenMode.ForRead, false) is LayerTableRecord ltr &&
+                                    ltr.Color != null)
+                                {
+                                    standardLayerColors[entry.LayerName] = ltr.Color;
+                                }
+                            }
+                        }
+                        tr.Commit();
+                    }
+                }
+                catch
+                {
+                    standardLayerColors = null;
+                }
+            }
+
+            // 检查现有集合的图层顺序与标题是否完全一致：一致则原地差量更新色块（零 WPF 容器重建）
+            bool structureMatches = _planLayerMoveOptions.Count == desired.Count;
+            if (structureMatches)
+            {
+                for (int i = 0; i < desired.Count; i++)
+                {
+                    if (!string.Equals(_planLayerMoveOptions[i].TargetLayerName, desired[i].LayerName, StringComparison.OrdinalIgnoreCase) ||
+                        !string.Equals(_planLayerMoveOptions[i].Header, desired[i].Label, StringComparison.Ordinal))
+                    {
+                        structureMatches = false;
+                        break;
+                    }
+                }
+            }
+
+            if (structureMatches)
+            {
+                for (int i = 0; i < desired.Count; i++)
+                {
+                    System.Windows.Media.Color liveColor = ResolvePlanLayerSwatchColor(
+                        desired[i].LayerName,
+                        desired[i].Category,
+                        standardLayerColors);
+                    _planLayerMoveOptions[i].UpdateSwatchIfChanged(liveColor);
+                }
+                return;
+            }
+
+            _planLayerMoveOptions.Clear();
+            foreach (var entry in desired)
+            {
+                string capturedLayer = entry.LayerName;
+                System.Windows.Media.Color liveColor = ResolvePlanLayerSwatchColor(
+                    capturedLayer,
+                    entry.Category,
+                    standardLayerColors);
+                _planLayerMoveOptions.Add(new PlanLayerMenuOptionVm(
+                    entry.Label,
+                    capturedLayer,
+                    liveColor,
+                    () => MoveSelectedPlanEntitiesToLayer(capturedLayer)));
+            }
+        }
+
+        private static void ClassifyCheckPlanRow(
+            PipeRowVm row,
+            OpenCloseTransaction tr,
+            Dictionary<ObjectId, Autodesk.AutoCAD.Colors.Color> selectedLayerColorById,
+            PlanningDataSettings cfg,
+            HashSet<string> standardPipeLayers,
+            out bool isMovableCurve,
+            out bool isErasable,
+            out bool isDegenerate,
+            out string recommendedLayer,
+            out bool isPureColorFix)
+        {
+            isMovableCurve = false;
+            isErasable = false;
+            isDegenerate = false;
+            recommendedLayer = string.Empty;
+            isPureColorFix = false;
+
+            var issue = row?.SourceIssue;
+            if (issue == null || row.TargetObjectId.IsNull || !row.TargetObjectId.IsValid || row.TargetObjectId.IsErased)
+                return;
+
+            var payload = issue.RulePayload as PreCheckItem;
+            string code = payload?.Code ?? string.Empty;
+            string desc = (issue.Description ?? string.Empty) + " " + (issue.Remark ?? string.Empty);
+
+            isDegenerate = payload?.PlanIssueKind == PlanIssueKind.DegenerateGeometry ||
+                           string.Equals(code, "PLAN_DEGENERATE_GEOMETRY", StringComparison.OrdinalIgnoreCase) ||
+                           desc.Contains("退化") || desc.Contains("零长度");
+
+            bool isUncommittedMaint = string.Equals(code, "PLAN_UNCOMMITTED_MAINT_LAYER", StringComparison.OrdinalIgnoreCase) ||
+                                      desc.Contains("缺少已入库标记") || desc.Contains("未标记入库");
+
+            bool isColorMismatch = payload?.PlanIssueKind == PlanIssueKind.ColorLayerMismatch ||
+                                   string.Equals(code, "PLAN_COLOR_LAYER_MISMATCH", StringComparison.OrdinalIgnoreCase) ||
+                                   desc.Contains("颜色与图层不一致");
+
+            Entity ent = null;
+            try
+            {
+                ent = tr.GetObject(row.TargetObjectId, OpenMode.ForRead, false) as Entity;
+            }
+            catch { }
+
+            if (ent == null || ent.IsErased)
+                return;
+
+            if (isDegenerate || isUncommittedMaint)
+            {
+                isErasable = true;
+            }
+
+            if (ent is Curve && !isDegenerate)
+            {
+                isMovableCurve = true;
+                string currentLayer = (ent.Layer ?? string.Empty).Trim();
+
+                Dictionary<string, Autodesk.AutoCAD.Colors.Color> singleLayerMap = null;
+                if (!ent.LayerId.IsNull && ent.LayerId.IsValid && !ent.LayerId.IsErased)
+                {
+                    if (!selectedLayerColorById.TryGetValue(ent.LayerId, out Autodesk.AutoCAD.Colors.Color layerColor))
+                    {
+                        try
+                        {
+                            if (tr.GetObject(ent.LayerId, OpenMode.ForRead, false) is LayerTableRecord ltr)
+                            {
+                                layerColor = ltr.Color;
+                            }
+                        }
+                        catch { }
+                        selectedLayerColorById[ent.LayerId] = layerColor;
+                    }
+
+                    if (layerColor != null && !string.IsNullOrWhiteSpace(currentLayer))
+                    {
+                        singleLayerMap = new Dictionary<string, Autodesk.AutoCAD.Colors.Color>(1, StringComparer.OrdinalIgnoreCase)
+                        {
+                            [currentLayer] = layerColor
+                        };
+                    }
+                }
+
+                short effectiveAci = PlanDataCheckService.ResolveEffectiveColor(ent, singleLayerMap, out string effectiveRgb);
+                PlanPipeCategoryRule matchedCat = MatchPlanCategoryByColor(cfg, effectiveAci, effectiveRgb);
+
+                if (matchedCat?.PipeLayers != null && matchedCat.PipeLayers.Count > 0)
+                {
+                    string matchedSameLayer = matchedCat.PipeLayers
+                        .FirstOrDefault(l => !string.IsNullOrWhiteSpace(l) &&
+                                             string.Equals(l.Trim(), currentLayer, StringComparison.OrdinalIgnoreCase));
+
+                    recommendedLayer = !string.IsNullOrWhiteSpace(matchedSameLayer)
+                        ? matchedSameLayer.Trim()
+                        : matchedCat.PipeLayers.FirstOrDefault(l => !string.IsNullOrWhiteSpace(l))?.Trim() ?? string.Empty;
+                    isPureColorFix = string.Equals(currentLayer, recommendedLayer, StringComparison.OrdinalIgnoreCase);
+                }
+                else if (isColorMismatch && standardPipeLayers.Contains(currentLayer))
+                {
+                    recommendedLayer = currentLayer;
+                    isPureColorFix = true;
+                }
+            }
+        }
+
+        private static PlanPipeCategoryRule MatchPlanCategoryByColor(
+            PlanningDataSettings cfg,
+            short effectiveAci,
+            string effectiveRgb)
+        {
+            if (cfg?.Categories == null)
+                return null;
+
+            string normRgb = string.IsNullOrWhiteSpace(effectiveRgb) ? string.Empty : effectiveRgb.Replace(" ", "").Trim();
+            if (!string.IsNullOrWhiteSpace(normRgb))
+            {
+                foreach (var cat in cfg.Categories)
+                {
+                    if (cat == null || string.IsNullOrWhiteSpace(cat.ColorRgb))
+                        continue;
+                    if (string.Equals(cat.ColorRgb.Replace(" ", "").Trim(), normRgb, StringComparison.OrdinalIgnoreCase))
+                        return cat;
+                }
+            }
+
+            if (effectiveAci > 0)
+            {
+                foreach (var cat in cfg.Categories)
+                {
+                    if (cat != null && cat.ColorAci == effectiveAci)
+                        return cat;
+                }
+            }
+
+            return null;
+        }
+
+        private static System.Windows.Media.Color ResolvePlanLayerSwatchColor(
+            string layerName,
+            PlanPipeCategoryRule cat,
+            Dictionary<string, Autodesk.AutoCAD.Colors.Color> layerColorMap)
+        {
+            // 1. 优先读取当前 DWG 图层表中该图层的真实颜色（与 CAD 原生图层管理器保持一致）
+            if (!string.IsNullOrWhiteSpace(layerName) &&
+                layerColorMap != null &&
+                layerColorMap.TryGetValue(layerName.Trim(), out Autodesk.AutoCAD.Colors.Color acadLayerColor) &&
+                acadLayerColor != null)
+            {
+                try
+                {
+                    var cv = acadLayerColor.ColorValue;
+                    return System.Windows.Media.Color.FromRgb(cv.R, cv.G, cv.B);
+                }
+                catch { }
+            }
+
+            // 2. 回退解析配置中的标准 RGB（如 "255,0,0" / "0,0,255" / "255,0,255"）
+            if (!string.IsNullOrWhiteSpace(cat?.ColorRgb))
+            {
+                string[] parts = cat.ColorRgb.Split(',');
+                if (parts.Length == 3 &&
+                    byte.TryParse(parts[0].Trim(), out byte r) &&
+                    byte.TryParse(parts[1].Trim(), out byte g) &&
+                    byte.TryParse(parts[2].Trim(), out byte b))
+                {
+                    return System.Windows.Media.Color.FromRgb(r, g, b);
+                }
+            }
+
+            // 3. 回退转换标准 ACI 颜色索引
+            if (cat != null && cat.ColorAci > 0 && cat.ColorAci <= 255)
+            {
+                try
+                {
+                    var aciColor = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
+                        Autodesk.AutoCAD.Colors.ColorMethod.ByAci, cat.ColorAci);
+                    var cv = aciColor.ColorValue;
+                    return System.Windows.Media.Color.FromRgb(cv.R, cv.G, cv.B);
+                }
+                catch { }
+            }
+
+            return Colors.White;
+        }
+
+        private void ExecuteMoveToRecommendedPlanLayer()
+        {
+            EnsurePlanFixCacheCurrent();
+            if (string.IsNullOrWhiteSpace(_recommendedPlanLayerName) || _cachedMovablePlanRows.Count == 0)
+                return;
+
+            MoveSelectedPlanEntitiesToLayer(_recommendedPlanLayerName, _recommendedIsPureColorFix);
+        }
+
+        /// <summary>
+        /// 一键将选中的新版数据异常管线（单条或批量）移入指定标准规划图层并设为随层 ByLayer（支持 Ctrl+Z / Ctrl+Y）。
+        /// </summary>
+        public void MoveSelectedPlanEntitiesToLayer(
+            string targetLayerName,
+            bool isPureColorFix = false,
+            Autodesk.AutoCAD.DatabaseServices.Database explicitDb = null)
+        {
+            if (string.IsNullOrWhiteSpace(targetLayerName))
+                return;
+
+            EnsurePlanFixCacheCurrent();
+            var targetRows = _cachedMovablePlanRows.Count > 0
+                ? _cachedMovablePlanRows.ToList()
+                : GetFixableCheckPlanRows().ToList();
+
+            if (targetRows.Count == 0)
+                return;
+
+            var rowsByEntityId = new Dictionary<ObjectId, List<(PipeRowVm Row, CheckIssueItem BeforeSnapshot)>>(targetRows.Count);
+            var batchItems = new List<(ObjectId EntityId, CheckIssueItem BeforeSnapshot)>(targetRows.Count);
+            var seenIds = new HashSet<ObjectId>();
+
+            foreach (PipeRowVm row in targetRows)
+            {
+                ObjectId id = row.TargetObjectId;
+                if (id.IsNull || !id.IsValid || id.IsErased)
+                    continue;
+
+                CheckIssueItem snapshot = row.SourceIssue.CloneSnapshot();
+                if (!rowsByEntityId.TryGetValue(id, out var rowList))
+                {
+                    rowList = new List<(PipeRowVm, CheckIssueItem)>();
+                    rowsByEntityId[id] = rowList;
+                }
+                rowList.Add((row, snapshot));
+
+                if (seenIds.Add(id))
+                {
+                    batchItems.Add((id, snapshot));
+                }
+            }
+
+            if (batchItems.Count == 0)
+                return;
+
+            AcadDb.Database targetDb = explicitDb
+                ?? _activeDatabase
+                ?? batchItems[0].EntityId.Database
+                ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+
+            ClearCadSelection();
+
+            var op = new MoveEntitiesToPlanLayerOperation(
+                batchItems,
+                targetLayerName,
+                isPureColorFix,
+                (restoredList, isUndo) =>
+                {
+                    if (restoredList != null && restoredList.Count > 0)
+                    {
+                        var affectedIds = new List<ObjectId>(restoredList.Count);
+                        var session = targetDb != null
+                            ? DocumentSessionManager.GetOrCreateSession(targetDb)
+                            : DocumentSessionManager.GetActiveSession();
+
+                        foreach (var item in restoredList)
+                        {
+                            affectedIds.Add(item.EntityId);
+                            if (rowsByEntityId.TryGetValue(item.EntityId, out var matchedRows))
+                            {
+                                foreach (var pair in matchedRows)
+                                {
+                                    CheckIssueItem targetSnap = isUndo
+                                        ? pair.BeforeSnapshot?.CloneSnapshot()
+                                        : item.Snapshot?.CloneSnapshot();
+                                    if (targetSnap != null)
+                                    {
+                                        ApplyIssueSnapshotToRow(pair.Row, targetSnap, refreshTreeAndFilter: false);
+                                        if (session != null && !string.IsNullOrWhiteSpace(targetSnap.IssueId))
+                                        {
+                                            session.IssuesById[targetSnap.IssueId] = targetSnap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        PaletteRefreshManager.SuppressIds(affectedIds);
+                        GraphicManager.ClearAuxiliaryGraphics();
+                        UpdateTreeCounts();
+                        RefreshFilter();
+                    }
+                },
+                targetDatabase: targetDb);
+
+            HybridUndoRedoManager undoMgr = targetDb != null
+                ? DocumentSessionManager.GetOrCreateSession(targetDb).UndoRedoManager
+                : ActiveUndoRedoManager;
+            undoMgr.ExecuteOperation(op);
+            NotifyUndoRedoStateChanged();
+
+            StatusText = batchItems.Count == 1
+                ? (isPureColorFix
+                    ? $"已修正管线 [{targetRows[0].Id}] 颜色为随层 ByLayer（[{targetLayerName}]），并归档至【已修复】"
+                    : $"已将管线 [{targetRows[0].Id}] 移入标准图层 [{targetLayerName}] 并设为随层 ByLayer，可继续执行图属标注核查")
+                : (isPureColorFix
+                    ? $"已批量修正 {batchItems.Count} 条管线颜色为随层 ByLayer（[{targetLayerName}]），并归档至【已修复】"
+                    : $"已批量将 {batchItems.Count} 条管线移入标准图层 [{targetLayerName}] 并设为随层 ByLayer");
+        }
+
+        private void ExecuteEraseSelectedPlanEntities()
+        {
+            EraseSelectedPlanEntities();
+        }
+
+        /// <summary>
+        /// 一键删除选中的退化图元或 0{专业}-* 未入库残留图元（支持单条与批量及 Ctrl+Z / Ctrl+Y 完整恢复）。
+        /// </summary>
+        public void EraseSelectedPlanEntities(Autodesk.AutoCAD.DatabaseServices.Database explicitDb = null)
+        {
+            EnsurePlanFixCacheCurrent();
+            var targetRows = _cachedErasablePlanRows.ToList();
+            if (targetRows.Count == 0)
+                return;
+
+            var rowsByEntityId = new Dictionary<ObjectId, List<(PipeRowVm Row, CheckIssueItem BeforeSnapshot)>>(targetRows.Count);
+            var batchItems = new List<(ObjectId EntityId, CheckIssueItem BeforeSnapshot)>(targetRows.Count);
+            var seenIds = new HashSet<ObjectId>();
+
+            foreach (PipeRowVm row in targetRows)
+            {
+                ObjectId id = row.TargetObjectId;
+                if (id.IsNull || !id.IsValid || id.IsErased)
+                    continue;
+
+                CheckIssueItem snapshot = row.SourceIssue.CloneSnapshot();
+                if (!rowsByEntityId.TryGetValue(id, out var rowList))
+                {
+                    rowList = new List<(PipeRowVm, CheckIssueItem)>();
+                    rowsByEntityId[id] = rowList;
+                }
+                rowList.Add((row, snapshot));
+
+                if (seenIds.Add(id))
+                {
+                    batchItems.Add((id, snapshot));
+                }
+            }
+
+            if (batchItems.Count == 0)
+                return;
+
+            if (batchItems.Count >= 2 && !ConfigManager.IsHeadlessOrSuppressedUi)
+            {
+                bool confirmed = CadDialogService.ShowConfirmation(
+                    $"即将从当前图纸删除选中的 {batchItems.Count} 个异常/残留图元。\n删除后可随时按 Ctrl+Z 撤销恢复，是否继续？",
+                    "批量删除确认",
+                    MessageBoxType.Warning);
+                if (!confirmed)
+                {
+                    StatusText = "已取消批量删除操作";
+                    return;
+                }
+            }
+
+            AcadDb.Database targetDb = explicitDb
+                ?? _activeDatabase
+                ?? batchItems[0].EntityId.Database
+                ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+
+            ClearCadSelection();
+
+            var op = new ErasePlanEntitiesOperation(
+                batchItems,
+                (restoredList, isUndo) =>
+                {
+                    if (restoredList != null && restoredList.Count > 0)
+                    {
+                        var affectedIds = new List<ObjectId>(restoredList.Count);
+                        var session = targetDb != null
+                            ? DocumentSessionManager.GetOrCreateSession(targetDb)
+                            : DocumentSessionManager.GetActiveSession();
+
+                        foreach (var item in restoredList)
+                        {
+                            affectedIds.Add(item.EntityId);
+                            if (rowsByEntityId.TryGetValue(item.EntityId, out var matchedRows))
+                            {
+                                foreach (var pair in matchedRows)
+                                {
+                                    CheckIssueItem targetSnap = isUndo
+                                        ? pair.BeforeSnapshot?.CloneSnapshot()
+                                        : item.Snapshot?.CloneSnapshot();
+                                    if (targetSnap != null)
+                                    {
+                                        ApplyIssueSnapshotToRow(pair.Row, targetSnap, refreshTreeAndFilter: false);
+                                        if (session != null && !string.IsNullOrWhiteSpace(targetSnap.IssueId))
+                                        {
+                                            session.IssuesById[targetSnap.IssueId] = targetSnap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        PaletteRefreshManager.SuppressIds(affectedIds);
+                        GraphicManager.ClearAuxiliaryGraphics();
+                        UpdateTreeCounts();
+                        RefreshFilter();
+                    }
+                },
+                targetDatabase: targetDb);
+
+            HybridUndoRedoManager undoMgr = targetDb != null
+                ? DocumentSessionManager.GetOrCreateSession(targetDb).UndoRedoManager
+                : ActiveUndoRedoManager;
+            undoMgr.ExecuteOperation(op);
+            NotifyUndoRedoStateChanged();
+
+            StatusText = batchItems.Count == 1
+                ? $"已删除异常图元 [{targetRows[0].Id}] 并归档至【已修复】（可按 Ctrl+Z 撤销恢复）"
+                : $"已批量删除 {batchItems.Count} 个异常图元并归档至【已修复】（可按 Ctrl+Z 撤销恢复）";
+        }
+
         /// <summary>
         /// 一键翻转当前选中管线（支持单选与多选批量，Commit 4.3 & Commit 5.5）：
         /// 封装为单事务可逆复合操作 ReverseCurveOperation，翻转后自动归档，按一次 Ctrl+Z 即可整批撤销。
@@ -3353,6 +4222,7 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(BindGroupMenuVisibility));
             OnPropertyChanged(nameof(BindGroupMenuHeader));
             RefreshTextAnnotationLinkMenuState();
+            RefreshPlanFixMenuState();
             OnPropertyChanged(nameof(ExecuteMaintenanceMenuVisibility));
             OnPropertyChanged(nameof(ExecuteMaintenanceMenuHeader));
             OnPropertyChanged(nameof(ConfirmNoBAndNoCMenuVisibility));
@@ -3381,6 +4251,8 @@ namespace process_pipeline.Forms
             (BindSelectedGroupCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (LinkSingleDirectTextCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (PickTextAnnotationToLinkCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (MoveToRecommendedPlanLayerCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (EraseSelectedPlanEntitiesCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (ExecuteSelectedMaintenanceCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (ConfirmNoBAndNoCCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (ConfirmNoPreviousBCommand as RelayCommand)?.RaiseCanExecuteChanged();
@@ -4409,7 +5281,7 @@ namespace process_pipeline.Forms
             {
                 UpdateFromIssueItems(Array.Empty<CheckIssueItem>(), isIncremental: false);
                 RefreshDataSourceSummaryText(db);
-                StatusText = "当前图纸未检测到合规的规划管线数据，已中止基础核查";
+                StatusText = "当前图纸未检测到合规的新版数据管线，已中止基础核查";
                 return summary;
             }
 

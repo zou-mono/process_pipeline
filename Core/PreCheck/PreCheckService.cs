@@ -266,7 +266,7 @@ namespace process_pipeline.Core.PreCheck
             {
                 new LayerGroupRequirement
                 {
-                    GroupTitle = "规划管线数据",
+                    GroupTitle = "新版数据管线",
                     LayerNames = planPipeLayers,
                     AllowedDxfNames = new List<string> { "LINE", "LWPOLYLINE", "POLYLINE" },
                     EntityTypeHint = "Line 或 Polyline（多段线）",
@@ -274,15 +274,15 @@ namespace process_pipeline.Core.PreCheck
                 }
             };
 
-            string title = "当前图纸未检测到合规的规划管线数据，无法执行综合核查。";
+            string title = "当前图纸未检测到合规的新版数据管线，无法执行综合核查。";
             PreCheckSummary summary = ValidateLayerGroups(db, requirements, title);
 
             if (summary.HasBlockingIssues)
             {
-                // 将规划管线、管径文字标注、流向箭头的图层要求合并到同一条提示信息中，只弹一次窗
+                // 将新版数据管线、管径文字标注、流向箭头的图层要求合并到同一条提示信息中，只弹一次窗
                 summary.BlockingItems.Clear();
                 string mergedDesc =
-                    $"[Hint]1. 规划管线数据要求（核心必选）：\n" +
+                    $"[Hint]1. 新版数据管线要求（核心必选）：\n" +
                     $"   • 图元类型：Line 或 Polyline（多段线）\n" +
                     $"   • 图层名称：{string.Join("、", planPipeLayers)}\n" +
                     $"[Hint]2. 管径文字标注要求（用于图属文字配对与管径提取）：\n" +
@@ -568,7 +568,7 @@ namespace process_pipeline.Core.PreCheck
                         planLayers,
                         previousDb,
                         prevLayers,
-                        "规划数据",
+                        "新版数据",
                         "上版数据");
                     summary.ExtentAlignmentDetails.Add(alignPrev);
 
@@ -578,7 +578,7 @@ namespace process_pipeline.Core.PreCheck
                         {
                             Code = "EXTENT_MISMATCH_PREVIOUS",
                             Severity = PreCheckSeverity.Blocking,
-                            Title = "规划数据与上版数据平面坐标范围不匹配，无法执行跨图比对。",
+                            Title = "新版数据与上版数据平面坐标范围不匹配，无法执行跨图比对。",
                             Description = "[Hint]" + alignPrev.SummaryMessage
                         });
                     }
@@ -610,7 +610,7 @@ namespace process_pipeline.Core.PreCheck
                         planLayers,
                         surveyDb,
                         surveyLayers,
-                        "规划数据",
+                        "新版数据",
                         "勘测数据");
                     summary.ExtentAlignmentDetails.Add(alignSurvey);
 
@@ -620,7 +620,7 @@ namespace process_pipeline.Core.PreCheck
                         {
                             Code = "EXTENT_MISMATCH_SURVEY",
                             Severity = PreCheckSeverity.Blocking,
-                            Title = "规划数据与勘测数据平面坐标范围不匹配，无法执行跨图核查。",
+                            Title = "新版数据与勘测数据平面坐标范围不匹配，无法执行跨图核查。",
                             Description = "[Hint]" + alignSurvey.SummaryMessage
                         });
                     }

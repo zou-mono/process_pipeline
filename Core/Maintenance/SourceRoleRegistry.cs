@@ -229,6 +229,55 @@ namespace process_pipeline.Core.Maintenance
             return record;
         }
 
+        public static bool IsCommittedPlanEntity(DBObject ent)
+        {
+            if (ent == null)
+                return false;
+
+            SourceRoleRecord rec = ReadRoleFromXData(ent);
+            return rec != null &&
+                   rec.Role == PipeSourceRole.PlanA &&
+                   (rec.CommittedLengthMeters.HasValue || !string.IsNullOrWhiteSpace(rec.CommittedCaseId));
+        }
+
+        /// <summary>
+        /// 判断位于 0{专业}-属性 等维护图层上的属性块是否属于经本插件正式入库生成：
+        /// 1. 自身直接带有 PIPE_MAINT_ROLE 已入库标记；
+        /// 2. 或向下兼容旧版已入库图纸：其 PIPE_CHECK_LINK 指向本图中已带有 PIPE_MAINT_ROLE 标记的入库管线。
+        /// </summary>
+        public static bool IsCommittedPlanBlockOrLinked(Database db, OpenCloseTransaction tr, BlockReference br)
+        {
+            if (br == null)
+                return false;
+
+            if (IsCommittedPlanEntity(br))
+                return true;
+
+            if (db == null || tr == null)
+                return false;
+
+            string linkedHandle = Geometry.PipeSpatialMatcher.ReadLinkedHandleFromXData(br);
+            if (string.IsNullOrWhiteSpace(linkedHandle))
+                return false;
+
+            try
+            {
+                long handleVal = Convert.ToInt64(linkedHandle.Trim(), 16);
+                if (db.TryGetObjectId(new Handle(handleVal), out ObjectId pipeId) &&
+                    !pipeId.IsNull && pipeId.IsValid && !pipeId.IsErased &&
+                    tr.GetObject(pipeId, OpenMode.ForRead, false) is Curve linkedCurve)
+                {
+                    return IsCommittedPlanEntity(linkedCurve);
+                }
+            }
+            catch
+            {
+                // 忽略无效句柄
+            }
+
+            return false;
+        }
+
         /// <summary>
         /// 解析指定实体的来源角色与血缘记录（优先级：实体 PIPE_MAINT_ROLE XData -> 会话内存登记表）。
         /// 严禁仅根据 "0污水-*" 图层前缀猜测角色（满足 T16）。
@@ -485,7 +534,7 @@ namespace process_pipeline.Core.Maintenance
                         if (oid.IsNull || oid.IsErased)
                             continue;
 
-                        if (tr.GetObject(oid, OpenMode.ForRead, false) is Entity ent)
+                        if (tr.GetObject(oid, OpenMode.ForRead, false) is Curve ent)
                         {
                             SourceRoleRecord rec = ReadRoleFromXData(ent);
                             if (rec != null &&

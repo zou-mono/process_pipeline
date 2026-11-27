@@ -417,14 +417,14 @@ namespace Cad.Plugin
                         AssertTrue(dialogLaunchCount == 1,
                             "[ucMainCheckWindow 工具栏] 点击 [数据源] 按钮正常触发 DataSourceSettingsViewModel 配置流程");
 
-                        // 测试 [单项核查]：选择 PlanDataCheck 单项执行（会话保留已有 CompareSegment 记录，新增合入的 CheckPlan 记录精确为 7 条：4 颜色冲突 + 3 退化零长度线）
+                        // 测试 [单项核查]：选择 PlanDataCheck 单项执行（会话保留已有 CompareSegment 记录，新增合入的 CheckPlan 记录精确为 13 条：4 颜色冲突 + 3 退化零长度线 + 6 无入库标记 0污水-* 残留图元）
                         mainVm.SelectedSingleRule = mainVm.AvailableSingleRules.FirstOrDefault(r =>
                             string.Equals(r.RuleId, PlanDataCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase));
                         var singleRuleIssues = mainVm.ExecuteRunSingleCheck(planDb, null, showPalette: false);
                         int checkPlanCountInSingleRun = singleRuleIssues?.Count(i =>
                             i != null && string.Equals(i.RuleId, PlanDataCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase)) ?? 0;
                         AssertTrue(
-                            singleRuleIssues != null && checkPlanCountInSingleRun == 7 && singleRuleIssues.Count > 7,
+                            singleRuleIssues != null && checkPlanCountInSingleRun == 13 && singleRuleIssues.Count > 13,
                             $"[ucMainCheckWindow 工具栏] 执行 [单项核查 - 规划数据自检] 成功合入 {checkPlanCountInSingleRun} 条自检记录并保留原会话共 {singleRuleIssues?.Count ?? 0} 条记录");
 
                         // 测试 [一键基础核查 (CHKBASE)]：顺序执行 3 项纯基础核查规则（CHKCUR + CHKATTR + CHKFLOW），同时保留会话已有 CompareSegment 记录

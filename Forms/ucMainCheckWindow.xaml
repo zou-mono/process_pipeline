@@ -1082,6 +1082,18 @@
                     <ResourceDictionary.MergedDictionaries>
                       <ResourceDictionary Source="/process_pipeline;component/Themes/App.xaml"/>
                     </ResourceDictionary.MergedDictionaries>
+                    <!-- CAD 原生图层管理器风格：11x11 真实颜色填充色块 -->
+                    <DataTemplate DataType="{x:Type vm:PlanLayerColorSwatch}">
+                      <Border Width="11"
+                              Height="11"
+                              Background="{Binding FillBrush}"
+                              BorderBrush="{DynamicResource Brush.ContextMenu.Border}"
+                              BorderThickness="1"
+                              HorizontalAlignment="Center"
+                              VerticalAlignment="Center"
+                              SnapsToDevicePixels="True"
+                              UseLayoutRounding="True"/>
+                    </DataTemplate>
                   </ResourceDictionary>
                 </ContextMenu.Resources>
                 <MenuItem Header="定位到CAD图纸" Command="{Binding ZoomToCommand}">
@@ -1097,6 +1109,25 @@
                 <MenuItem Header="选择 / 取消选择该行" Click="CtxSelectRow_Click"/>
                 <MenuItem Header="清空选择" Click="CtxClearSelected_Click"/>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" />
+                <!-- 专属修复区：新版数据核查一键移入标准图层（自动随层）与清理退化/残留图元 -->
+                <MenuItem Header="{Binding MoveToRecommendedPlanLayerHeader}"
+                          Command="{Binding MoveToRecommendedPlanLayerCommand}"
+                          Visibility="{Binding MoveToRecommendedPlanLayerVisibility}"/>
+                <MenuItem Header="{Binding MoveToSpecificPlanLayerHeader}"
+                          ItemsSource="{Binding PlanLayerMoveOptions}"
+                          Visibility="{Binding MoveToSpecificPlanLayerVisibility}">
+                  <MenuItem.ItemContainerStyle>
+                    <Style TargetType="MenuItem" BasedOn="{StaticResource CadMenuItemStyle}">
+                      <Setter Property="Icon" Value="{Binding Swatch}"/>
+                      <Setter Property="Header" Value="{Binding Header}"/>
+                      <Setter Property="Command" Value="{Binding SelectCommand}"/>
+                    </Style>
+                  </MenuItem.ItemContainerStyle>
+                </MenuItem>
+                <MenuItem Header="{Binding ErasePlanEntitiesHeader}"
+                          Command="{Binding EraseSelectedPlanEntitiesCommand}"
+                          Visibility="{Binding ErasePlanEntitiesVisibility}"/>
+                <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding PlanFixSeparatorVisibility}" />
                 <!-- 专属修复区：流向冲突一键反转（纯文字清爽呈现） -->
                 <MenuItem Header="{Binding ReversePipeMenuHeader}"
                           Command="{Binding ReverseSelectedPipeCommand}"

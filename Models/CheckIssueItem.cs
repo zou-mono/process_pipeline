@@ -316,25 +316,28 @@ namespace process_pipeline.Models
             if (string.Equals(RuleId, "CheckPlan", StringComparison.OrdinalIgnoreCase))
             {
                 if (desc.Contains("退化") || desc.Contains("零长度"))
-                    return "双击行可定位到该退化图元，需人工核查和编辑（确认后在图面直接删除清理）";
+                    return "双击行可定位到该退化图元，确认后可在右键菜单一键删除清理（支持 Ctrl+Z 撤销）";
+
+                if (desc.Contains("缺少已入库标记") || desc.Contains("未标记入库"))
+                    return "双击行可定位到该图元；若为待核查新版数据管线可在右键菜单一键移入标准图层，若为旧版残留图元可确认后右键一键删除清理（支持 Ctrl+Z 撤销）";
 
                 if (desc.Contains("图层名称不合规") || desc.Contains("非标准专业图层"))
-                    return "双击行可定位到该管段，需人工核查和编辑（确认是否为本专业管线，移至标准规划图层后再核查）";
+                    return "双击行可定位到该管段，确认属于本专业管线后可在右键菜单一键移入标准图层（支持 Ctrl+Z 撤销）";
 
                 if (desc.Contains("颜色与图层不一致"))
-                    return "双击行可定位到该管段，需人工核查和编辑（将管线移至匹配图层或将颜色改为随层 ByLayer）";
+                    return "双击行可定位到该管段，可在右键菜单一键修正颜色为随层 ByLayer，或一键移入对应标准图层（支持 Ctrl+Z 撤销）";
 
-                return "双击行可定位到该图元，需人工核查和编辑（按规划图层与颜色规范修正属性）";
+                return "双击行可定位到该图元，可在右键菜单一键修正图层/颜色或清理异常图元";
             }
 
             if (string.Equals(RuleId, "MatchPipe", StringComparison.OrdinalIgnoreCase))
             {
-                return "双击行可定位到对应管段，需人工核查和编辑（核对勘测管径与规划管径文字标注并修正）";
+                return "双击行可定位到对应管段，需人工核查和编辑（核对勘测管径与新版数据管径文字标注并修正）";
             }
 
             if (string.Equals(RuleId, "CompareSegment", StringComparison.OrdinalIgnoreCase))
             {
-                return "双击行可定位到偏移或缺失位置，需人工核查和编辑（按需调整规划管线走向，或右键标记忽略）";
+                return "双击行可定位到偏移或缺失位置，需人工核查和编辑（按需调整新版数据管线走向，或右键标记忽略）";
             }
 
             return "双击行可定位到目标图元，需人工核查和编辑图面数据，或通过右键菜单更新状态";

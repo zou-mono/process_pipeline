@@ -167,7 +167,7 @@ namespace process_pipeline.Commands
                     CadDialogService.ShowMessage(
                         "[Title]当前文档未找到可核查的管线、属性块或文字标注数据。\n\n" +
                         "[Hint]MATCHGROUP 命令针对当前激活文档核查图属配对与 Group 绑定关系：\n" +
-                        $"1. 规划数据文字配对：{string.Join("、", CadConfig.PlanningData.GetAllPipeLayers())} <-> {string.Join("、", CadConfig.PlanningData.GetAllTextLayers())}；\n" +
+                        $"1. 新版数据文字配对：{string.Join("、", CadConfig.PlanningData.GetAllPipeLayers())} <-> {string.Join("、", CadConfig.PlanningData.GetAllTextLayers())}；\n" +
                         $"2. 上版数据块配对：{string.Join("、", CadConfig.PreviousData.PipeLayers)}（属性块：{string.Join("、", CadConfig.PreviousData.AttributeLayers)}）；\n" +
                         $"3. 勘测数据块配对：{string.Join("、", CadConfig.SurveyData.PipeLayers)}。",
                         type: MessageBoxType.Warning);

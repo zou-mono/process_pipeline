@@ -255,18 +255,21 @@ namespace Cad.Plugin
                            degHandles.Any(h => string.Equals(h, "184", StringComparison.OrdinalIgnoreCase)),
                     $"准确检出 3-污水管-现状 图层中全部 3 条长度为 0 的退化线 (含闭合退化线 Handle=184，实际=[{string.Join(", ", degHandles)}])");
 
-                // 3.3 验证 0污水-* 动态维护业务图层图元（如 10D, 10F, 1A3 与 ws 属性块 4EA, 517, 52C）不再被误报为残留异常（Stage 8 Commit 8.1）
+                // 3.3 验证 0污水-* 维护图层中缺少 PIPE_MAINT_ROLE 已入库标记的残留/误置图元（10D, 10F, 1A3 与 ws 块 4EA, 517, 52C）必须全部纳入待核查
                 var dynamicMaintenanceHandles = new HashSet<string>(
                     new[] { "10D", "10F", "1A3", "4EA", "517", "52C" },
                     StringComparer.OrdinalIgnoreCase);
-                bool anyMaintReported = report.IssueMap.Values.Any(i =>
-                    i != null && dynamicMaintenanceHandles.Contains(i.TargetHandle));
+                var reportedUncommittedMaintHandles = report.NonStandardLayerItems
+                    .Select(i => i.TargetHandle)
+                    .Where(h => dynamicMaintenanceHandles.Contains(h))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
 
-                AssertTrue(!anyMaintReported,
-                    "0污水-* 动态维护图层图元 (10D, 10F, 1A3, 4EA, 517, 52C) 属于合法业务图层，不再误报为残留图层异常");
+                AssertTrue(reportedUncommittedMaintHandles.Count == 6,
+                    $"0污水-* 维护图层中无 PIPE_MAINT_ROLE 已入库标记的 6 个残留/误置图元 (10D, 10F, 1A3, 4EA, 517, 52C) 全部纳入待核查 (实际={reportedUncommittedMaintHandles.Count}/6)");
 
-                AssertTrue(report.IssueMap.Count == 7,
-                    $"规划数据自检共生成 7 条待核查 CheckIssueItem (4条颜色冲突 + 3条零长度退化线, 实际={report.IssueMap.Count})");
+                AssertTrue(report.IssueMap.Count == 13,
+                    $"规划数据自检共生成 13 条待核查 CheckIssueItem (4条颜色冲突 + 3条零长度退化线 + 6条无入库标记0污水-*图元, 实际={report.IssueMap.Count})");
 
                 // 3.4 验证 PipeDatasetContext 富化属性写入
                 int enrichedWithCategory = datasetContext.PlanPipesById.Values.Count(p =>
@@ -313,7 +316,7 @@ namespace Cad.Plugin
                            enriched139.HasColorLayerMismatch,
                     "当管线位于现状层但颜色为红色(ACI=1)时，严格按“颜色优先级高于图层名”归类为[规划新建管]并保留颜色图层冲突提示");
 
-                // 4.2 在内存中修复全部 7 处异常（4条绿线改回蓝色 ACI=5，擦除 3 条退化线），验证 CheckIncremental 增量归档
+                // 4.2 在内存中修复全部 13 处异常（4条绿线改回蓝色 ACI=5，擦除 3 条退化线及 6 个无入库标记 0污水-* 残留图元），验证 CheckIncremental 增量归档
                 using (Transaction tr = editDb.TransactionManager.StartTransaction())
                 {
                     foreach (PreCheckItem mismatch in planCheckSvc.LastReport.ColorLayerMismatchItems)
@@ -331,6 +334,12 @@ namespace Cad.Plugin
                         ent?.Erase(true);
                     }
 
+                    foreach (PreCheckItem uncomm in planCheckSvc.LastReport.NonStandardLayerItems)
+                    {
+                        Entity ent = tr.GetObject(uncomm.TargetObjectId, OpenMode.ForWrite) as Entity;
+                        ent?.Erase(true);
+                    }
+
                     tr.Commit();
                 }
 
@@ -340,10 +349,10 @@ namespace Cad.Plugin
 
                 int resolvedCount = afterIncremental.Values.Count(i => i.Status == IssueReviewStatus.Resolved);
                 int remainingPending = afterIncremental.Values.Count(i => i.Status != IssueReviewStatus.Resolved);
-                Logger.Info($"  [增量重算验证] 修复全部 7 处异常后，CheckIncremental 结果：已修复(Resolved)={resolvedCount}, 剩余未修复={remainingPending}");
+                Logger.Info($"  [增量重算验证] 修复全部 13 处异常后，CheckIncremental 结果：已修复(Resolved)={resolvedCount}, 剩余未修复={remainingPending}");
 
-                AssertTrue(resolvedCount == 7 && remainingPending == 0,
-                    $"PlanDataCheckService.CheckIncremental 在颜色修正与退化线清理后自动将全部 7 条问题状态更新为 Resolved (实际={resolvedCount}/7)");
+                AssertTrue(resolvedCount == 13 && remainingPending == 0,
+                    $"PlanDataCheckService.CheckIncremental 在颜色修正、退化线清理与未入库维护层清理后自动将全部 13 条问题状态更新为 Resolved (实际={resolvedCount}/13)");
             }
 
             // =========================================================================
@@ -415,6 +424,8 @@ namespace Cad.Plugin
 
                 ObjectId misnamedPipeId = ObjectId.Null;
                 ObjectId pumpStationPolyId = ObjectId.Null;
+                ObjectId committedMaintPipeId = ObjectId.Null;
+                ObjectId uncommittedMaintPipeId = ObjectId.Null;
 
                 using (Transaction trAdd = nonStdDb.TransactionManager.StartTransaction())
                 {
@@ -470,6 +481,50 @@ namespace Cad.Plugin
                     pumpStationPolyId = ms.AppendEntity(pumpPl);
                     trAdd.AddNewlyCreatedDBObject(pumpPl, true);
 
+                    ObjectId maintLayerId;
+                    if (!lt.Has("0污水-已核实需新增"))
+                    {
+                        var maintLtr = new LayerTableRecord
+                        {
+                            Name = "0污水-已核实需新增",
+                            Color = Color.FromColorIndex(ColorMethod.ByAci, 5)
+                        };
+                        maintLayerId = lt.Add(maintLtr);
+                        trAdd.AddNewlyCreatedDBObject(maintLtr, true);
+                    }
+                    else
+                    {
+                        maintLayerId = lt["0污水-已核实需新增"];
+                    }
+
+                    var committedPl = new Polyline(2);
+                    committedPl.SetDatabaseDefaults(nonStdDb);
+                    committedPl.AddVertexAt(0, new Autodesk.AutoCAD.Geometry.Point2d(300, 300), 0, 0, 0);
+                    committedPl.AddVertexAt(1, new Autodesk.AutoCAD.Geometry.Point2d(360, 300), 0, 0, 0);
+                    committedPl.LayerId = maintLayerId;
+                    committedMaintPipeId = ms.AppendEntity(committedPl);
+                    trAdd.AddNewlyCreatedDBObject(committedPl, true);
+                    process_pipeline.Core.Maintenance.SourceRoleRegistry.WriteRoleToXData(
+                        nonStdDb,
+                        trAdd,
+                        committedPl,
+                        new process_pipeline.Core.Maintenance.SourceRoleRecord
+                        {
+                            Role = process_pipeline.Core.Maintenance.PipeSourceRole.PlanA,
+                            PipeId = "A_COMMITTED_TEST",
+                            LocalHandle = committedMaintPipeId.Handle.ToString(),
+                            CommittedLengthMeters = 60.0,
+                            CommittedCaseId = "CASE-06"
+                        });
+
+                    var uncommittedPl = new Polyline(2);
+                    uncommittedPl.SetDatabaseDefaults(nonStdDb);
+                    uncommittedPl.AddVertexAt(0, new Autodesk.AutoCAD.Geometry.Point2d(400, 300), 0, 0, 0);
+                    uncommittedPl.AddVertexAt(1, new Autodesk.AutoCAD.Geometry.Point2d(460, 300), 0, 0, 0);
+                    uncommittedPl.LayerId = maintLayerId;
+                    uncommittedMaintPipeId = ms.AppendEntity(uncommittedPl);
+                    trAdd.AddNewlyCreatedDBObject(uncommittedPl, true);
+
                     trAdd.Commit();
                 }
 
@@ -479,13 +534,16 @@ namespace Cad.Plugin
 
                 AssertTrue(
                     chkCurSvc.RuleName == "新版数据核查" &&
-                    chkCurSvc.LastReport.NonStandardLayerItems.Count == 1 &&
+                    chkCurSvc.LastReport.NonStandardLayerItems.Count == 8 &&
                     chkCurIssues.TryGetValue(misnamedPipeId, out CheckIssueItem nonStdIssue) &&
                     nonStdIssue.RuleName == "新版数据核查" &&
                     nonStdIssue.Description.Contains("3-污水管-新建") &&
-                    nonStdIssue.GetEffectiveSolution().Contains("移至标准规划图层") &&
+                    nonStdIssue.GetEffectiveSolution().Contains("移入标准图层") &&
+                    chkCurIssues.TryGetValue(uncommittedMaintPipeId, out CheckIssueItem uncommMaintIssue) &&
+                    uncommMaintIssue.Description.Contains("缺少已入库标记") &&
+                    !chkCurIssues.ContainsKey(committedMaintPipeId) &&
                     !chkCurIssues.ContainsKey(pumpStationPolyId),
-                    "[CHKCUR 非标专业图层检查] 准确检出非标图层 '3-污水管-新建' 上的管线并豁免 '污水提升泵站' 等设施底图图层");
+                    "[CHKCUR 非标与0污水-*入库准入检查] 准确检出非标图层与无入库标记的0污水-*管线，精准放行带PIPE_MAINT_ROLE标记的已入库管线与设施图层");
 
                 // 将非标图层管线移入标准图层 3-污水管-2025新建 并赋红色 ACI=1，验证增量修复为 Resolved
                 using (Transaction trFixLayer = nonStdDb.TransactionManager.StartTransaction())
@@ -626,6 +684,245 @@ namespace Cad.Plugin
                 finally
                 {
                     if (prevW != null) HostApplicationServices.WorkingDatabase = prevW;
+                }
+            }
+
+            // =========================================================================
+            // 场景 8：验证 CHKCUR 方案 A 右键一键修复闭环（移入推荐/指定规划图层+随层、删除残留/退化图元、1A3+AD 1:1 匹配联动与完整 Undo/Redo）
+            // =========================================================================
+            Logger.Info("--- 场景 8：验证 CHKCUR 右键一键移入标准规划图层、随层颜色修正、残留/退化图元删除与 Undo/Redo 闭环 ---");
+            using (Database fixDb = new Database(false, true))
+            {
+                fixDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                Database prevW8 = HostApplicationServices.WorkingDatabase;
+                try
+                {
+                    HostApplicationServices.WorkingDatabase = fixDb;
+                    var fixSession = DocumentSessionManager.GetOrCreateSession(fixDb);
+                    fixSession.ClearAll();
+
+                    var chkPlanSvc8 = new PlanDataCheckService(fixDb) { SuppressBlockingDialog = true };
+                    Dictionary<ObjectId, CheckIssueItem> planIssues8 = chkPlanSvc8.CheckAll();
+
+                    var vm8 = new process_pipeline.Forms.MainCheckWindowViewModel();
+                    vm8.SwitchActiveDatabase(fixDb);
+                    vm8.UpdateFromIssueItems(planIssues8.Values, isIncremental: false);
+
+                    var row1A3 = vm8.Rows.FirstOrDefault(r => string.Equals(r.Id, "1A3", StringComparison.OrdinalIgnoreCase));
+                    var row10D = vm8.Rows.FirstOrDefault(r => string.Equals(r.Id, "10D", StringComparison.OrdinalIgnoreCase));
+                    var row10F = vm8.Rows.FirstOrDefault(r => string.Equals(r.Id, "10F", StringComparison.OrdinalIgnoreCase));
+                    var row139 = vm8.Rows.FirstOrDefault(r => string.Equals(r.Id, "139", StringComparison.OrdinalIgnoreCase));
+                    var row184 = vm8.Rows.FirstOrDefault(r => string.Equals(r.Id, "184", StringComparison.OrdinalIgnoreCase));
+                    var row4EA = vm8.Rows.FirstOrDefault(r => string.Equals(r.Id, "4EA", StringComparison.OrdinalIgnoreCase));
+                    var row517 = vm8.Rows.FirstOrDefault(r => string.Equals(r.Id, "517", StringComparison.OrdinalIgnoreCase));
+                    var row52C = vm8.Rows.FirstOrDefault(r => string.Equals(r.Id, "52C", StringComparison.OrdinalIgnoreCase));
+
+                    AssertTrue(
+                        row1A3 != null && row10D != null && row10F != null && row139 != null &&
+                        row184 != null && row4EA != null && row517 != null && row52C != null,
+                        "[CHKCUR 方案A前置] 成功加载新版数据全部待测异常行 (1A3/10D/10F/139/184/4EA/517/52C)");
+
+                    // 8.1 选中 [1A3]（0污水-已核实需新增 蓝色现状管）-> 一键移入推荐图层 3-污水管-现状 -> CHKATTR 精准匹配 AD (d600) -> Undo/Redo
+                    vm8.SetSelectedRows(new[] { row1A3 }, syncCadSelection: false);
+                    bool menu1A3Ok =
+                        vm8.MoveToRecommendedPlanLayerVisibility == System.Windows.Visibility.Visible &&
+                        vm8.RecommendedPlanLayerName == "3-污水管-现状" &&
+                        vm8.MoveToRecommendedPlanLayerHeader == "移入推荐图层：3-污水管-现状" &&
+                        vm8.MoveToSpecificPlanLayerVisibility == System.Windows.Visibility.Visible &&
+                        vm8.MoveToSpecificPlanLayerHeader == "移入指定图层" &&
+                        vm8.PlanLayerMoveOptions.Count == 5 &&
+                        vm8.PlanLayerMoveOptions.All(o => o.Swatch != null && o.Swatch.FillBrush != null &&
+                            !o.Header.Contains("·红") && !o.Header.Contains("·蓝") && !o.Header.Contains("·洋红")) &&
+                        vm8.PlanLayerMoveOptions.First(o => o.TargetLayerName == "3-污水管-2025新建").SwatchColor == System.Windows.Media.Color.FromRgb(255, 0, 0) &&
+                        vm8.PlanLayerMoveOptions.First(o => o.TargetLayerName == "3-污水管-现状").SwatchColor == System.Windows.Media.Color.FromRgb(0, 0, 255) &&
+                        vm8.PlanLayerMoveOptions.First(o => o.TargetLayerName == "3-污水管-规划扩建").SwatchColor == System.Windows.Media.Color.FromRgb(255, 0, 255) &&
+                        vm8.ErasePlanEntitiesVisibility == System.Windows.Visibility.Visible &&
+                        vm8.ErasePlanEntitiesHeader == "删除该残留图元";
+
+                    vm8.MoveToRecommendedPlanLayerCommand.Execute(null);
+                    string layer1A3AfterMove = string.Empty;
+                    int color1A3AfterMove = -1;
+                    using (var tr8 = fixDb.TransactionManager.StartOpenCloseTransaction())
+                    {
+                        var ent1A3 = (Entity)tr8.GetObject(row1A3.TargetObjectId, OpenMode.ForRead);
+                        layer1A3AfterMove = ent1A3.Layer;
+                        color1A3AfterMove = ent1A3.ColorIndex;
+                        tr8.Commit();
+                    }
+
+                    // 移回标准规划图层后运行 CHKATTR，确认 [AD] (d600) 立即与 [1A3] 1:1 匹配成功
+                    var mgSvc8 = new MatchGroupService(fixDb) { UsePlanningTextMode = true, SuppressBlockingDialog = true };
+                    var mgIssues8 = mgSvc8.CheckAll();
+                    bool adNoLongerOrphan = !mgIssues8.Values.Any(i => string.Equals(i.TargetHandle, "AD", StringComparison.OrdinalIgnoreCase));
+                    bool pipe1A3MatchedAd = fixSession.DatasetContext.PlanPipesById.TryGetValue(row1A3.TargetObjectId, out var info1A3) &&
+                                            string.Equals(info1A3.MatchedTextHandle, "AD", StringComparison.OrdinalIgnoreCase) &&
+                                            info1A3.TextDiameter.HasValue && Math.Abs(info1A3.TextDiameter.Value - 600.0) < 1e-3;
+
+                    // Undo 回退验证
+                    vm8.UndoCommand.Execute(null);
+                    string layer1A3AfterUndo = string.Empty;
+                    int color1A3AfterUndo = -1;
+                    using (var tr8u = fixDb.TransactionManager.StartOpenCloseTransaction())
+                    {
+                        var ent1A3 = (Entity)tr8u.GetObject(row1A3.TargetObjectId, OpenMode.ForRead);
+                        layer1A3AfterUndo = ent1A3.Layer;
+                        color1A3AfterUndo = ent1A3.ColorIndex;
+                        tr8u.Commit();
+                    }
+
+                    // Redo 重做验证
+                    vm8.RedoCommand.Execute(null);
+                    string layer1A3AfterRedo = string.Empty;
+                    int color1A3AfterRedo = -1;
+                    using (var tr8r = fixDb.TransactionManager.StartOpenCloseTransaction())
+                    {
+                        var ent1A3 = (Entity)tr8r.GetObject(row1A3.TargetObjectId, OpenMode.ForRead);
+                        layer1A3AfterRedo = ent1A3.Layer;
+                        color1A3AfterRedo = ent1A3.ColorIndex;
+                        tr8r.Commit();
+                    }
+
+                    AssertTrue(
+                        menu1A3Ok &&
+                        layer1A3AfterMove == "3-污水管-现状" && color1A3AfterMove == 256 &&
+                        adNoLongerOrphan && pipe1A3MatchedAd &&
+                        layer1A3AfterUndo == "0污水-已核实需新增" && color1A3AfterUndo == 5 &&
+                        layer1A3AfterRedo == "3-污水管-现状" && color1A3AfterRedo == 256 &&
+                        row1A3.SourceIssue.Status == IssueReviewStatus.Resolved,
+                        "[CHKCUR 方案A 1A3移入联动与Undo/Redo] 1A3一键移入'3-污水管-现状'(ByLayer)后与标注[AD](d600)实现1:1匹配，且Undo/Redo完整可逆");
+
+                    // 8.2 颜色不一致管线 [139]（3-污水管-现状 绿色 ACI=3）-> 推荐随层修正且隐藏删除菜单 -> Undo 回退绿色
+                    vm8.SetSelectedRows(new[] { row139 }, syncCadSelection: false);
+                    bool menu139Ok =
+                        vm8.MoveToRecommendedPlanLayerVisibility == System.Windows.Visibility.Visible &&
+                        vm8.MoveToRecommendedPlanLayerHeader == "修正颜色为随层：3-污水管-现状" &&
+                        vm8.MoveToSpecificPlanLayerVisibility == System.Windows.Visibility.Visible &&
+                        vm8.ErasePlanEntitiesVisibility == System.Windows.Visibility.Collapsed;
+
+                    vm8.MoveToRecommendedPlanLayerCommand.Execute(null);
+                    int color139AfterFix = -1;
+                    using (var tr139 = fixDb.TransactionManager.StartOpenCloseTransaction())
+                    {
+                        color139AfterFix = ((Entity)tr139.GetObject(row139.TargetObjectId, OpenMode.ForRead)).ColorIndex;
+                        tr139.Commit();
+                    }
+                    vm8.UndoCommand.Execute(null);
+                    int color139AfterUndo = -1;
+                    using (var tr139u = fixDb.TransactionManager.StartOpenCloseTransaction())
+                    {
+                        color139AfterUndo = ((Entity)tr139u.GetObject(row139.TargetObjectId, OpenMode.ForRead)).ColorIndex;
+                        tr139u.Commit();
+                    }
+
+                    AssertTrue(
+                        menu139Ok && color139AfterFix == 256 && color139AfterUndo == 3,
+                        "[CHKCUR 方案A 颜色随层修正] [139]一键修正为ByLayer且不暴露误删按钮，Undo精准恢复绿色ACI=3");
+
+                    // 8.3 多选异色未入库曲线 [10D(洋红), 10F(红)] -> 隐藏单推荐项、保留指定规划图层二级菜单与批量删除
+                    vm8.SetSelectedRows(new[] { row10D, row10F }, syncCadSelection: false);
+                    bool mixedCurveMenuOk =
+                        vm8.MoveToRecommendedPlanLayerVisibility == System.Windows.Visibility.Collapsed &&
+                        vm8.MoveToSpecificPlanLayerVisibility == System.Windows.Visibility.Visible &&
+                        vm8.MoveToSpecificPlanLayerHeader == "批量移入指定图层 (共 2 条)" &&
+                        vm8.ErasePlanEntitiesVisibility == System.Windows.Visibility.Visible;
+
+                    // 通过二级菜单单选将 [10D] 移入 3-污水管-规划扩建
+                    vm8.SetSelectedRows(new[] { row10D }, syncCadSelection: false);
+                    var expandOpt = vm8.PlanLayerMoveOptions.FirstOrDefault(o => o.TargetLayerName == "3-污水管-规划扩建");
+                    expandOpt?.SelectCommand.Execute(null);
+                    string layer10DAfterMove = string.Empty;
+                    using (var tr10D = fixDb.TransactionManager.StartOpenCloseTransaction())
+                    {
+                        layer10DAfterMove = ((Entity)tr10D.GetObject(row10D.TargetObjectId, OpenMode.ForRead)).Layer;
+                        tr10D.Commit();
+                    }
+                    vm8.UndoCommand.Execute(null);
+
+                    AssertTrue(
+                        mixedCurveMenuOk && expandOpt != null && layer10DAfterMove == "3-污水管-规划扩建",
+                        "[CHKCUR 方案A 二级菜单指定图层] 异色多选智能隐藏单推荐项，二级菜单可一键移入指定标准规划图层");
+
+                    // 8.4 维护图层残留属性块 [4EA, 517, 52C] -> 禁止移入管线图层、支持批量删除与完整 Undo/Redo
+                    vm8.SetSelectedRows(new[] { row4EA, row517, row52C }, syncCadSelection: false);
+                    bool blockMenuOk =
+                        vm8.MoveToRecommendedPlanLayerVisibility == System.Windows.Visibility.Collapsed &&
+                        vm8.MoveToSpecificPlanLayerVisibility == System.Windows.Visibility.Collapsed &&
+                        vm8.ErasePlanEntitiesVisibility == System.Windows.Visibility.Visible &&
+                        vm8.ErasePlanEntitiesHeader == "批量删除选中残留/异常图元 (共 3 项)";
+
+                    vm8.EraseSelectedPlanEntitiesCommand.Execute(null);
+                    bool blocksErased = row4EA.TargetObjectId.IsErased && row517.TargetObjectId.IsErased && row52C.TargetObjectId.IsErased &&
+                                        row4EA.SourceIssue.Status == IssueReviewStatus.Resolved;
+
+                    vm8.UndoCommand.Execute(null);
+                    bool blocksRestored = !row4EA.TargetObjectId.IsErased && !row517.TargetObjectId.IsErased && !row52C.TargetObjectId.IsErased &&
+                                          row4EA.SourceIssue.Status == IssueReviewStatus.Pending;
+
+                    vm8.RedoCommand.Execute(null);
+                    bool blocksReErased = row4EA.TargetObjectId.IsErased && row517.TargetObjectId.IsErased && row52C.TargetObjectId.IsErased;
+
+                    AssertTrue(
+                        blockMenuOk && blocksErased && blocksRestored && blocksReErased,
+                        "[CHKCUR 方案A 残留块批量删除与Undo/Redo] 4EA/517/52C 隐藏移层菜单，批量删除与 Ctrl+Z/Ctrl+Y 恢复完全无损");
+
+                    // 8.5 退化零长度图元 [184] -> 仅显示删除该退化图元，删除与 Undo 恢复正常
+                    vm8.SetSelectedRows(new[] { row184 }, syncCadSelection: false);
+                    bool degMenuOk =
+                        vm8.MoveToRecommendedPlanLayerVisibility == System.Windows.Visibility.Collapsed &&
+                        vm8.MoveToSpecificPlanLayerVisibility == System.Windows.Visibility.Collapsed &&
+                        vm8.ErasePlanEntitiesVisibility == System.Windows.Visibility.Visible &&
+                        vm8.ErasePlanEntitiesHeader == "删除该退化图元";
+
+                    vm8.EraseSelectedPlanEntitiesCommand.Execute(null);
+                    bool degErased = row184.TargetObjectId.IsErased && row184.SourceIssue.Status == IssueReviewStatus.Resolved;
+                    vm8.UndoCommand.Execute(null);
+                    bool degRestored = !row184.TargetObjectId.IsErased && row184.SourceIssue.Status == IssueReviewStatus.Pending;
+
+                    AssertTrue(
+                        degMenuOk && degErased && degRestored,
+                        "[CHKCUR 方案A 退化图元删除与Undo] [184] 仅暴露'删除该退化图元'，删除后可按 Ctrl+Z 完整恢复");
+
+                    // 8.6 验证二级菜单色块 O(5) 定点实时更新与无变更零重建复用
+                    vm8.SetSelectedRows(new[] { row139 }, syncCadSelection: false);
+                    var optExisting = vm8.PlanLayerMoveOptions.First(o => o.TargetLayerName == "3-污水管-现状");
+                    var swatchBefore = optExisting.Swatch;
+                    vm8.RefreshPlanLayerSwatches();
+                    bool zeroAllocWhenUnchanged = ReferenceEquals(optExisting.Swatch, swatchBefore) &&
+                                                  optExisting.SwatchColor == System.Windows.Media.Color.FromRgb(0, 0, 255);
+
+                    // 在 CAD 数据库中将 '3-污水管-现状' 图层颜色修改为青色 ACI=4 (0,255,255)
+                    using (Transaction trChgColor = fixDb.TransactionManager.StartTransaction())
+                    {
+                        var ltChg = (LayerTable)trChgColor.GetObject(fixDb.LayerTableId, OpenMode.ForRead);
+                        var ltrChg = (LayerTableRecord)trChgColor.GetObject(ltChg["3-污水管-现状"], OpenMode.ForWrite);
+                        ltrChg.Color = Color.FromColorIndex(ColorMethod.ByAci, 4);
+                        trChgColor.Commit();
+                    }
+
+                    vm8.RefreshPlanLayerSwatches();
+                    var optAfterChg = vm8.PlanLayerMoveOptions.First(o => o.TargetLayerName == "3-污水管-现状");
+                    bool updatedInPlaceToCyan = ReferenceEquals(optAfterChg, optExisting) &&
+                                                !ReferenceEquals(optAfterChg.Swatch, swatchBefore) &&
+                                                optAfterChg.SwatchColor == System.Windows.Media.Color.FromRgb(0, 255, 255);
+
+                    // 改回蓝色 ACI=5 后再次校验实时同步
+                    using (Transaction trRestoreColor = fixDb.TransactionManager.StartTransaction())
+                    {
+                        var ltRes = (LayerTable)trRestoreColor.GetObject(fixDb.LayerTableId, OpenMode.ForRead);
+                        var ltrRes = (LayerTableRecord)trRestoreColor.GetObject(ltRes["3-污水管-现状"], OpenMode.ForWrite);
+                        ltrRes.Color = Color.FromColorIndex(ColorMethod.ByAci, 5);
+                        trRestoreColor.Commit();
+                    }
+                    vm8.RefreshPlanLayerSwatches();
+                    bool restoredBackToBlue = optAfterChg.SwatchColor == System.Windows.Media.Color.FromRgb(0, 0, 255);
+
+                    AssertTrue(
+                        zeroAllocWhenUnchanged && updatedInPlaceToCyan && restoredBackToBlue,
+                        "[CHKCUR 方案A 色块实时同步与零重建复用] 图层色未变时零重建复用冻结画刷，CAD改色后右键弹出前原地刷新为最新真实色块");
+                }
+                finally
+                {
+                    if (prevW8 != null) HostApplicationServices.WorkingDatabase = prevW8;
                 }
             }
 

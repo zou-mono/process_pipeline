@@ -1,5 +1,8 @@
 using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.Colors;
 using Autodesk.AutoCAD.DatabaseServices;
+using process_pipeline.Core.Config;
+using process_pipeline.Core.PreCheck;
 using process_pipeline.Geometry;
 using process_pipeline.Models;
 using System;
@@ -1313,6 +1316,517 @@ namespace process_pipeline.Core
                 return null;
             if (double.TryParse(val.ToString(), out double num) && num > 0)
                 return num;
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 可逆的“规划异常管线一键移入标准规划图层并设为随层 ByLayer”复合操作（支持单条与批量，完整支持 Ctrl+Z / Ctrl+Y）。
+    /// 适用场景：
+    /// 1. 误放至 0{专业}-* 维护图层且无已入库标记的规划管线（如 1A3/10D/10F）；
+    /// 2. 位于非标准专业名称图层（如 3-污水管-新建）的管线；
+    /// 3. 位于标准规划图层但颜色覆盖不一致（如绿色 ACI=3）的管线（移入同图层即等价于规范颜色为随层 ByLayer）。
+    /// </summary>
+    public class MoveEntitiesToPlanLayerOperation : IUserOperation
+    {
+        private sealed class MoveRecord
+        {
+            public ObjectId EntityId { get; set; }
+            public CheckIssueItem BeforeSnapshot { get; set; }
+            public bool HasCapturedOriginal { get; set; }
+            public ObjectId OriginalLayerId { get; set; }
+            public string OriginalLayerName { get; set; }
+            public Color OriginalColor { get; set; }
+        }
+
+        private readonly List<MoveRecord> _records;
+        private readonly string _targetLayerName;
+        private readonly bool _isPureColorFix;
+        private readonly Action<List<(ObjectId EntityId, CheckIssueItem Snapshot)>, bool> _onBatchStateRestoredOrChanged;
+        private readonly Database _targetDatabase;
+
+        public string Description { get; }
+        public bool TouchesCadDatabase => true;
+        public ObjectId TargetObjectId => _records.Count > 0 ? _records[0].EntityId : ObjectId.Null;
+        public string TargetLayerName => _targetLayerName;
+
+        public MoveEntitiesToPlanLayerOperation(
+            IEnumerable<(ObjectId EntityId, CheckIssueItem BeforeSnapshot)> items,
+            string targetLayerName,
+            bool isPureColorFix = false,
+            Action<List<(ObjectId EntityId, CheckIssueItem Snapshot)>, bool> onBatchStateRestoredOrChanged = null,
+            Database targetDatabase = null)
+        {
+            _records = new List<MoveRecord>();
+            if (items != null)
+            {
+                var seen = new HashSet<ObjectId>();
+                foreach (var item in items)
+                {
+                    if (!item.EntityId.IsNull && seen.Add(item.EntityId))
+                    {
+                        _records.Add(new MoveRecord
+                        {
+                            EntityId = item.EntityId,
+                            BeforeSnapshot = item.BeforeSnapshot?.CloneSnapshot()
+                        });
+                    }
+                }
+            }
+
+            _targetLayerName = (targetLayerName ?? string.Empty).Trim();
+            _isPureColorFix = isPureColorFix;
+            _onBatchStateRestoredOrChanged = onBatchStateRestoredOrChanged;
+            _targetDatabase = targetDatabase;
+
+            if (_records.Count == 1)
+            {
+                string handle = _records[0].EntityId.IsValid ? _records[0].EntityId.Handle.ToString() : "NULL";
+                Description = _isPureColorFix
+                    ? $"修正管线 [{handle}] 颜色为随层 ({_targetLayerName})"
+                    : $"将管线 [{handle}] 移入图层 [{_targetLayerName}]";
+            }
+            else
+            {
+                Description = _isPureColorFix
+                    ? $"批量修正 {_records.Count} 条管线颜色为随层 ({_targetLayerName})"
+                    : $"批量将 {_records.Count} 条管线移入图层 [{_targetLayerName}]";
+            }
+        }
+
+        public void Execute()
+        {
+            if (_records.Count == 0 || string.IsNullOrWhiteSpace(_targetLayerName))
+                return;
+
+            Database db = ResolveTargetDatabase();
+            if (db == null)
+                return;
+
+            Document matchingDoc = FindMatchingOpenDocument(db);
+            DocumentLock docLock = matchingDoc?.LockDocument();
+            Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
+
+            try
+            {
+                if (prevWorkingDb != db)
+                {
+                    HostApplicationServices.WorkingDatabase = db;
+                }
+
+                var afterList = new List<(ObjectId EntityId, CheckIssueItem Snapshot)>(_records.Count);
+
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    ObjectId targetLayerId = EnsurePlanLayerExists(db, tr, _targetLayerName);
+
+                    foreach (MoveRecord rec in _records)
+                    {
+                        if (rec.EntityId.IsNull || !rec.EntityId.IsValid || rec.EntityId.IsErased)
+                            continue;
+
+                        if (!(tr.GetObject(rec.EntityId, OpenMode.ForWrite, false) is Entity ent))
+                            continue;
+
+                        if (!rec.HasCapturedOriginal)
+                        {
+                            rec.OriginalLayerId = ent.LayerId;
+                            rec.OriginalLayerName = ent.Layer ?? string.Empty;
+                            rec.OriginalColor = ent.Color;
+                            rec.HasCapturedOriginal = true;
+                        }
+
+                        bool sameLayer = string.Equals(rec.OriginalLayerName, _targetLayerName, StringComparison.OrdinalIgnoreCase);
+                        ent.LayerId = targetLayerId;
+                        ent.Color = Color.FromColorIndex(ColorMethod.ByLayer, 256);
+
+                        CheckIssueItem afterSnap = rec.BeforeSnapshot?.CloneSnapshot();
+                        if (afterSnap != null)
+                        {
+                            afterSnap.Status = IssueReviewStatus.Resolved;
+                            afterSnap.LayerName = _targetLayerName;
+                            afterSnap.Description = sameLayer
+                                ? $"已修复：管线颜色已修正为随层 ByLayer（图层 [{_targetLayerName}]）"
+                                : $"已修复：管线已移入标准图层 [{_targetLayerName}] 且颜色已设为随层 ByLayer";
+                            afterSnap.Remark = sameLayer
+                                ? "颜色已修正为随层 ByLayer（已修复）"
+                                : $"已移入 [{_targetLayerName}]（已修复）";
+                            afterSnap.PossibleMatches?.Clear();
+                        }
+
+                        afterList.Add((rec.EntityId, afterSnap));
+                    }
+
+                    tr.Commit();
+                }
+
+                RefreshPlanDatasetContext(db);
+                _onBatchStateRestoredOrChanged?.Invoke(afterList, false);
+            }
+            finally
+            {
+                if (prevWorkingDb != null)
+                {
+                    try { HostApplicationServices.WorkingDatabase = prevWorkingDb; } catch { }
+                }
+                docLock?.Dispose();
+            }
+        }
+
+        public void Undo()
+        {
+            if (_records.Count == 0)
+                return;
+
+            Database db = ResolveTargetDatabase();
+            if (db == null)
+                return;
+
+            Document matchingDoc = FindMatchingOpenDocument(db);
+            DocumentLock docLock = matchingDoc?.LockDocument();
+            Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
+
+            try
+            {
+                if (prevWorkingDb != db)
+                {
+                    HostApplicationServices.WorkingDatabase = db;
+                }
+
+                var beforeList = new List<(ObjectId EntityId, CheckIssueItem Snapshot)>(_records.Count);
+
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    LayerTable lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+
+                    foreach (MoveRecord rec in _records)
+                    {
+                        if (!rec.HasCapturedOriginal)
+                            continue;
+
+                        if (!rec.EntityId.IsNull && rec.EntityId.IsValid && !rec.EntityId.IsErased &&
+                            tr.GetObject(rec.EntityId, OpenMode.ForWrite, false) is Entity ent)
+                        {
+                            if (!rec.OriginalLayerId.IsNull && rec.OriginalLayerId.IsValid && !rec.OriginalLayerId.IsErased)
+                            {
+                                ent.LayerId = rec.OriginalLayerId;
+                            }
+                            else if (!string.IsNullOrWhiteSpace(rec.OriginalLayerName) && lt.Has(rec.OriginalLayerName))
+                            {
+                                ent.LayerId = lt[rec.OriginalLayerName];
+                            }
+
+                            if (rec.OriginalColor != null)
+                            {
+                                ent.Color = rec.OriginalColor;
+                            }
+                        }
+
+                        beforeList.Add((rec.EntityId, rec.BeforeSnapshot?.CloneSnapshot()));
+                    }
+
+                    tr.Commit();
+                }
+
+                RefreshPlanDatasetContext(db);
+                _onBatchStateRestoredOrChanged?.Invoke(beforeList, true);
+            }
+            finally
+            {
+                if (prevWorkingDb != null)
+                {
+                    try { HostApplicationServices.WorkingDatabase = prevWorkingDb; } catch { }
+                }
+                docLock?.Dispose();
+            }
+        }
+
+        private static ObjectId EnsurePlanLayerExists(Database db, Transaction tr, string layerName)
+        {
+            LayerTable lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+            if (lt.Has(layerName))
+                return lt[layerName];
+
+            short standardAci = 7;
+            var categories = CadConfig.PlanningData?.Categories;
+            if (categories != null)
+            {
+                foreach (var cat in categories)
+                {
+                    if (cat?.PipeLayers != null &&
+                        cat.PipeLayers.Any(l => string.Equals(l?.Trim(), layerName, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        if (cat.ColorAci > 0 && cat.ColorAci <= 255)
+                            standardAci = cat.ColorAci;
+                        break;
+                    }
+                }
+            }
+
+            lt.UpgradeOpen();
+            var ltr = new LayerTableRecord
+            {
+                Name = layerName,
+                Color = Color.FromColorIndex(ColorMethod.ByAci, standardAci)
+            };
+            ObjectId layerId = lt.Add(ltr);
+            tr.AddNewlyCreatedDBObject(ltr, true);
+            return layerId;
+        }
+
+        private static void RefreshPlanDatasetContext(Database db)
+        {
+            try
+            {
+                var session = DocumentSessionManager.GetOrCreateSession(db);
+                if (session?.DatasetContext == null)
+                    return;
+
+                var svc = new PlanDataCheckService(db) { SuppressBlockingDialog = true };
+                svc.InspectPlanningData(CadConfig.PlanningData, session.DatasetContext);
+            }
+            catch
+            {
+                // Non-fatal: dataset context will rebuild on next check if needed
+            }
+        }
+
+        private Database ResolveTargetDatabase()
+        {
+            if (_targetDatabase != null)
+                return _targetDatabase;
+            foreach (var rec in _records)
+            {
+                if (!rec.EntityId.IsNull && rec.EntityId.Database != null)
+                    return rec.EntityId.Database;
+            }
+            try { return AcadApp.DocumentManager?.MdiActiveDocument?.Database; } catch { return null; }
+        }
+
+        private static Document FindMatchingOpenDocument(Database db)
+        {
+            if (db == null)
+                return null;
+            try
+            {
+                DocumentCollection docs = AcadApp.DocumentManager;
+                if (docs == null) return null;
+                foreach (Document d in docs)
+                {
+                    if (d?.Database != null && d.Database.UnmanagedObject == db.UnmanagedObject)
+                        return d;
+                }
+            }
+            catch { }
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 可逆的“删除异常/残留/退化图元”复合操作（支持单条与批量，完整支持 Ctrl+Z 恢复未删除状态 / Ctrl+Y 重新删除）。
+    /// </summary>
+    public class ErasePlanEntitiesOperation : IUserOperation
+    {
+        private sealed class EraseRecord
+        {
+            public ObjectId EntityId { get; set; }
+            public CheckIssueItem BeforeSnapshot { get; set; }
+            public bool WasErasedByOp { get; set; }
+        }
+
+        private readonly List<EraseRecord> _records;
+        private readonly Action<List<(ObjectId EntityId, CheckIssueItem Snapshot)>, bool> _onBatchStateRestoredOrChanged;
+        private readonly Database _targetDatabase;
+
+        public string Description { get; }
+        public bool TouchesCadDatabase => true;
+        public ObjectId TargetObjectId => _records.Count > 0 ? _records[0].EntityId : ObjectId.Null;
+
+        public ErasePlanEntitiesOperation(
+            IEnumerable<(ObjectId EntityId, CheckIssueItem BeforeSnapshot)> items,
+            Action<List<(ObjectId EntityId, CheckIssueItem Snapshot)>, bool> onBatchStateRestoredOrChanged = null,
+            Database targetDatabase = null)
+        {
+            _records = new List<EraseRecord>();
+            if (items != null)
+            {
+                var seen = new HashSet<ObjectId>();
+                foreach (var item in items)
+                {
+                    if (!item.EntityId.IsNull && seen.Add(item.EntityId))
+                    {
+                        _records.Add(new EraseRecord
+                        {
+                            EntityId = item.EntityId,
+                            BeforeSnapshot = item.BeforeSnapshot?.CloneSnapshot()
+                        });
+                    }
+                }
+            }
+
+            _onBatchStateRestoredOrChanged = onBatchStateRestoredOrChanged;
+            _targetDatabase = targetDatabase;
+
+            if (_records.Count == 1)
+            {
+                string handle = _records[0].EntityId.IsValid ? _records[0].EntityId.Handle.ToString() : "NULL";
+                Description = $"删除异常图元 [{handle}]";
+            }
+            else
+            {
+                Description = $"批量删除 {_records.Count} 个异常图元";
+            }
+        }
+
+        public void Execute()
+        {
+            if (_records.Count == 0)
+                return;
+
+            Database db = ResolveTargetDatabase();
+            if (db == null)
+                return;
+
+            Document matchingDoc = FindMatchingOpenDocument(db);
+            DocumentLock docLock = matchingDoc?.LockDocument();
+            Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
+
+            try
+            {
+                if (prevWorkingDb != db)
+                {
+                    HostApplicationServices.WorkingDatabase = db;
+                }
+
+                try
+                {
+                    matchingDoc?.Editor?.SetImpliedSelection(Array.Empty<ObjectId>());
+                }
+                catch { }
+
+                var afterList = new List<(ObjectId EntityId, CheckIssueItem Snapshot)>(_records.Count);
+
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    foreach (EraseRecord rec in _records)
+                    {
+                        if (rec.EntityId.IsNull || !rec.EntityId.IsValid)
+                            continue;
+
+                        if (!rec.EntityId.IsErased &&
+                            tr.GetObject(rec.EntityId, OpenMode.ForWrite, false) is Entity ent &&
+                            !ent.IsErased)
+                        {
+                            ent.Erase(true);
+                            rec.WasErasedByOp = true;
+                        }
+
+                        CheckIssueItem afterSnap = rec.BeforeSnapshot?.CloneSnapshot();
+                        if (afterSnap != null)
+                        {
+                            afterSnap.Status = IssueReviewStatus.Resolved;
+                            afterSnap.Description = "已修复：异常/残留图元已删除清理";
+                            afterSnap.Remark = "图元已删除（已修复）";
+                            afterSnap.PossibleMatches?.Clear();
+                        }
+
+                        afterList.Add((rec.EntityId, afterSnap));
+                    }
+
+                    tr.Commit();
+                }
+
+                _onBatchStateRestoredOrChanged?.Invoke(afterList, false);
+            }
+            finally
+            {
+                if (prevWorkingDb != null)
+                {
+                    try { HostApplicationServices.WorkingDatabase = prevWorkingDb; } catch { }
+                }
+                docLock?.Dispose();
+            }
+        }
+
+        public void Undo()
+        {
+            if (_records.Count == 0)
+                return;
+
+            Database db = ResolveTargetDatabase();
+            if (db == null)
+                return;
+
+            Document matchingDoc = FindMatchingOpenDocument(db);
+            DocumentLock docLock = matchingDoc?.LockDocument();
+            Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
+
+            try
+            {
+                if (prevWorkingDb != db)
+                {
+                    HostApplicationServices.WorkingDatabase = db;
+                }
+
+                var beforeList = new List<(ObjectId EntityId, CheckIssueItem Snapshot)>(_records.Count);
+
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    foreach (EraseRecord rec in _records)
+                    {
+                        if (rec.WasErasedByOp && !rec.EntityId.IsNull && rec.EntityId.IsValid)
+                        {
+                            if (tr.GetObject(rec.EntityId, OpenMode.ForWrite, true) is Entity ent && ent.IsErased)
+                            {
+                                ent.Erase(false);
+                            }
+                        }
+
+                        beforeList.Add((rec.EntityId, rec.BeforeSnapshot?.CloneSnapshot()));
+                    }
+
+                    tr.Commit();
+                }
+
+                _onBatchStateRestoredOrChanged?.Invoke(beforeList, true);
+            }
+            finally
+            {
+                if (prevWorkingDb != null)
+                {
+                    try { HostApplicationServices.WorkingDatabase = prevWorkingDb; } catch { }
+                }
+                docLock?.Dispose();
+            }
+        }
+
+        private Database ResolveTargetDatabase()
+        {
+            if (_targetDatabase != null)
+                return _targetDatabase;
+            foreach (var rec in _records)
+            {
+                if (!rec.EntityId.IsNull && rec.EntityId.Database != null)
+                    return rec.EntityId.Database;
+            }
+            try { return AcadApp.DocumentManager?.MdiActiveDocument?.Database; } catch { return null; }
+        }
+
+        private static Document FindMatchingOpenDocument(Database db)
+        {
+            if (db == null)
+                return null;
+            try
+            {
+                DocumentCollection docs = AcadApp.DocumentManager;
+                if (docs == null) return null;
+                foreach (Document d in docs)
+                {
+                    if (d?.Database != null && d.Database.UnmanagedObject == db.UnmanagedObject)
+                        return d;
+                }
+            }
+            catch { }
             return null;
         }
     }

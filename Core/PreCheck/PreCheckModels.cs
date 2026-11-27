@@ -134,7 +134,8 @@ namespace process_pipeline.Core.PreCheck
                 Description = Description,
                 Remark = Title ?? string.Empty,
                 Location = Location,
-                PossibleMatches = new List<MatchItem>()
+                PossibleMatches = new List<MatchItem>(),
+                RulePayload = this
             };
         }
     }
@@ -193,7 +194,7 @@ namespace process_pipeline.Core.PreCheck
         /// <summary>
         /// 主图纸（如规划数据）名称。
         /// </summary>
-        public string PrimaryName { get; set; } = "规划数据";
+        public string PrimaryName { get; set; } = "新版数据";
 
         /// <summary>
         /// 参考图纸（如上版数据 / 勘测数据）名称。

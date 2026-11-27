@@ -122,10 +122,10 @@ namespace process_pipeline.Core.PreCheck
                 {
                     var planLayers = (Settings ?? CadConfig.PlanningData)?.GetAllPipeLayers() ?? new HashSet<string>();
                     CadDialogService.ShowMessage(
-                        "[Title]当前文档未找到可核查的规划管线数据。\n\n" +
-                        "[Hint]CHKCUR 命令针对当前激活文档核查新版规划管线图层名称、颜色一致性与退化几何：\n" +
+                        "[Title]当前文档未找到可核查的新版管线数据。\n\n" +
+                        "[Hint]CHKCUR 命令针对当前激活文档核查新版数据管线图层名称、颜色一致性与退化几何：\n" +
                         $"1.Entity类型必须是Line或者Polyline;\n" +
-                        $"2.规划管线图层名称：{string.Join("、", planLayers)}.",
+                        $"2.新版数据管线图层名称：{string.Join("、", planLayers)}.",
                         type: MessageBoxType.Warning);
                 }
                 return null;
@@ -321,7 +321,7 @@ namespace process_pipeline.Core.PreCheck
                                         Severity = PreCheckSeverity.Reviewable,
                                         PlanIssueKind = PlanIssueKind.DegenerateGeometry,
                                         Title = "退化零长度管线",
-                                        Description = $"规划图层 [{layerName}] 存在退化零长度图元 (Handle={handle}, 顶点数={vCount}, 闭合={isClosed}, 长度={curveLength:F4}m)。",
+                                        Description = $"图层 [{layerName}] 存在退化零长度图元 (Handle={handle}, 顶点数={vCount}, 闭合={isClosed}, 长度={curveLength:F4}m)。",
                                         TargetObjectId = objId,
                                         TargetHandle = handle,
                                         LayerName = layerName,
@@ -404,6 +404,53 @@ namespace process_pipeline.Core.PreCheck
 
                                 report.EnrichedPipes[objId] = enriched;
                             }
+                            else if (IsDynamicMaintenanceLayer(layerName, specialtyKeywords))
+                            {
+                                // 0{专业}-* 动态维护成果/属性图层严格准入：新打开的新版数据中此类图层应为空，
+                                // 仅放行经 CHKRULE 正式入库且带 PIPE_MAINT_ROLE 标记的图元；任何缺少入库标记的图元（线/块/文字等）一律纳入 CHKCUR 待核查
+                                if (ent is BlockReference maybeXrefBr && IsExternalReferenceBlock(tr, maybeXrefBr))
+                                    continue;
+
+                                bool isCommitted = ent is BlockReference maintBr
+                                    ? Maintenance.SourceRoleRegistry.IsCommittedPlanBlockOrLinked(_db, tr, maintBr)
+                                    : Maintenance.SourceRoleRegistry.IsCommittedPlanEntity(ent);
+
+                                if (!isCommitted)
+                                {
+                                    short effectiveAci = ResolveEffectiveColor(ent, layerColorMap, out _);
+                                    Point3d basePt = GetEntityRepresentativePoint(ent);
+                                    string uncommDesc;
+                                    if (ent is Curve uncommCurve)
+                                    {
+                                        PreCheckService.TryGetCurveLength(uncommCurve, out double uncommLen);
+                                        uncommDesc = $"未标记入库的管线位于维护成果图层：曲线图元 [{handle}] (L={uncommLen:F2}m) 位于 [{layerName}]，缺少已入库标记（PIPE_MAINT_ROLE），疑为手工误置或残留旧版管线（新版数据标准管线图层要求：{allowedPipeLayerHint}）。";
+                                    }
+                                    else if (ent is BlockReference uncommBr)
+                                    {
+                                        uncommDesc = $"未标记入库的属性块位于维护成果图层：块图元 [{handle}]（块名：{uncommBr.Name}）位于 [{layerName}]，缺少已入库标记（PIPE_MAINT_ROLE），疑为手工误置或残留旧版属性块。";
+                                    }
+                                    else
+                                    {
+                                        uncommDesc = $"未标记入库的图元位于维护成果图层：{ent.GetType().Name} [{handle}] 位于 [{layerName}]，缺少已入库标记（PIPE_MAINT_ROLE），疑为手工误置或残留旧版要素。";
+                                    }
+
+                                    var uncommItem = new PreCheckItem
+                                    {
+                                        Code = "PLAN_UNCOMMITTED_MAINT_LAYER",
+                                        Severity = PreCheckSeverity.Reviewable,
+                                        PlanIssueKind = PlanIssueKind.NonStandardLayer,
+                                        Title = "未标记入库占用维护图层",
+                                        Description = uncommDesc,
+                                        TargetObjectId = objId,
+                                        TargetHandle = handle,
+                                        LayerName = layerName,
+                                        EffectiveColorAci = effectiveAci,
+                                        Location = basePt
+                                    };
+                                    report.NonStandardLayerItems.Add(uncommItem);
+                                    AddToIssueMapWithHistory(report.IssueMap, uncommItem, existingSameRuleIssues);
+                                }
+                            }
                             else if (ent is Curve nonStdCurve &&
                                      IsNonStandardSpecialtyPipeLayer(layerName, whitelistedKnownLayers, specialtyKeywords))
                             {
@@ -418,7 +465,7 @@ namespace process_pipeline.Core.PreCheck
                                     Severity = PreCheckSeverity.Reviewable,
                                     PlanIssueKind = PlanIssueKind.NonStandardLayer,
                                     Title = "图层名称不合规",
-                                    Description = $"管线图层名称不合规：曲线图元 [{handle}] (L={nonStdLen:F2}m) 位于非标准专业图层 [{layerName}]（标准规划管线图层要求：{allowedPipeLayerHint}）。",
+                                    Description = $"管线图层名称不合规：曲线图元 [{handle}] (L={nonStdLen:F2}m) 位于非标准专业图层 [{layerName}]（新版数据标准管线图层要求：{allowedPipeLayerHint}）。",
                                     TargetObjectId = objId,
                                     TargetHandle = handle,
                                     LayerName = layerName,
@@ -501,7 +548,7 @@ namespace process_pipeline.Core.PreCheck
                 if (!currentAbnormalIds.Contains(oldId))
                 {
                     oldItem.Status = IssueReviewStatus.Resolved;
-                    oldItem.Description = "已修复：新版规划管线图层与颜色已合规";
+                    oldItem.Description = "已修复：新版数据管线图层与颜色已合规";
                     oldItem.Remark = "图层与颜色已合规（已修复）";
                     oldItem.PossibleMatches?.Clear();
                 }
@@ -532,13 +579,72 @@ namespace process_pipeline.Core.PreCheck
             if (cfg.GetAllPipeLayers().Contains(layer))
                 return true;
 
+            var keywords = ResolveSpecialtyKeywords(cfg);
+            if (IsDynamicMaintenanceLayer(layer, keywords))
+                return true;
+
             if (ent is Curve)
             {
                 var whitelisted = BuildWhitelistedKnownLayers(cfg);
-                var keywords = ResolveSpecialtyKeywords(cfg);
                 return IsNonStandardSpecialtyPipeLayer(layer, whitelisted, keywords);
             }
 
+            return false;
+        }
+
+        private static bool IsDynamicMaintenanceLayer(string layerName, List<string> specialtyKeywords)
+        {
+            if (string.IsNullOrWhiteSpace(layerName))
+                return false;
+
+            string trimmed = layerName.Trim();
+            if (trimmed.IndexOf('|') >= 0 || trimmed.StartsWith("REF_", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            if (specialtyKeywords != null)
+            {
+                foreach (string kw in specialtyKeywords)
+                {
+                    if (!string.IsNullOrWhiteSpace(kw) &&
+                        trimmed.StartsWith("0" + kw, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            if (CadConfig.PreviousData?.PipeLayers != null &&
+                CadConfig.PreviousData.PipeLayers.Any(l => !string.IsNullOrWhiteSpace(l) &&
+                    string.Equals(l.Trim(), trimmed, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            if (CadConfig.PreviousData?.AttributeLayers != null &&
+                CadConfig.PreviousData.AttributeLayers.Any(l => !string.IsNullOrWhiteSpace(l) &&
+                    string.Equals(l.Trim(), trimmed, StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsExternalReferenceBlock(OpenCloseTransaction tr, BlockReference br)
+        {
+            if (tr == null || br == null || br.BlockTableRecord.IsNull)
+                return false;
+
+            try
+            {
+                if (tr.GetObject(br.BlockTableRecord, OpenMode.ForRead, false) is BlockTableRecord btr)
+                {
+                    return btr.IsFromExternalReference || btr.IsFromOverlayReference;
+                }
+            }
+            catch
+            {
+            }
             return false;
         }
 

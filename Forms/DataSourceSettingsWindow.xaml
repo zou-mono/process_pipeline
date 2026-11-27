@@ -61,15 +61,15 @@
       <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
 
-    <!-- 1. 规划数据（当前激活主图，只读） -->
+    <!-- 1. 新版数据（当前激活主图，只读） -->
     <Border Grid.Row="0" Style="{StaticResource SectionBorderStyle}">
       <StackPanel>
-        <TextBlock Text="1. 【规划数据】核心核查对象（固定为当前激活图纸）"
+        <TextBlock Text="1. 【新版数据】核心核查对象（固定为当前激活图纸）"
                    Style="{StaticResource SectionHeaderTextStyle}"/>
         <TextBlock Text="{Binding PlanningStatusText}"
                    FontSize="12"
                    Margin="2,0,0,3"/>
-        <TextBlock Text="{Binding PlanningLayersSummary, StringFormat=规划管线图层：{0}}"
+        <TextBlock Text="{Binding PlanningLayersSummary, StringFormat=新版数据管线图层：{0}}"
                    FontSize="11"
                    Opacity="0.8"
                    TextTrimming="CharacterEllipsis"
