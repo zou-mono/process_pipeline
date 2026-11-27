@@ -26,6 +26,8 @@ namespace process_pipeline.Utils
     {
         // 全局静态列表，保存所有当前显示的临时图形
         private static List<Drawable> _tempGraphics = new List<Drawable>();
+        // 仅保存需要随视口缩放重跑 ViewportDraw 的屏幕恒定像素瞬态图形（单选模式启用；多选自动降级原生线时为空）
+        private static List<Drawable> _viewResponsiveGraphics = new List<Drawable>();
         private static List<TransientHandleBadgeSpec> _activeBadges = new List<TransientHandleBadgeSpec>();
         private static Document _viewSubscribedDoc;
         private static double _lastSubscribedViewSize = -1.0;
@@ -35,6 +37,11 @@ namespace process_pipeline.Utils
         /// 当前活动瞬态图形数量（供诊断与自动化测试断言）。
         /// </summary>
         public static int ActiveTransientCount => _tempGraphics.Count;
+
+        /// <summary>
+        /// 当前随视口缩放动态刷新的屏幕恒定像素瞬态图形数量（单选 > 0，多选自动降级原生轻量图元时为 0）。
+        /// </summary>
+        public static int ActiveViewResponsiveCount => _viewResponsiveGraphics.Count;
 
         /// <summary>
         /// 当前活动屏幕自适应句柄瞬态标签集合（供诊断与自动化测试断言）。
@@ -51,6 +58,11 @@ namespace process_pipeline.Utils
         /// </summary>
         public static void AddGraphic(Drawable drawable)
         {
+            AddGraphic(drawable, requiresViewRefresh: false);
+        }
+
+        private static void AddGraphic(Drawable drawable, bool requiresViewRefresh)
+        {
             if (drawable == null) return;
 
             try
@@ -65,7 +77,11 @@ namespace process_pipeline.Utils
 
                 // 加入全局列表以便后续清理
                 _tempGraphics.Add(drawable);
-                EnsureViewChangedHooked();
+                if (requiresViewRefresh)
+                {
+                    _viewResponsiveGraphics.Add(drawable);
+                    EnsureViewChangedHooked();
+                }
             }
             catch
             {
@@ -75,7 +91,7 @@ namespace process_pipeline.Utils
 
         private static void EnsureViewChangedHooked()
         {
-            if (_tempGraphics.Count == 0 || process_pipeline.Core.Config.ConfigManager.IsHeadlessOrSuppressedUi)
+            if (_viewResponsiveGraphics.Count == 0 || process_pipeline.Core.Config.ConfigManager.IsHeadlessOrSuppressedUi)
                 return;
 
             try
@@ -143,7 +159,7 @@ namespace process_pipeline.Utils
         /// </summary>
         private static void OnActiveDocumentViewChanged(object sender, EventArgs e)
         {
-            if (_isUpdatingViewTransients || _tempGraphics.Count == 0)
+            if (_isUpdatingViewTransients || _viewResponsiveGraphics.Count == 0)
                 return;
 
             double curViewSize = TryGetCurrentViewSize();
@@ -166,9 +182,9 @@ namespace process_pipeline.Utils
                     return;
 
                 var emptyVps = new IntegerCollection();
-                for (int i = 0; i < _tempGraphics.Count; i++)
+                for (int i = 0; i < _viewResponsiveGraphics.Count; i++)
                 {
-                    Drawable d = _tempGraphics[i];
+                    Drawable d = _viewResponsiveGraphics[i];
                     if (d == null || d.IsDisposed)
                         continue;
 
@@ -195,7 +211,7 @@ namespace process_pipeline.Utils
         {
             UnhookViewChanged();
 
-            if (_tempGraphics.Count == 0 && _activeBadges.Count == 0)
+            if (_tempGraphics.Count == 0 && _viewResponsiveGraphics.Count == 0 && _activeBadges.Count == 0)
                 return;
 
             foreach (var drawable in _tempGraphics)
@@ -225,6 +241,7 @@ namespace process_pipeline.Utils
             }
 
             _tempGraphics.Clear();
+            _viewResponsiveGraphics.Clear();
             _activeBadges.Clear();
             TransientHandleBadgeHost.ClearAllSpecs();
         }
@@ -233,13 +250,13 @@ namespace process_pipeline.Utils
         {
             // 1. 每次画新线之前，先把旧的临时线清掉
             ClearAuxiliaryGraphics();
-            AppendAuxiliaryMatchLines(possibleMatches);
+            AppendAuxiliaryMatchLines(possibleMatches, useScreenConstantStyle: true);
         }
 
         /// <summary>
         /// 追加绘制候选配对的红色瞬态辅助连线与锚定圆圈（当属性块插入点恰好落在直管段上导致距离 &lt; 0.05m 时，自动绘制半径 1.2m 的醒目红色定位圆圈）。
         /// </summary>
-        public static void AppendAuxiliaryMatchLines(IEnumerable<MatchItem> possibleMatches)
+        public static void AppendAuxiliaryMatchLines(IEnumerable<MatchItem> possibleMatches, bool useScreenConstantStyle = true)
         {
             if (possibleMatches == null) return;
 
@@ -251,14 +268,14 @@ namespace process_pipeline.Utils
 
                 if (dist >= 0.05)
                 {
-                    // 在内存中创建 2px 屏幕恒定宽红色瞬态连线与管线落点锚定小圆圈（绝不加入数据库）
-                    AddScreenConstantPolyline(new[] { arrowPt, closePoint }, colorIndex: 1, pixelThickness: 2.0);
-                    AddScreenConstantCircle(closePoint, radius: 0.8, colorIndex: 1, pixelThickness: 2.0);
+                    // 单选模式：2px 屏幕恒定宽红色瞬态连线与锚定圈；多选模式：自动降级为原生轻量 Line / Circle
+                    AddScreenConstantPolyline(new[] { arrowPt, closePoint }, colorIndex: 1, pixelThickness: 2.0, isClosed: false, useScreenConstantStyle: useScreenConstantStyle);
+                    AddScreenConstantCircle(closePoint, radius: 0.8, colorIndex: 1, pixelThickness: 2.0, useScreenConstantStyle: useScreenConstantStyle);
                 }
                 else
                 {
-                    // 当属性块恰好位于直管段中点（距离 < 0.05m，如 B8、CE 等）时，零长度 Line 不可见，绘制半径 1.2m 的 2px 屏幕恒定宽红色锚定圆圈
-                    AddScreenConstantCircle(closePoint, radius: 1.2, colorIndex: 1, pixelThickness: 2.0);
+                    // 当属性块恰好位于直管段中点（距离 < 0.05m，如 B8、CE 等）时，零长度 Line 不可见，绘制半径 1.2m 红色锚定圆圈
+                    AddScreenConstantCircle(closePoint, radius: 1.2, colorIndex: 1, pixelThickness: 2.0, useScreenConstantStyle: useScreenConstantStyle);
                 }
             }
         }
@@ -285,7 +302,10 @@ namespace process_pipeline.Utils
             const short SurveyReferenceYellowColor = 2;  // 2  = 亮黄色 (#FFE600)：外部勘测管 C
 
             var highlightedEntities = new HashSet<ObjectId>();
-            bool emitHandleBadges = targetIssues.Count == 1;
+            // 方案 A 分级渲染：单选行启用 3px 屏幕恒定宽与句柄标签（<=20 个图元，缩放 <1ms）；
+            // 多选批量高亮（>=2 行）自动降级为原生轻量 Line/Circle，零 Overrule、零 ViewChanged 钩子，保障批量选型 60fps 流畅缩放
+            bool useScreenConstantStyle = targetIssues.Count == 1;
+            bool emitHandleBadges = useScreenConstantStyle;
             HandleBadgePlacementContext badgePlacer = emitHandleBadges ? new HandleBadgePlacementContext() : null;
 
             try
@@ -307,7 +327,7 @@ namespace process_pipeline.Utils
                             {
                                 bool targetIsBox = targetEnt is BlockReference || targetEnt is DBText || targetEnt is MText;
                                 short targetColor = targetIsBox ? AttachmentBoxGreenColor : PrimaryPipeCyanColor;
-                                AddTransientEntityDrawables(targetEnt, targetColor, LineWeight.LineWeight050);
+                                AddTransientEntityDrawables(targetEnt, targetColor, LineWeight.LineWeight050, useScreenConstantStyle);
                                 if (badgePlacer != null)
                                 {
                                     string handleStr = !string.IsNullOrWhiteSpace(issue.TargetHandle)
@@ -357,7 +377,7 @@ namespace process_pipeline.Utils
                             {
                                 bool relIsBoxEnt = relEnt is BlockReference || relEnt is DBText || relEnt is MText;
                                 short relColor = relIsBoxEnt ? AttachmentBoxGreenColor : PrimaryPipeCyanColor;
-                                AddTransientEntityDrawables(relEnt, relColor, LineWeight.LineWeight050);
+                                AddTransientEntityDrawables(relEnt, relColor, LineWeight.LineWeight050, useScreenConstantStyle);
                                 if (badgePlacer != null && TryGetEntityBadgeAnchor(relEnt, out Point3d relAnchor, out bool relIsBox))
                                 {
                                     AddHandleBadge(badgePlacer, relAnchor, $"[{relEnt.Handle}]", relColor, aboveAnchor: !relIsBox);
@@ -386,7 +406,7 @@ namespace process_pipeline.Utils
 
                             if (tr.GetObject(peerId, OpenMode.ForRead, false) is Entity peerEnt)
                             {
-                                AddTransientEntityDrawables(peerEnt, peerRefColor, LineWeight.LineWeight050);
+                                AddTransientEntityDrawables(peerEnt, peerRefColor, LineWeight.LineWeight050, useScreenConstantStyle);
                                 if (badgePlacer != null && TryGetEntityBadgeAnchor(peerEnt, out Point3d peerAnchor, out bool peerIsBox))
                                 {
                                     string peerLabel = isMaintenanceIssue && peerEnt is Curve
@@ -400,26 +420,26 @@ namespace process_pipeline.Utils
                         // 4. 针对跨图外部参照核查规则，在褪色 Xref 底图之上叠加绘制外部上版 B（亮橙 ACI=30）与外部勘测 C（亮黄 ACI=2）几何高亮与句柄标签
                         if (issue.RulePayload is MaintenanceIssuePayload maintPayload)
                         {
-                            DrawMaintenanceReferenceHighlights(maintPayload, badgePlacer, PeerReferenceOrangeColor, SurveyReferenceYellowColor);
+                            DrawMaintenanceReferenceHighlights(maintPayload, badgePlacer, PeerReferenceOrangeColor, SurveyReferenceYellowColor, useScreenConstantStyle);
                         }
                         else if (issue.RulePayload is MatchPipeSegmentCheckItem matchPipeSeg)
                         {
-                            DrawMatchPipeSurveyHighlight(matchPipeSeg, badgePlacer, SurveyReferenceYellowColor);
+                            DrawMatchPipeSurveyHighlight(matchPipeSeg, badgePlacer, SurveyReferenceYellowColor, useScreenConstantStyle);
                         }
                         else if (issue.RulePayload is HomologousPipeComparisonItem prevPair)
                         {
-                            DrawCompareSegmentPreviousHighlight(prevPair, badgePlacer, PeerReferenceOrangeColor);
+                            DrawCompareSegmentPreviousHighlight(prevPair, badgePlacer, PeerReferenceOrangeColor, useScreenConstantStyle);
                         }
                         else if (issue.RulePayload is IEnumerable<CadSegment> missingSegs &&
                                  string.Equals(issue.RuleId, CompareSegmentService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
                         {
-                            DrawCompareSegmentMissingHighlight(issue, missingSegs, badgePlacer, PeerReferenceOrangeColor);
+                            DrawCompareSegmentMissingHighlight(issue, missingSegs, badgePlacer, PeerReferenceOrangeColor, useScreenConstantStyle);
                         }
 
                         // 5. 绘制红色配对辅助连线与管线落点锚定圆圈
                         if (issue.PossibleMatches != null && issue.PossibleMatches.Count > 0)
                         {
-                            AppendAuxiliaryMatchLines(issue.PossibleMatches);
+                            AppendAuxiliaryMatchLines(issue.PossibleMatches, useScreenConstantStyle);
                         }
                     }
                 }
@@ -433,14 +453,15 @@ namespace process_pipeline.Utils
         private static void DrawMatchPipeSurveyHighlight(
             MatchPipeSegmentCheckItem segItem,
             HandleBadgePlacementContext badgePlacer,
-            short surveyColor)
+            short surveyColor,
+            bool useScreenConstantStyle)
         {
             if (segItem == null) return;
 
             var surveyGeom = segItem.RawCompareResult?.BestBasePolyline?.Geometry;
             if (surveyGeom != null)
             {
-                AddTransientLineString(surveyGeom, surveyColor, LineWeight.LineWeight040);
+                AddTransientLineString(surveyGeom, surveyColor, LineWeight.LineWeight040, useScreenConstantStyle);
             }
 
             if (badgePlacer != null && segItem.SurveyHandles != null && segItem.SurveyHandles.Count > 0)
@@ -464,13 +485,14 @@ namespace process_pipeline.Utils
         private static void DrawCompareSegmentPreviousHighlight(
             HomologousPipeComparisonItem pair,
             HandleBadgePlacementContext badgePlacer,
-            short prevColor)
+            short prevColor,
+            bool useScreenConstantStyle)
         {
             if (pair == null) return;
 
             if (pair.PreviousGeometry != null)
             {
-                AddTransientLineString(pair.PreviousGeometry, prevColor, LineWeight.LineWeight050);
+                AddTransientLineString(pair.PreviousGeometry, prevColor, LineWeight.LineWeight050, useScreenConstantStyle);
             }
 
             if (badgePlacer != null && !string.IsNullOrWhiteSpace(pair.PreviousHandle))
@@ -492,7 +514,8 @@ namespace process_pipeline.Utils
             CheckIssueItem issue,
             IEnumerable<CadSegment> segments,
             HandleBadgePlacementContext badgePlacer,
-            short prevColor)
+            short prevColor,
+            bool useScreenConstantStyle)
         {
             if (segments == null) return;
 
@@ -505,7 +528,7 @@ namespace process_pipeline.Utils
                 Point3d p2 = new Point3d(seg.End.X, seg.End.Y, 0.0);
                 if (p1.DistanceTo(p2) > 1e-4)
                 {
-                    AddScreenConstantPolyline(new[] { p1, p2 }, prevColor, pixelThickness: 3.0);
+                    AddScreenConstantPolyline(new[] { p1, p2 }, prevColor, pixelThickness: 3.0, isClosed: false, useScreenConstantStyle: useScreenConstantStyle);
                 }
             }
 
@@ -531,7 +554,8 @@ namespace process_pipeline.Utils
             MaintenanceIssuePayload payload,
             HandleBadgePlacementContext badgePlacer,
             short previousBColor,
-            short surveyCColor)
+            short surveyCColor,
+            bool useScreenConstantStyle)
         {
             if (payload == null) return;
 
@@ -597,10 +621,10 @@ namespace process_pipeline.Utils
                     payload.VisualGeometriesB.TryGetValue(bh, out CandidateVisualGeometry visB) &&
                     visB != null)
                 {
-                    AddTransientLineString(visB.CurveGeometry, PreviousBCyanColor, LineWeight.LineWeight050);
+                    AddTransientLineString(visB.CurveGeometry, PreviousBCyanColor, LineWeight.LineWeight050, useScreenConstantStyle);
                     if (visB.AttachmentMinPoint.HasValue && visB.AttachmentMaxPoint.HasValue)
                     {
-                        AddTransientBoundsRect(visB.AttachmentMinPoint.Value, visB.AttachmentMaxPoint.Value, PreviousBCyanColor, LineWeight.LineWeight040);
+                        AddTransientBoundsRect(visB.AttachmentMinPoint.Value, visB.AttachmentMaxPoint.Value, PreviousBCyanColor, LineWeight.LineWeight040, useScreenConstantStyle);
                     }
 
                     if (badgePlacer != null)
@@ -667,7 +691,7 @@ namespace process_pipeline.Utils
                     payload.VisualGeometriesC.TryGetValue(ch, out CandidateVisualGeometry visC) &&
                     visC != null)
                 {
-                    AddTransientLineString(visC.CurveGeometry, SurveyCYellowColor, LineWeight.LineWeight040);
+                    AddTransientLineString(visC.CurveGeometry, SurveyCYellowColor, LineWeight.LineWeight040, useScreenConstantStyle);
 
                     if (badgePlacer != null && TryGetLineStringMidpoint(visC.CurveGeometry, out Point3d cAnchor))
                     {
@@ -832,7 +856,7 @@ namespace process_pipeline.Utils
                 return;
 
             int beforeCount = _tempGraphics.Count;
-            AddGraphic(badgePoint);
+            AddGraphic(badgePoint, requiresViewRefresh: true);
             if (_tempGraphics.Count > beforeCount)
             {
                 _activeBadges.Add(spec);
@@ -979,7 +1003,11 @@ namespace process_pipeline.Utils
             return true;
         }
 
-        private static void AddTransientLineString(NetTopologySuite.Geometries.LineString lineString, short colorIndex, LineWeight weight)
+        private static void AddTransientLineString(
+            NetTopologySuite.Geometries.LineString lineString,
+            short colorIndex,
+            LineWeight weight,
+            bool useScreenConstantStyle = true)
         {
             if (lineString == null || lineString.IsEmpty || lineString.Coordinates == null || lineString.Coordinates.Length < 2)
                 return;
@@ -997,55 +1025,142 @@ namespace process_pipeline.Utils
 
             if (pts.Count >= 2)
             {
-                AddScreenConstantPolyline(pts, colorIndex, pixelThickness: 3.0);
+                AddScreenConstantPolyline(pts, colorIndex, pixelThickness: 3.0, isClosed: false, useScreenConstantStyle: useScreenConstantStyle);
             }
         }
 
-        private static void AddTransientBoundsRect(Point3d minPt, Point3d maxPt, short colorIndex, LineWeight weight)
+        private static void AddTransientBoundsRect(
+            Point3d minPt,
+            Point3d maxPt,
+            short colorIndex,
+            LineWeight weight,
+            bool useScreenConstantStyle = true)
         {
             double pad = 0.5;
             Point3d pMin = new Point3d(minPt.X - pad, minPt.Y - pad, minPt.Z);
             Point3d pMax = new Point3d(maxPt.X + pad, maxPt.Y + pad, minPt.Z);
-            AddScreenConstantBoundsRect(pMin, pMax, colorIndex, pixelThickness: 3.0);
+            AddScreenConstantBoundsRect(pMin, pMax, colorIndex, pixelThickness: 3.0, useScreenConstantStyle: useScreenConstantStyle);
         }
 
-        private static void AddScreenConstantBoundsRect(Point3d minPt, Point3d maxPt, short colorIndex, double pixelThickness = 3.0)
+        private static Autodesk.AutoCAD.Colors.Color ResolveNativeRoleColor(short colorIndex)
         {
-            var spec = new TransientScreenRectSpec(minPt, maxPt, colorIndex, pixelThickness);
-            var rectPoly = TransientHandleBadgeHost.CreateRegisteredRectPolyline(spec);
-            if (rectPoly == null)
-                return;
-
-            int beforeCount = _tempGraphics.Count;
-            AddGraphic(rectPoly);
-            if (_tempGraphics.Count <= beforeCount)
-            {
-                TransientHandleBadgeHost.UnregisterDrawable(rectPoly);
-            }
+            Autodesk.AutoCAD.Colors.EntityColor ec = TransientHandleBadgeHost.ResolveRoleBorderColor(colorIndex);
+            return Autodesk.AutoCAD.Colors.Color.FromRgb(ec.Red, ec.Green, ec.Blue);
         }
 
-        private static void AddScreenConstantPolyline(IReadOnlyList<Point3d> points, short colorIndex, double pixelThickness = 3.0, bool isClosed = false)
+        private static void AddNativeLightweightPolyline(IReadOnlyList<Point3d> points, short colorIndex, bool isClosed)
         {
             if (points == null || points.Count < 2)
                 return;
 
-            var spec = new TransientScreenPolylineSpec(points, colorIndex, pixelThickness, isClosed);
-            var screenPoly = TransientHandleBadgeHost.CreateRegisteredScreenPolyline(spec);
-            if (screenPoly == null)
-                return;
-
-            int beforeCount = _tempGraphics.Count;
-            AddGraphic(screenPoly);
-            if (_tempGraphics.Count <= beforeCount)
+            var color = ResolveNativeRoleColor(colorIndex);
+            int segCount = isClosed ? points.Count : points.Count - 1;
+            for (int i = 0; i < segCount; i++)
             {
-                TransientHandleBadgeHost.UnregisterDrawable(screenPoly);
+                Point3d a = points[i];
+                Point3d b = points[(i + 1) % points.Count];
+                if (a.DistanceTo(b) <= 1e-4)
+                    continue;
+
+                var ln = new Line(a, b)
+                {
+                    Color = color
+                };
+                AddGraphic(ln, requiresViewRefresh: false);
             }
         }
 
-        private static void AddScreenConstantCircle(Point3d center, double radius, short colorIndex, double pixelThickness = 2.0)
+        private static void AddNativeLightweightBoundsRect(Point3d minPt, Point3d maxPt, short colorIndex)
+        {
+            Point3d p0 = new Point3d(minPt.X, minPt.Y, minPt.Z);
+            Point3d p1 = new Point3d(maxPt.X, minPt.Y, minPt.Z);
+            Point3d p2 = new Point3d(maxPt.X, maxPt.Y, minPt.Z);
+            Point3d p3 = new Point3d(minPt.X, maxPt.Y, minPt.Z);
+            AddNativeLightweightPolyline(new[] { p0, p1, p2, p3 }, colorIndex, isClosed: true);
+        }
+
+        private static void AddNativeLightweightCircle(Point3d center, double radius, short colorIndex)
         {
             if (radius <= 1e-4)
                 return;
+
+            var circle = new Circle(center, Vector3d.ZAxis, radius)
+            {
+                Color = ResolveNativeRoleColor(colorIndex)
+            };
+            AddGraphic(circle, requiresViewRefresh: false);
+        }
+
+        private static void AddScreenConstantBoundsRect(
+            Point3d minPt,
+            Point3d maxPt,
+            short colorIndex,
+            double pixelThickness = 3.0,
+            bool useScreenConstantStyle = true)
+        {
+            if (!useScreenConstantStyle)
+            {
+                AddNativeLightweightBoundsRect(minPt, maxPt, colorIndex);
+                return;
+            }
+
+            var spec = new TransientScreenRectSpec(minPt, maxPt, colorIndex, pixelThickness);
+            var rectSolid = TransientHandleBadgeHost.CreateRegisteredRectSolid(spec);
+            if (rectSolid == null)
+                return;
+
+            int beforeCount = _tempGraphics.Count;
+            AddGraphic(rectSolid, requiresViewRefresh: true);
+            if (_tempGraphics.Count <= beforeCount)
+            {
+                TransientHandleBadgeHost.UnregisterDrawable(rectSolid);
+            }
+        }
+
+        private static void AddScreenConstantPolyline(
+            IReadOnlyList<Point3d> points,
+            short colorIndex,
+            double pixelThickness = 3.0,
+            bool isClosed = false,
+            bool useScreenConstantStyle = true)
+        {
+            if (points == null || points.Count < 2)
+                return;
+
+            if (!useScreenConstantStyle)
+            {
+                AddNativeLightweightPolyline(points, colorIndex, isClosed);
+                return;
+            }
+
+            var spec = new TransientScreenPolylineSpec(points, colorIndex, pixelThickness, isClosed);
+            var screenSolid = TransientHandleBadgeHost.CreateRegisteredScreenPolylineSolid(spec);
+            if (screenSolid == null)
+                return;
+
+            int beforeCount = _tempGraphics.Count;
+            AddGraphic(screenSolid, requiresViewRefresh: true);
+            if (_tempGraphics.Count <= beforeCount)
+            {
+                TransientHandleBadgeHost.UnregisterDrawable(screenSolid);
+            }
+        }
+
+        private static void AddScreenConstantCircle(
+            Point3d center,
+            double radius,
+            short colorIndex,
+            double pixelThickness = 2.0,
+            bool useScreenConstantStyle = true)
+        {
+            if (radius <= 1e-4)
+                return;
+
+            if (!useScreenConstantStyle)
+            {
+                AddNativeLightweightCircle(center, radius, colorIndex);
+                return;
+            }
 
             const int Segments = 24;
             var pts = new List<Point3d>(Segments);
@@ -1058,15 +1173,19 @@ namespace process_pipeline.Utils
                     center.Z));
             }
 
-            AddScreenConstantPolyline(pts, colorIndex, pixelThickness, isClosed: true);
+            AddScreenConstantPolyline(pts, colorIndex, pixelThickness, isClosed: true, useScreenConstantStyle: true);
         }
 
         /// <summary>
-        /// 在内存中创建不依赖数据库 LayerId / TextStyleId 的屏幕恒定像素宽瞬态高亮图元加入 TransientManager：
-        /// - 针对管线（Polyline / Line）：生成 3px 屏幕恒定宽高亮折线带（折点自动圆滑衔接，不随缩放变化）；
-        /// - 针对属性块/文字（BlockReference / DBText / MText）：生成 3px 屏幕恒定宽矩形高亮外框。
+        /// 在内存中创建不依赖数据库 LayerId / TextStyleId 的瞬态高亮图元加入 TransientManager：
+        /// - 单选模式（useScreenConstantStyle = true）：基于冷门 Solid 载体渲染 3px 屏幕恒定宽高亮折线与矩形外框；
+        /// - 多选模式（useScreenConstantStyle = false）：自动降级为纯原生轻量 Line 图形，零 Overrule、零缩放刷新开销。
         /// </summary>
-        private static void AddTransientEntityDrawables(Entity ent, short colorIndex, LineWeight lineWeight)
+        private static void AddTransientEntityDrawables(
+            Entity ent,
+            short colorIndex,
+            LineWeight lineWeight,
+            bool useScreenConstantStyle = true)
         {
             if (ent == null) return;
 
@@ -1102,7 +1221,7 @@ namespace process_pipeline.Utils
 
                     if (sampledPts.Count >= 2)
                     {
-                        AddScreenConstantPolyline(sampledPts, colorIndex, pixelThickness: 3.0, isClosed: pl.Closed);
+                        AddScreenConstantPolyline(sampledPts, colorIndex, pixelThickness: 3.0, isClosed: pl.Closed, useScreenConstantStyle: useScreenConstantStyle);
                     }
                     return;
                 }
@@ -1111,14 +1230,14 @@ namespace process_pipeline.Utils
                 {
                     if (ln.StartPoint.DistanceTo(ln.EndPoint) > 1e-4)
                     {
-                        AddScreenConstantPolyline(new[] { ln.StartPoint, ln.EndPoint }, colorIndex, pixelThickness: 3.0);
+                        AddScreenConstantPolyline(new[] { ln.StartPoint, ln.EndPoint }, colorIndex, pixelThickness: 3.0, isClosed: false, useScreenConstantStyle: useScreenConstantStyle);
                     }
                     return;
                 }
 
                 if (ent is BlockReference || ent is DBText || ent is MText)
                 {
-                    AddTransientBoundingBox(ent, colorIndex, lineWeight);
+                    AddTransientBoundingBox(ent, colorIndex, lineWeight, useScreenConstantStyle);
                 }
             }
             catch
@@ -1127,9 +1246,13 @@ namespace process_pipeline.Utils
         }
 
         /// <summary>
-        /// 方案 B：提取属性块或文字标注的几何外包框（GeometricExtents），在内存中绘制 4 条纯几何 Line 组成的同色矩形高亮外框。
+        /// 提取属性块或文字标注的几何外包框（GeometricExtents），单选时绘制 3px 屏幕恒定宽外框，多选时降级为 4 条原生轻量 Line。
         /// </summary>
-        private static void AddTransientBoundingBox(Entity ent, short colorIndex, LineWeight lineWeight)
+        private static void AddTransientBoundingBox(
+            Entity ent,
+            short colorIndex,
+            LineWeight lineWeight,
+            bool useScreenConstantStyle = true)
         {
             if (ent == null) return;
 
@@ -1162,7 +1285,7 @@ namespace process_pipeline.Utils
 
             Point3d pMin = new Point3d(minX - pad, minY - pad, z);
             Point3d pMax = new Point3d(maxX + pad, maxY + pad, z);
-            AddScreenConstantBoundsRect(pMin, pMax, colorIndex, pixelThickness: 3.0);
+            AddScreenConstantBoundsRect(pMin, pMax, colorIndex, pixelThickness: 3.0, useScreenConstantStyle: useScreenConstantStyle);
         }
 
         public static void RefreshDataGrid(

@@ -6,7 +6,7 @@ using Autodesk.AutoCAD.Runtime;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using AcadPolyline = Autodesk.AutoCAD.DatabaseServices.Polyline;
+using AcadSolid = Autodesk.AutoCAD.DatabaseServices.Solid;
 
 namespace process_pipeline.Utils
 {
@@ -75,7 +75,8 @@ namespace process_pipeline.Utils
 
     /// <summary>
     /// 屏幕恒定像素宽度的瞬态高亮折线规格：
-    /// 用于管线本体（A/B/C/对照管）与配对辅助连线，在任意缩放级别下保持恒定像素粗细，且底载体使用内存 Polyline 确保局部放大永不被视口裁剪。
+    /// 用于管线本体（A/B/C/对照管）与配对辅助连线，在任意缩放级别下保持恒定像素粗细；
+    /// 底层载体使用内存 2D Solid（覆盖完整 2D 包围盒），既确保局部放大永不被视口裁剪，又避免向高频实体 Polyline 挂载全局 DrawableOverrule。
     /// </summary>
     public sealed class TransientScreenPolylineSpec
     {
@@ -112,8 +113,10 @@ namespace process_pipeline.Utils
             new ConcurrentDictionary<IntPtr, TransientScreenPolylineSpec>();
 
         private static TransientHandleBadgeOverrule _pointOverrule;
-        private static TransientScreenGeometryOverrule _polyOverrule;
+        private static TransientScreenGeometryOverrule _geomOverrule;
         private static bool _overrulesRegistered;
+
+        public static bool IsSolidGeometryOverruleActive => _overrulesRegistered && _geomOverrule != null;
 
         public static DBPoint CreateRegisteredBadgePoint(TransientHandleBadgeSpec spec)
         {
@@ -133,50 +136,75 @@ namespace process_pipeline.Utils
             return point;
         }
 
-        public static AcadPolyline CreateRegisteredRectPolyline(TransientScreenRectSpec spec)
+        public static AcadSolid CreateRegisteredRectSolid(TransientScreenRectSpec spec)
         {
             if (spec == null)
                 return null;
 
             EnsureOverrulesRegistered();
 
-            var pl = new AcadPolyline(4);
-            pl.AddVertexAt(0, new Point2d(spec.MinPoint.X, spec.MinPoint.Y), 0, 0, 0);
-            pl.AddVertexAt(1, new Point2d(spec.MaxPoint.X, spec.MinPoint.Y), 0, 0, 0);
-            pl.AddVertexAt(2, new Point2d(spec.MaxPoint.X, spec.MaxPoint.Y), 0, 0, 0);
-            pl.AddVertexAt(3, new Point2d(spec.MinPoint.X, spec.MaxPoint.Y), 0, 0, 0);
-            pl.Closed = true;
-            pl.Elevation = spec.MinPoint.Z;
-            pl.ColorIndex = spec.ColorIndex;
+            double minX = spec.MinPoint.X;
+            double minY = spec.MinPoint.Y;
+            double maxX = spec.MaxPoint.X;
+            double maxY = spec.MaxPoint.Y;
+            if (maxX - minX < 0.05) { minX -= 0.025; maxX += 0.025; }
+            if (maxY - minY < 0.05) { minY -= 0.025; maxY += 0.025; }
+            double z = spec.MinPoint.Z;
 
-            if (pl.UnmanagedObject != IntPtr.Zero)
+            // AutoCAD 2D Solid 顶点顺序为 BL, BR, TL, TR，形成无自交矩形包围盒，确保局部放大不被视口裁剪
+            var solid = new AcadSolid(
+                new Point3d(minX, minY, z),
+                new Point3d(maxX, minY, z),
+                new Point3d(minX, maxY, z),
+                new Point3d(maxX, maxY, z))
             {
-                ActiveRectSpecs[pl.UnmanagedObject] = spec;
+                ColorIndex = spec.ColorIndex
+            };
+
+            if (solid.UnmanagedObject != IntPtr.Zero)
+            {
+                ActiveRectSpecs[solid.UnmanagedObject] = spec;
             }
-            return pl;
+            return solid;
         }
 
-        public static AcadPolyline CreateRegisteredScreenPolyline(TransientScreenPolylineSpec spec)
+        public static AcadSolid CreateRegisteredScreenPolylineSolid(TransientScreenPolylineSpec spec)
         {
             if (spec == null || spec.Points == null || spec.Points.Count < 2)
                 return null;
 
             EnsureOverrulesRegistered();
 
-            var pl = new AcadPolyline(spec.Points.Count);
+            double minX = double.MaxValue;
+            double minY = double.MaxValue;
+            double maxX = double.MinValue;
+            double maxY = double.MinValue;
             for (int i = 0; i < spec.Points.Count; i++)
             {
-                pl.AddVertexAt(i, new Point2d(spec.Points[i].X, spec.Points[i].Y), 0, 0, 0);
+                Point3d pt = spec.Points[i];
+                if (pt.X < minX) minX = pt.X;
+                if (pt.Y < minY) minY = pt.Y;
+                if (pt.X > maxX) maxX = pt.X;
+                if (pt.Y > maxY) maxY = pt.Y;
             }
-            pl.Closed = spec.IsClosed;
-            pl.Elevation = spec.Points[0].Z;
-            pl.ColorIndex = spec.ColorIndex;
+            if (maxX - minX < 0.05) { minX -= 0.025; maxX += 0.025; }
+            if (maxY - minY < 0.05) { minY -= 0.025; maxY += 0.025; }
+            double z = spec.Points[0].Z;
 
-            if (pl.UnmanagedObject != IntPtr.Zero)
+            var solid = new AcadSolid(
+                new Point3d(minX, minY, z),
+                new Point3d(maxX, minY, z),
+                new Point3d(minX, maxY, z),
+                new Point3d(maxX, maxY, z))
             {
-                ActivePolylineSpecs[pl.UnmanagedObject] = spec;
+                ColorIndex = spec.ColorIndex
+            };
+
+            if (solid.UnmanagedObject != IntPtr.Zero)
+            {
+                ActivePolylineSpecs[solid.UnmanagedObject] = spec;
             }
-            return pl;
+            return solid;
         }
 
         public static void UnregisterDrawable(Drawable drawable)
@@ -242,7 +270,7 @@ namespace process_pipeline.Utils
             return ActivePolylineSpecs.TryGetValue(unmanagedPtr, out spec);
         }
 
-        public static bool HasPolySpec(IntPtr unmanagedPtr)
+        public static bool HasScreenGeomSpec(IntPtr unmanagedPtr)
         {
             return unmanagedPtr != IntPtr.Zero &&
                    (ActiveRectSpecs.ContainsKey(unmanagedPtr) || ActivePolylineSpecs.ContainsKey(unmanagedPtr));
@@ -263,8 +291,10 @@ namespace process_pipeline.Utils
                     _pointOverrule = new TransientHandleBadgeOverrule();
                     Overrule.AddOverrule(RXObject.GetClass(typeof(DBPoint)), _pointOverrule, false);
 
-                    _polyOverrule = new TransientScreenGeometryOverrule();
-                    Overrule.AddOverrule(RXObject.GetClass(typeof(AcadPolyline)), _polyOverrule, false);
+                    // 方案 A 性能优化：将屏幕恒定宽瞬态几何重写挂载至管网图几乎为零的冷门图元 Solid，
+                    // 彻底消除全图 REGEN 时对数千条持久化 Polyline 的 C++ -> C# 跨边界 IsApplicable 回调开销
+                    _geomOverrule = new TransientScreenGeometryOverrule();
+                    Overrule.AddOverrule(RXObject.GetClass(typeof(AcadSolid)), _geomOverrule, false);
 
                     Overrule.Overruling = true;
                     _overrulesRegistered = true;
@@ -396,9 +426,10 @@ namespace process_pipeline.Utils
     }
 
     /// <summary>
-    /// 针对内存瞬态 Polyline 的屏幕恒定像素宽矩形外框与高亮管线绘制器：
-    /// - 仅拦截纯内存瞬态 Polyline（ObjectId.IsNull），图纸数据库实体直接零开销跳过；
-    /// - 底层 Polyline 持有完整几何包围盒，放大查看管线端点或外框一角时永不被视口裁剪；
+    /// 针对内存瞬态 2D Solid 的屏幕恒定像素宽矩形外框与高亮管线绘制器（方案 A 性能优化）：
+    /// - 仅挂载在市政管网图中几乎不存在的 Solid 类型上，全图 REGEN 对持久化 Polyline 零回调、零开销；
+    /// - 仅拦截纯内存瞬态 Solid（ObjectId.IsNull），图纸数据库实体直接放行；
+    /// - 底层 2D Solid 持有完整 2D 几何包围盒，放大查看管线端点或外框一角时永不被视口裁剪；
     /// - 通过 Viewport.GetNumPixelsInUnitSquare 实时换算 3px 屏幕恒定线宽，不依赖 LWDISPLAY 开关。
     /// </summary>
     internal sealed class TransientScreenGeometryOverrule : DrawableOverrule
@@ -415,11 +446,11 @@ namespace process_pipeline.Utils
 
             try
             {
-                // 图纸数据库里的任何持久化 Polyline 直接纳秒级放行
+                // 图纸数据库里的任何持久化 Solid 直接纳秒级放行
                 if (overruledSubject is DBObject dbo && !dbo.ObjectId.IsNull)
                     return false;
 
-                return TransientHandleBadgeHost.HasPolySpec(overruledSubject.UnmanagedObject);
+                return TransientHandleBadgeHost.HasScreenGeomSpec(overruledSubject.UnmanagedObject);
             }
             catch
             {
@@ -430,7 +461,7 @@ namespace process_pipeline.Utils
         public override int SetAttributes(Drawable drawable, DrawableTraits traits)
         {
             int attrs = base.SetAttributes(drawable, traits);
-            if (drawable != null && TransientHandleBadgeHost.HasPolySpec(drawable.UnmanagedObject))
+            if (drawable != null && TransientHandleBadgeHost.HasScreenGeomSpec(drawable.UnmanagedObject))
             {
                 attrs |= (int)(DrawableAttributes.ViewDependentViewportDraw | DrawableAttributes.RegenDraw);
             }
@@ -439,7 +470,7 @@ namespace process_pipeline.Utils
 
         public override bool WorldDraw(Drawable drawable, WorldDraw wd)
         {
-            if (drawable != null && TransientHandleBadgeHost.HasPolySpec(drawable.UnmanagedObject))
+            if (drawable != null && TransientHandleBadgeHost.HasScreenGeomSpec(drawable.UnmanagedObject))
             {
                 return false;
             }
