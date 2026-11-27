@@ -1020,4 +1020,300 @@ namespace process_pipeline.Core
             return $"{baseName}_{suffix}";
         }
     }
+
+    /// <summary>
+    /// 规划文字标注单向共享关联可逆操作（N 条规划管线可共享引用同一文字标注）：
+    /// 仅向目标管线写入 PIPE_CHECK_LINK XData 指向文字标注句柄，不创建 CAD Group，不改动文字标注本体，
+    /// 不抢占相邻管线的既有配对，同步刷新 PipeDatasetContext 并完整支持 Ctrl+Z / Ctrl+Y 撤销重做。
+    /// </summary>
+    public class LinkPipeTextAnnotationOperation : IUserOperation
+    {
+        private sealed class PipeLinkRecord
+        {
+            public ObjectId PipeId { get; set; }
+            public string PipeHandle { get; set; } = string.Empty;
+            public CheckIssueItem BeforeSnapshot { get; set; }
+            public bool HasCapturedInitialState { get; set; }
+            public string PreviousPipeXDataHandle { get; set; } = string.Empty;
+            public double? PrevTextDiameter { get; set; }
+            public double? PrevTextSlope { get; set; }
+            public double? PrevTextLength { get; set; }
+            public string PrevRawLabelText { get; set; } = string.Empty;
+            public string PrevMatchedTextHandle { get; set; } = string.Empty;
+            public bool LastExecuteSucceeded { get; set; }
+        }
+
+        private readonly List<PipeLinkRecord> _records;
+        private readonly ObjectId _targetTextId;
+        private readonly Action<IReadOnlyList<(ObjectId PipeId, CheckIssueItem Snapshot)>, bool> _onBatchStateRestoredOrChanged;
+        private readonly Database _targetDatabase;
+
+        public string Description { get; }
+        public bool TouchesCadDatabase => true;
+        public ObjectId TargetObjectId => _records.Count > 0 ? _records[0].PipeId : ObjectId.Null;
+        public int LastLinkedCount => _records.Count(r => r.LastExecuteSucceeded);
+        public string LinkedTextHandle { get; private set; } = string.Empty;
+        public string LinkedTextDisplay { get; private set; } = string.Empty;
+
+        public LinkPipeTextAnnotationOperation(
+            IList<(ObjectId PipeId, CheckIssueItem BeforeSnapshot)> items,
+            ObjectId targetTextId,
+            Action<IReadOnlyList<(ObjectId PipeId, CheckIssueItem Snapshot)>, bool> onBatchStateRestoredOrChanged = null,
+            Database targetDatabase = null)
+        {
+            if (items == null || items.Count == 0)
+                throw new ArgumentException("待关联的规划管线集合不能为空", nameof(items));
+            if (targetTextId.IsNull)
+                throw new ArgumentException("目标文字标注 ObjectId 不能为空", nameof(targetTextId));
+
+            _targetTextId = targetTextId;
+            _onBatchStateRestoredOrChanged = onBatchStateRestoredOrChanged;
+            _targetDatabase = targetDatabase;
+
+            var seen = new HashSet<ObjectId>();
+            _records = new List<PipeLinkRecord>(items.Count);
+            foreach (var item in items)
+            {
+                if (item.PipeId.IsNull || item.PipeId == targetTextId || !seen.Add(item.PipeId))
+                    continue;
+
+                _records.Add(new PipeLinkRecord
+                {
+                    PipeId = item.PipeId,
+                    PipeHandle = item.BeforeSnapshot?.TargetHandle ?? item.PipeId.Handle.ToString(),
+                    BeforeSnapshot = item.BeforeSnapshot?.CloneSnapshot()
+                });
+            }
+
+            if (_records.Count == 0)
+                throw new ArgumentException("未找到有效的待关联规划管线", nameof(items));
+
+            string textH = targetTextId.IsValid ? targetTextId.Handle.ToString() : string.Empty;
+            Description = _records.Count == 1
+                ? $"关联管线 [{_records[0].PipeHandle}] 至文字标注 [{textH}]"
+                : $"批量关联 {_records.Count} 条管线至共享文字标注 [{textH}]";
+        }
+
+        public void Execute()
+        {
+            Database db = ResolveTargetDatabase();
+            if (db == null)
+                throw new InvalidOperationException("无法解析目标 CAD 数据库，文字标注关联失败");
+
+            Document doc = FindMatchingOpenDocument(db);
+            DocumentLock docLock = doc != null ? doc.LockDocument() : null;
+            Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
+            var afterList = new List<(ObjectId PipeId, CheckIssueItem Snapshot)>(_records.Count);
+
+            try
+            {
+                HostApplicationServices.WorkingDatabase = db;
+                SpatialAttachmentItem parsedTextAtt = null;
+
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    if (!_targetTextId.IsValid || _targetTextId.IsErased)
+                        throw new InvalidOperationException("目标文字标注图元已失效或被删除");
+
+                    Entity textEnt = tr.GetObject(_targetTextId, OpenMode.ForRead, false) as Entity;
+                    if (!(textEnt is DBText || textEnt is MText))
+                        throw new InvalidOperationException("所选图元不是有效的文字标注（DBText / MText）");
+
+                    parsedTextAtt = PipeLabelParser.CreateAttachmentFromTextEntity(textEnt, _targetTextId, out _);
+                    LinkedTextHandle = textEnt.Handle.ToString();
+                    LinkedTextDisplay = parsedTextAtt?.BlockNameOrText
+                        ?? (textEnt is DBText dt ? dt.TextString : ((MText)textEnt).Text)
+                        ?? string.Empty;
+
+                    PipeSpatialMatcher.EnsureRegAppRegistered(db, tr);
+
+                    var session = DocumentSessionManager.GetOrCreateSession(db);
+                    var datasetCtx = session?.DatasetContext;
+
+                    double? parsedDiam = TryExtractDoubleAttr(parsedTextAtt?.Attributes, "WIDTH");
+                    double? parsedSlope = TryExtractDoubleAttr(parsedTextAtt?.Attributes, "PD");
+                    double? parsedLen = TryExtractDoubleAttr(parsedTextAtt?.Attributes, "LEN");
+
+                    foreach (PipeLinkRecord rec in _records)
+                    {
+                        rec.LastExecuteSucceeded = false;
+                        if (!rec.PipeId.IsValid || rec.PipeId.IsErased)
+                            continue;
+
+                        Entity pipeEnt = tr.GetObject(rec.PipeId, OpenMode.ForWrite, false) as Entity;
+                        if (pipeEnt == null)
+                            continue;
+
+                        if (!rec.HasCapturedInitialState)
+                        {
+                            rec.PipeHandle = pipeEnt.Handle.ToString();
+                            rec.PreviousPipeXDataHandle = PipeSpatialMatcher.ReadLinkedHandleFromXData(pipeEnt);
+                            if (datasetCtx != null && datasetCtx.PlanPipesById.TryGetValue(rec.PipeId, out var prevInfo) && prevInfo != null)
+                            {
+                                rec.PrevTextDiameter = prevInfo.TextDiameter;
+                                rec.PrevTextSlope = prevInfo.TextSlope;
+                                rec.PrevTextLength = prevInfo.TextLength;
+                                rec.PrevRawLabelText = prevInfo.RawLabelText ?? string.Empty;
+                                rec.PrevMatchedTextHandle = prevInfo.MatchedTextHandle ?? string.Empty;
+                            }
+                            rec.HasCapturedInitialState = true;
+                        }
+
+                        // 仅在管线侧写入单向 XData(PIPE_CHECK_LINK)，绝不改动文字标注本体、绝不创建 Group、绝不抢占相邻管线
+                        PipeSpatialMatcher.WriteLinkedHandleToXData(pipeEnt, LinkedTextHandle);
+                        rec.LastExecuteSucceeded = true;
+
+                        if (datasetCtx != null)
+                        {
+                            var enriched = datasetCtx.GetOrCreatePlanPipeInfo(rec.PipeId, rec.PipeHandle);
+                            if (enriched != null)
+                            {
+                                if (parsedDiam.HasValue) enriched.TextDiameter = parsedDiam;
+                                if (parsedSlope.HasValue) enriched.TextSlope = parsedSlope;
+                                if (parsedLen.HasValue) enriched.TextLength = parsedLen;
+                                enriched.RawLabelText = LinkedTextDisplay;
+                                enriched.MatchedTextHandle = LinkedTextHandle;
+                                enriched.SyncToPolylineAttributes();
+                            }
+                        }
+
+                        if (rec.BeforeSnapshot != null)
+                        {
+                            CheckIssueItem afterSnapshot = rec.BeforeSnapshot.CloneSnapshot();
+                            afterSnapshot.Status = IssueReviewStatus.Resolved;
+                            if (parsedDiam.HasValue && parsedDiam.Value > 0)
+                                afterSnapshot.Diameter = parsedDiam.Value;
+                            string textPreview = string.IsNullOrWhiteSpace(LinkedTextDisplay)
+                                ? $"[{LinkedTextHandle}]"
+                                : $"[{LinkedTextHandle}] '{LinkedTextDisplay}'";
+                            afterSnapshot.Description = $"已人工关联文字标注 {textPreview}";
+                            afterSnapshot.Remark = $"已人工关联文字标注 {textPreview}（已修复）";
+                            afterSnapshot.RelatedObjectIds = new List<ObjectId> { _targetTextId };
+                            afterSnapshot.PeerReferenceObjectIds = new List<ObjectId>();
+                            afterList.Add((rec.PipeId, afterSnapshot));
+                        }
+                    }
+
+                    tr.Commit();
+                }
+
+                _onBatchStateRestoredOrChanged?.Invoke(afterList, false);
+            }
+            finally
+            {
+                if (prevWorkingDb != null)
+                {
+                    try { HostApplicationServices.WorkingDatabase = prevWorkingDb; } catch { }
+                }
+                docLock?.Dispose();
+            }
+        }
+
+        public void Undo()
+        {
+            Database db = ResolveTargetDatabase();
+            if (db == null)
+                return;
+
+            Document doc = FindMatchingOpenDocument(db);
+            DocumentLock docLock = doc != null ? doc.LockDocument() : null;
+            Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
+            var beforeList = new List<(ObjectId PipeId, CheckIssueItem Snapshot)>(_records.Count);
+
+            try
+            {
+                HostApplicationServices.WorkingDatabase = db;
+                var session = DocumentSessionManager.GetOrCreateSession(db);
+                var datasetCtx = session?.DatasetContext;
+
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    PipeSpatialMatcher.EnsureRegAppRegistered(db, tr);
+
+                    foreach (PipeLinkRecord rec in _records)
+                    {
+                        if (rec.PipeId.IsValid && !rec.PipeId.IsErased)
+                        {
+                            Entity pipeEnt = tr.GetObject(rec.PipeId, OpenMode.ForWrite, false) as Entity;
+                            if (pipeEnt != null)
+                            {
+                                if (string.IsNullOrWhiteSpace(rec.PreviousPipeXDataHandle))
+                                    PipeSpatialMatcher.ClearLinkedHandleFromXData(pipeEnt);
+                                else
+                                    PipeSpatialMatcher.WriteLinkedHandleToXData(pipeEnt, rec.PreviousPipeXDataHandle);
+                            }
+                        }
+
+                        if (datasetCtx != null && datasetCtx.PlanPipesById.TryGetValue(rec.PipeId, out var info) && info != null)
+                        {
+                            info.TextDiameter = rec.PrevTextDiameter;
+                            info.TextSlope = rec.PrevTextSlope;
+                            info.TextLength = rec.PrevTextLength;
+                            info.RawLabelText = rec.PrevRawLabelText ?? string.Empty;
+                            info.MatchedTextHandle = rec.PrevMatchedTextHandle ?? string.Empty;
+                            info.SyncToPolylineAttributes();
+                        }
+
+                        beforeList.Add((rec.PipeId, rec.BeforeSnapshot?.CloneSnapshot()));
+                    }
+
+                    tr.Commit();
+                }
+
+                _onBatchStateRestoredOrChanged?.Invoke(beforeList, true);
+            }
+            finally
+            {
+                if (prevWorkingDb != null)
+                {
+                    try { HostApplicationServices.WorkingDatabase = prevWorkingDb; } catch { }
+                }
+                docLock?.Dispose();
+            }
+        }
+
+        private Database ResolveTargetDatabase()
+        {
+            if (_targetDatabase != null)
+                return _targetDatabase;
+            if (!_targetTextId.IsNull && _targetTextId.Database != null)
+                return _targetTextId.Database;
+            foreach (var rec in _records)
+            {
+                if (!rec.PipeId.IsNull && rec.PipeId.Database != null)
+                    return rec.PipeId.Database;
+            }
+            try { return AcadApp.DocumentManager?.MdiActiveDocument?.Database; } catch { return null; }
+        }
+
+        private static Document FindMatchingOpenDocument(Database db)
+        {
+            if (db == null)
+                return null;
+
+            try
+            {
+                DocumentCollection docs = AcadApp.DocumentManager;
+                if (docs == null) return null;
+                foreach (Document d in docs)
+                {
+                    if (d?.Database != null && d.Database.UnmanagedObject == db.UnmanagedObject)
+                        return d;
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        private static double? TryExtractDoubleAttr(Dictionary<string, object> attrs, string key)
+        {
+            if (attrs == null || !attrs.TryGetValue(key, out object val) || val == null)
+                return null;
+            if (double.TryParse(val.ToString(), out double num) && num > 0)
+                return num;
+            return null;
+        }
+    }
 }

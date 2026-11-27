@@ -1118,7 +1118,7 @@
                   </MenuItem.Icon>
                 </MenuItem>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding ReversePipeMenuVisibility}" />
-                <!-- 专属修复区：当选中行（单行或多行）属于图属 Group 核查（MatchGroup）且存在可绑定候选属性块时动态显示 -->
+                <!-- 专属修复区：当选中行（单行或多行）属于图属 Group 核查（MatchGroup，属性块模式）且存在可绑定候选属性块时动态显示 -->
                 <MenuItem Header="{Binding BindGroupMenuHeader}"
                           Command="{Binding BindSelectedGroupCommand}"
                           Visibility="{Binding BindGroupMenuVisibility}">
@@ -1127,6 +1127,35 @@
                   </MenuItem.Icon>
                 </MenuItem>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding BindGroupMenuVisibility}" />
+                <!-- 专属修复区：规划文字标注关联（CHKATTR 规划文字模式，支持 N 条相邻管线共享同一文字标注，单候选一键直达 / 多候选右展开子菜单 / 图面拾取） -->
+                <MenuItem Header="{Binding SingleDirectTextLinkHeader}"
+                          Command="{Binding LinkSingleDirectTextCommand}"
+                          Visibility="{Binding SingleDirectTextLinkVisibility}">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.BindGroup}" Width="16" Height="16" Focusable="False"/>
+                  </MenuItem.Icon>
+                </MenuItem>
+                <MenuItem Header="关联指定文字标注"
+                          ItemsSource="{Binding TextAnnotationLinkOptions}"
+                          Visibility="{Binding SubmenuTextLinkVisibility}">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.BindGroup}" Width="16" Height="16" Focusable="False"/>
+                  </MenuItem.Icon>
+                  <MenuItem.ItemContainerStyle>
+                    <Style TargetType="MenuItem" BasedOn="{StaticResource CadMenuItemStyle}">
+                      <Setter Property="Header" Value="{Binding Header}"/>
+                      <Setter Property="Command" Value="{Binding SelectCommand}"/>
+                    </Style>
+                  </MenuItem.ItemContainerStyle>
+                </MenuItem>
+                <MenuItem Header="{Binding PickTextLinkMenuHeader}"
+                          Command="{Binding PickTextAnnotationToLinkCommand}"
+                          Visibility="{Binding PickTextLinkMenuVisibility}">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.ZoomTarget}" Width="16" Height="16" Focusable="False"/>
+                  </MenuItem.Icon>
+                </MenuItem>
+                <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding TextLinkSeparatorVisibility}" />
                 <!-- 动态维护专属操作区（MaintainPipe 上下文感知显隐，非动态维护行自动隐藏保持菜单克制清爽） -->
                 <MenuItem Header="{Binding ExecuteMaintenanceMenuHeader}"
                           Command="{Binding ExecuteSelectedMaintenanceCommand}"

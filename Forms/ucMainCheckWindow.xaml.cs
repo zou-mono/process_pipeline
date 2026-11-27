@@ -632,6 +632,8 @@ namespace process_pipeline.Forms
         public ICommand MarkIgnoredCommand { get; }
         public ICommand ReverseSelectedPipeCommand { get; }
         public ICommand BindSelectedGroupCommand { get; }
+        public ICommand LinkSingleDirectTextCommand { get; }
+        public ICommand PickTextAnnotationToLinkCommand { get; }
         public ICommand ExecuteSelectedMaintenanceCommand { get; }
         public ICommand ConfirmNoBAndNoCCommand { get; }
         public ICommand ConfirmNoPreviousBCommand { get; }
@@ -670,6 +672,8 @@ namespace process_pipeline.Forms
             MarkIgnoredCommand = new RelayCommand(_ => ChangeSelectedRowStatus(IssueReviewStatus.Ignored), _ => CanMarkStatus(IssueReviewStatus.Ignored));
             ReverseSelectedPipeCommand = new RelayCommand(_ => ReverseSelectedPipe(), _ => CanReverseSelectedPipe());
             BindSelectedGroupCommand = new RelayCommand(_ => BindSelectedPipeGroups(), _ => CanBindSelectedGroup());
+            LinkSingleDirectTextCommand = new RelayCommand(_ => ExecuteLinkSingleDirectText(), _ => GetSingleRowTextAnnotationCandidates().Count == 1);
+            PickTextAnnotationToLinkCommand = new RelayCommand(_ => ExecutePickTextAnnotationToLink(), _ => GetLinkablePlanningTextPipeRows().Count > 0);
             ExecuteSelectedMaintenanceCommand = new RelayCommand(_ => ExecuteSelectedMaintenanceCases(), _ => GetExecutableMaintenanceRows().Count > 0);
             ConfirmNoBAndNoCCommand = new RelayCommand(_ => ConfirmMaintenanceNoPeer(confirmNoB: true, confirmNoC: true), _ => CanConfirmNoBAndNoC());
             ConfirmNoPreviousBCommand = new RelayCommand(_ => ConfirmMaintenanceNoPeer(confirmNoB: true, confirmNoC: false), _ => CanConfirmNoPreviousB());
@@ -2610,6 +2614,7 @@ namespace process_pipeline.Forms
             _cachedBindableGroupTargetRows = targets
                 .Where(r => r?.SourceIssue != null &&
                             string.Equals(r.SourceIssue.RuleId, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                            !(r.SourceIssue.RulePayload is PipeAttachmentMatchItem pmText && pmText.IsPlanningTextMode) &&
                             !IsOrphanAttachmentRow(r) &&
                             !IsUnmatchedPipeRow(r) &&
                             (r.SourceIssue.Description == null || !r.SourceIssue.Description.Contains("管径冲突")) &&
@@ -2760,6 +2765,345 @@ namespace process_pipeline.Forms
             {
                 StatusText = $"已批量绑定 {batchItems.Count} 组管线 Group 与 XData，并归档至【已修复】";
             }
+        }
+
+        // ============================================================
+        // 规划文字标注单向共享关联（N 条管线可共享同一指示性文字标注，右键一键关联 / 多候选右展开子菜单 / 图面拾取）
+        // ============================================================
+
+        public sealed class TextAnnotationMenuOptionVm
+        {
+            public string Header { get; }
+            public ObjectId AttachmentId { get; }
+            public string Handle { get; }
+            public ICommand SelectCommand { get; }
+
+            public TextAnnotationMenuOptionVm(string header, ObjectId attachmentId, string handle, Action execute)
+            {
+                Header = header;
+                AttachmentId = attachmentId;
+                Handle = handle;
+                SelectCommand = new RelayCommand(_ => execute?.Invoke());
+            }
+        }
+
+        private readonly ObservableCollection<TextAnnotationMenuOptionVm> _textAnnotationLinkOptions =
+            new ObservableCollection<TextAnnotationMenuOptionVm>();
+        public ObservableCollection<TextAnnotationMenuOptionVm> TextAnnotationLinkOptions => _textAnnotationLinkOptions;
+
+        /// <summary>
+        /// 获取当前右键目标行中适用于“规划文字标注关联”的管线行（仅限 CHKATTR 规划文字模式、非孤立文字行、未归档为已修复）。
+        /// </summary>
+        public IReadOnlyList<PipeRowVm> GetLinkablePlanningTextPipeRows()
+        {
+            return GetActionTargetRows()
+                .Where(r => r?.SourceIssue != null &&
+                            string.Equals(r.SourceIssue.RuleId, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                            r.SourceIssue.Status != IssueReviewStatus.Resolved &&
+                            !IsOrphanAttachmentRow(r) &&
+                            !r.TargetObjectId.IsNull &&
+                            IsPlanningTextIssueRow(r))
+                .ToList();
+        }
+
+        private static bool IsPlanningTextIssueRow(PipeRowVm row)
+        {
+            if (row?.SourceIssue == null)
+                return false;
+
+            if (row.SourceIssue.RulePayload is PipeAttachmentMatchItem pm)
+                return pm.IsPlanningTextMode;
+
+            return false;
+        }
+
+        /// <summary>
+        /// 获取单选规划管线行对应的全部有效候选文字标注列表（按距离排序、去重）。
+        /// </summary>
+        public IReadOnlyList<TextAnnotationCandidate> GetSingleRowTextAnnotationCandidates()
+        {
+            var rows = GetLinkablePlanningTextPipeRows();
+            if (rows.Count != 1)
+                return Array.Empty<TextAnnotationCandidate>();
+
+            PipeRowVm row = rows[0];
+            var result = new List<TextAnnotationCandidate>();
+            var seen = new HashSet<ObjectId>();
+
+            if (row.SourceIssue?.RulePayload is PipeAttachmentMatchItem pm)
+            {
+                if (pm.CandidateTextAnnotations != null)
+                {
+                    foreach (var cand in pm.CandidateTextAnnotations)
+                    {
+                        if (cand != null &&
+                            !cand.AttachmentId.IsNull &&
+                            cand.AttachmentId.IsValid &&
+                            !cand.AttachmentId.IsErased &&
+                            seen.Add(cand.AttachmentId))
+                        {
+                            result.Add(cand);
+                        }
+                    }
+                }
+
+                if (result.Count == 0 &&
+                    pm.MatchedAttachment != null &&
+                    !pm.MatchedAttachment.AttachmentId.IsNull &&
+                    pm.MatchedAttachment.AttachmentId.IsValid &&
+                    !pm.MatchedAttachment.AttachmentId.IsErased &&
+                    seen.Add(pm.MatchedAttachment.AttachmentId))
+                {
+                    result.Add(new TextAnnotationCandidate
+                    {
+                        AttachmentId = pm.MatchedAttachment.AttachmentId,
+                        Handle = pm.MatchedAttachment.Handle ?? pm.MatchedAttachment.AttachmentId.Handle.ToString(),
+                        LabelText = pm.MatchedAttachment.BlockNameOrText ?? string.Empty,
+                        DistanceToCurve = pm.DistanceToCurve < double.MaxValue ? pm.DistanceToCurve : 0.0
+                    });
+                }
+            }
+
+            return result;
+        }
+
+        public System.Windows.Visibility SingleDirectTextLinkVisibility =>
+            GetSingleRowTextAnnotationCandidates().Count == 1
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        public string SingleDirectTextLinkHeader
+        {
+            get
+            {
+                var cands = GetSingleRowTextAnnotationCandidates();
+                if (cands.Count != 1)
+                    return "关联文字标注";
+                return $"关联标注：{FormatTextCandidateSummary(cands[0], includeDistance: false)}";
+            }
+        }
+
+        public System.Windows.Visibility SubmenuTextLinkVisibility =>
+            GetSingleRowTextAnnotationCandidates().Count >= 2
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        public System.Windows.Visibility PickTextLinkMenuVisibility =>
+            GetLinkablePlanningTextPipeRows().Count > 0
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        public string PickTextLinkMenuHeader
+        {
+            get
+            {
+                var rows = GetLinkablePlanningTextPipeRows();
+                if (rows.Count > 1)
+                    return $"图面拾取标注批量关联 (共 {rows.Count} 条)...";
+                return GetSingleRowTextAnnotationCandidates().Count > 0
+                    ? "图面拾取其他标注关联..."
+                    : "图面拾取标注关联...";
+            }
+        }
+
+        public System.Windows.Visibility TextLinkSeparatorVisibility =>
+            GetLinkablePlanningTextPipeRows().Count > 0
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        private static string FormatTextCandidateSummary(TextAnnotationCandidate cand, bool includeDistance)
+        {
+            if (cand == null)
+                return string.Empty;
+
+            string textPart = string.IsNullOrWhiteSpace(cand.LabelText)
+                ? string.Empty
+                : $" '{cand.LabelText.Trim()}'";
+            string distPart = includeDistance && cand.DistanceToCurve > 0 && cand.DistanceToCurve < 1e6
+                ? $" (距{cand.DistanceToCurve:F1}m)"
+                : string.Empty;
+            string irregPart = cand.IsIrregular ? " [不规范]" : string.Empty;
+            return $"[{cand.Handle}]{textPart}{distPart}{irregPart}";
+        }
+
+        private void RefreshTextAnnotationLinkMenuState()
+        {
+            _textAnnotationLinkOptions.Clear();
+            var cands = GetSingleRowTextAnnotationCandidates();
+            if (cands.Count >= 2)
+            {
+                foreach (TextAnnotationCandidate cand in cands)
+                {
+                    ObjectId targetAttId = cand.AttachmentId;
+                    string label = FormatTextCandidateSummary(cand, includeDistance: true);
+                    _textAnnotationLinkOptions.Add(new TextAnnotationMenuOptionVm(
+                        label,
+                        targetAttId,
+                        cand.Handle,
+                        () => LinkSelectedPipesToTextAnnotation(targetAttId)));
+                }
+            }
+
+            OnPropertyChanged(nameof(SingleDirectTextLinkVisibility));
+            OnPropertyChanged(nameof(SingleDirectTextLinkHeader));
+            OnPropertyChanged(nameof(SubmenuTextLinkVisibility));
+            OnPropertyChanged(nameof(PickTextLinkMenuVisibility));
+            OnPropertyChanged(nameof(PickTextLinkMenuHeader));
+            OnPropertyChanged(nameof(TextLinkSeparatorVisibility));
+        }
+
+        private void ExecuteLinkSingleDirectText()
+        {
+            var cands = GetSingleRowTextAnnotationCandidates();
+            if (cands.Count != 1)
+                return;
+
+            LinkSelectedPipesToTextAnnotation(cands[0].AttachmentId);
+        }
+
+        private void ExecutePickTextAnnotationToLink()
+        {
+            var rows = GetLinkablePlanningTextPipeRows();
+            if (rows.Count == 0 || ConfigManager.IsHeadlessOrSuppressedUi)
+                return;
+
+            var doc = AcadApp.DocumentManager?.MdiActiveDocument;
+            if (doc?.Editor == null)
+                return;
+
+            ClearCadSelection();
+
+            try
+            {
+                try { AcadApp.MainWindow?.Focus(); } catch { }
+                string prompt = rows.Count == 1
+                    ? $"\n请选择要关联至管线 [{rows[0].Id}] 的规划文字标注: "
+                    : $"\n请选择要批量关联至所选 {rows.Count} 条管线的共享文字标注: ";
+
+                var peo = new Autodesk.AutoCAD.EditorInput.PromptEntityOptions(prompt);
+                peo.SetRejectMessage("\n请选择有效的规划文字标注（单行文字 DBText 或多行文字 MText）。");
+                peo.AddAllowedClass(typeof(DBText), exactMatch: false);
+                peo.AddAllowedClass(typeof(MText), exactMatch: false);
+                peo.AllowNone = false;
+
+                var res = doc.Editor.GetEntity(peo);
+                if (res.Status != Autodesk.AutoCAD.EditorInput.PromptStatus.OK || res.ObjectId.IsNull)
+                {
+                    StatusText = "已取消图面拾取文字标注";
+                    return;
+                }
+
+                LinkSelectedPipesToTextAnnotation(res.ObjectId, doc.Database);
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"图面拾取文字标注失败：{ex.Message}";
+            }
+        }
+
+        /// <summary>
+        /// 将当前选中规划管线（单条或多条）通过管线侧单向 XData 关联至指定共享文字标注（不建 Group、不抢占相邻管线、支持 Ctrl+Z 撤销）。
+        /// </summary>
+        public void LinkSelectedPipesToTextAnnotation(ObjectId targetTextId, Autodesk.AutoCAD.DatabaseServices.Database explicitDb = null)
+        {
+            if (targetTextId.IsNull || !targetTextId.IsValid || targetTextId.IsErased)
+            {
+                StatusText = "所选文字标注已失效或被删除，无法关联";
+                return;
+            }
+
+            var targetRows = GetLinkablePlanningTextPipeRows();
+            if (targetRows.Count == 0)
+                return;
+
+            var rowsByPipeId = new Dictionary<ObjectId, List<(PipeRowVm Row, CheckIssueItem BeforeSnapshot)>>(targetRows.Count);
+            var batchItems = new List<(ObjectId PipeId, CheckIssueItem BeforeSnapshot)>(targetRows.Count);
+            var seenPipes = new HashSet<ObjectId>();
+
+            foreach (PipeRowVm row in targetRows)
+            {
+                ObjectId pipeId = row.TargetObjectId;
+                if (pipeId.IsNull || !pipeId.IsValid || pipeId.IsErased || pipeId == targetTextId)
+                    continue;
+
+                CheckIssueItem snapshot = row.SourceIssue.CloneSnapshot();
+                if (!rowsByPipeId.TryGetValue(pipeId, out var rowList))
+                {
+                    rowList = new List<(PipeRowVm, CheckIssueItem)>();
+                    rowsByPipeId[pipeId] = rowList;
+                }
+                rowList.Add((row, snapshot));
+
+                if (seenPipes.Add(pipeId))
+                {
+                    batchItems.Add((pipeId, snapshot));
+                }
+            }
+
+            if (batchItems.Count == 0)
+                return;
+
+            Autodesk.AutoCAD.DatabaseServices.Database targetDb = explicitDb
+                ?? _activeDatabase
+                ?? targetTextId.Database
+                ?? batchItems[0].PipeId.Database
+                ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+
+            ClearCadSelection();
+
+            var op = new LinkPipeTextAnnotationOperation(
+                batchItems,
+                targetTextId,
+                (restoredList, isUndo) =>
+                {
+                    if (restoredList != null && restoredList.Count > 0)
+                    {
+                        var affectedIds = new List<ObjectId>(restoredList.Count + 1) { targetTextId };
+                        var session = targetDb != null ? DocumentSessionManager.GetOrCreateSession(targetDb) : DocumentSessionManager.GetActiveSession();
+
+                        foreach (var item in restoredList)
+                        {
+                            affectedIds.Add(item.PipeId);
+                            if (rowsByPipeId.TryGetValue(item.PipeId, out var matchedRows))
+                            {
+                                foreach (var pair in matchedRows)
+                                {
+                                    CheckIssueItem targetSnap = isUndo
+                                        ? pair.BeforeSnapshot?.CloneSnapshot()
+                                        : item.Snapshot?.CloneSnapshot();
+                                    if (targetSnap != null)
+                                    {
+                                        ApplyIssueSnapshotToRow(pair.Row, targetSnap, refreshTreeAndFilter: false);
+                                        if (session != null && !string.IsNullOrWhiteSpace(targetSnap.IssueId))
+                                        {
+                                            session.IssuesById[targetSnap.IssueId] = targetSnap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        PaletteRefreshManager.SuppressIds(affectedIds);
+                        GraphicManager.ClearAuxiliaryGraphics();
+                        UpdateTreeCounts();
+                        RefreshFilter();
+                    }
+                },
+                targetDatabase: targetDb);
+
+            HybridUndoRedoManager undoMgr = targetDb != null
+                ? DocumentSessionManager.GetOrCreateSession(targetDb).UndoRedoManager
+                : ActiveUndoRedoManager;
+            undoMgr.ExecuteOperation(op);
+            NotifyUndoRedoStateChanged();
+
+            string textDesc = string.IsNullOrWhiteSpace(op.LinkedTextDisplay)
+                ? $"[{op.LinkedTextHandle}]"
+                : $"[{op.LinkedTextHandle}] '{op.LinkedTextDisplay}'";
+
+            StatusText = batchItems.Count == 1
+                ? $"已关联管线 [{targetRows[0].Id}] 至共享文字标注 {textDesc}，并归档至【已修复】"
+                : $"已批量关联 {batchItems.Count} 条管线至共享文字标注 {textDesc}，并归档至【已修复】";
         }
 
         /// <summary>
@@ -3008,6 +3352,7 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(ReversePipeMenuHeader));
             OnPropertyChanged(nameof(BindGroupMenuVisibility));
             OnPropertyChanged(nameof(BindGroupMenuHeader));
+            RefreshTextAnnotationLinkMenuState();
             OnPropertyChanged(nameof(ExecuteMaintenanceMenuVisibility));
             OnPropertyChanged(nameof(ExecuteMaintenanceMenuHeader));
             OnPropertyChanged(nameof(ConfirmNoBAndNoCMenuVisibility));
@@ -3034,6 +3379,8 @@ namespace process_pipeline.Forms
             (MarkModifiedCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (ReverseSelectedPipeCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (BindSelectedGroupCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (LinkSingleDirectTextCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (PickTextAnnotationToLinkCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (ExecuteSelectedMaintenanceCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (ConfirmNoBAndNoCCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (ConfirmNoPreviousBCommand as RelayCommand)?.RaiseCanExecuteChanged();

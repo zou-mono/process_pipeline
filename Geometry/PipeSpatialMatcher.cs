@@ -92,12 +92,28 @@ namespace process_pipeline.Geometry
     }
 
     /// <summary>
+    /// 规划文字标注候选摘要（供右键菜单一键关联或右展开多候选子菜单展示）。
+    /// </summary>
+    public class TextAnnotationCandidate
+    {
+        public ObjectId AttachmentId { get; set; } = ObjectId.Null;
+        public string Handle { get; set; } = string.Empty;
+        public string LabelText { get; set; } = string.Empty;
+        public double DistanceToCurve { get; set; }
+        public double? ParsedDiameter { get; set; }
+        public bool IsIrregular { get; set; }
+        public string IrregularReason { get; set; } = string.Empty;
+        public string OwnerPipeHandle { get; set; } = string.Empty;
+    }
+
+    /// <summary>
     /// 单条管线与附属要素的配对明细结果。
     /// </summary>
     public class PipeAttachmentMatchItem
     {
         public SpatialMatchStatus Status { get; set; }
         public SpatialMatchChannel Channel { get; set; }
+        public bool IsPlanningTextMode { get; set; }
         public SpatialPipeTarget Pipe { get; set; }
         public SpatialAttachmentItem MatchedAttachment { get; set; }
         public ObjectId GroupId { get; set; } = ObjectId.Null;
@@ -110,6 +126,7 @@ namespace process_pipeline.Geometry
         public string Description { get; set; } = string.Empty;
         public List<MatchItem> PossibleMatches { get; set; } = new List<MatchItem>();
         public List<ObjectId> PeerReferenceObjectIds { get; set; } = new List<ObjectId>();
+        public List<TextAnnotationCandidate> CandidateTextAnnotations { get; set; } = new List<TextAnnotationCandidate>();
     }
 
     /// <summary>
@@ -180,6 +197,11 @@ namespace process_pipeline.Geometry
         /// 平行角度容差（度，0~90，默认 30 度）。
         /// </summary>
         public double ParallelAngleToleranceDegrees { get; set; } = 30.0;
+
+        /// <summary>
+        /// 是否处于规划文字标注配对模式（默认 false：属性块模式严格 1:1；true：规划文字允许 N:1 共享关联并收集候选文字列表）。
+        /// </summary>
+        public bool IsTextAnnotationMode { get; set; } = false;
 
         /// <summary>
         /// 在规划图文字标注模式下，当同一根管线沿线匹配到多个文字标注且所有标注管径一致、格式规范时，
@@ -630,6 +652,7 @@ namespace process_pipeline.Geometry
                 LengthMatchTolerance = baseOpts.LengthMatchTolerance,
                 CheckParallelAngle = true,
                 ParallelAngleToleranceDegrees = baseOpts.ParallelAngleToleranceDegrees > 0 ? baseOpts.ParallelAngleToleranceDegrees : 35.0,
+                IsTextAnnotationMode = true,
                 ConsolidateSameDiameterMultiLabels = true,
                 UseExistingCadGroups = baseOpts.UseExistingCadGroups,
                 UseXDataLinks = baseOpts.UseXDataLinks,
@@ -654,6 +677,9 @@ namespace process_pipeline.Geometry
             var summary = new PipeSpatialMatchSummary();
             var matchedPipeIds = new HashSet<ObjectId>();
             var matchedAttachmentIds = new HashSet<ObjectId>();
+            // 规划文字标注属于人工指示性标注，允许 N 条相邻管线通过管线侧 XData(PIPE_CHECK_LINK) 共享引用同一文字标注：
+            // 被共享引用的文字标注不从空间候选池中锁死（避免抢走相邻管线的既有自动配对），且只要被引用过即不再报为孤立标注。
+            var sharedXDataReferencedAttachmentIds = new HashSet<ObjectId>();
 
             using (Transaction tr = db.TransactionManager.StartOpenCloseTransaction())
             {
@@ -884,10 +910,10 @@ namespace process_pipeline.Geometry
                             }
                         }
 
-                        if (linkedAtt != null && !matchedAttachmentIds.Contains(linkedAtt.AttachmentId))
+                        if (linkedAtt != null)
                         {
                             matchedPipeIds.Add(pipe.PipeId);
-                            matchedAttachmentIds.Add(linkedAtt.AttachmentId);
+                            sharedXDataReferencedAttachmentIds.Add(linkedAtt.AttachmentId);
                             summary.XDataMatchedCount++;
 
                             double distCurve = ComputePointToLineStringDistance(linkedAtt.Position, pipe.Geometry, out Point3d closestPt, out double segAng);
@@ -900,6 +926,7 @@ namespace process_pipeline.Geometry
                             {
                                 Status = SpatialMatchStatus.UniqueMatch,
                                 Channel = SpatialMatchChannel.XDataLink,
+                                IsPlanningTextMode = true,
                                 Pipe = pipe,
                                 MatchedAttachment = linkedAtt,
                                 DistanceToCurve = distCurve,
@@ -910,7 +937,7 @@ namespace process_pipeline.Geometry
                                 {
                                     new MatchItem(linkedAtt.AttachmentId, linkedAtt.Position, distCurve, closestPt, linkedAtt.RotationDegrees ?? 0.0, angDiff ?? 0.0, true)
                                 },
-                                Description = $"通过 XData ({XDataRegAppName}) 恢复文字配对 [{linkedAtt.Handle}] '{linkedAtt.BlockNameOrText}'"
+                                Description = $"已通过人工关联（XData）共享文字标注 [{linkedAtt.Handle}] '{linkedAtt.BlockNameOrText}'"
                             };
 
                             RegisterUniqueMatch(summary, matchItem);
@@ -986,7 +1013,30 @@ namespace process_pipeline.Geometry
                 MatchRemainingBySpatialProximity(remainingPipes, remainingAttachments, textMatchOpts, summary, progress);
             }
 
+            // 已被至少一条管线通过共享 XData 引用的文字标注，绝不误报为“孤立/超距标注”
+            if (sharedXDataReferencedAttachmentIds.Count > 0 && summary.OrphanAttachments.Count > 0)
+            {
+                summary.OrphanAttachments.RemoveAll(o =>
+                    o?.MatchedAttachment != null &&
+                    sharedXDataReferencedAttachmentIds.Contains(o.MatchedAttachment.AttachmentId));
+            }
+
+            // 统一标记规划文字模式标识，便于右键菜单精准区分规划文字关联与标准化 ws 块 1:1 编组绑定
+            MarkPlanningTextModeFlag(summary);
+
             return summary;
+        }
+
+        private static void MarkPlanningTextModeFlag(PipeSpatialMatchSummary summary)
+        {
+            if (summary == null)
+                return;
+
+            foreach (var item in summary.UniqueMatches) if (item != null) item.IsPlanningTextMode = true;
+            foreach (var item in summary.ConflictMatches) if (item != null) item.IsPlanningTextMode = true;
+            foreach (var item in summary.InvalidGroups) if (item != null) item.IsPlanningTextMode = true;
+            foreach (var item in summary.UnmatchedPipes) if (item != null) item.IsPlanningTextMode = true;
+            foreach (var item in summary.OrphanAttachments) if (item != null) item.IsPlanningTextMode = true;
         }
 
         /// <summary>
@@ -1512,6 +1562,7 @@ namespace process_pipeline.Geometry
                     {
                         Status = needsManualPendingReview ? SpatialMatchStatus.OneToManyConflict : SpatialMatchStatus.UniqueMatch,
                         Channel = best.Channel,
+                        IsPlanningTextMode = options.IsTextAnnotationMode,
                         Pipe = pipe,
                         MatchedAttachment = best.Attachment,
                         DistanceToCurve = best.DistanceToCurve,
@@ -1520,7 +1571,10 @@ namespace process_pipeline.Geometry
                         AngleDifferenceDegrees = best.AngleDiff,
                         ClosestPointOnPipe = best.ClosestPointOnPipe,
                         PossibleMatches = possibleMatches,
-                        Description = description
+                        Description = description,
+                        CandidateTextAnnotations = options.IsTextAnnotationMode
+                            ? BuildTextAnnotationCandidates(displayCands, assignedPipes)
+                            : new List<TextAnnotationCandidate>()
                     };
 
                     if (needsManualPendingReview)
@@ -1543,7 +1597,8 @@ namespace process_pipeline.Geometry
                     // 未分配到专属 1:1 标注的管线：区分“多段共标（邻近平行标注已被相邻管段占用）”与“搜索半径内无标注”
                     if (candidatesByPipe.TryGetValue(pipe.Handle, out var sharedCands) && sharedCands.Count > 0)
                     {
-                        CandidatePair nearestShared = sharedCands.OrderBy(c => c.Score).First();
+                        var orderedShared = sharedCands.OrderBy(c => c.Score).ToList();
+                        CandidatePair nearestShared = orderedShared[0];
                         CandidatePair ownerPair = assignedPipes.Values
                             .FirstOrDefault(p => string.Equals(p.Attachment.Handle, nearestShared.Attachment.Handle, StringComparison.OrdinalIgnoreCase));
                         string ownerPipeHandle = ownerPair?.Pipe?.Handle ?? "-";
@@ -1558,6 +1613,7 @@ namespace process_pipeline.Geometry
                         {
                             Status = SpatialMatchStatus.NoMatchPipe,
                             Channel = SpatialMatchChannel.None,
+                            IsPlanningTextMode = options.IsTextAnnotationMode,
                             Pipe = pipe,
                             MatchedAttachment = nearestShared.Attachment,
                             DistanceToCurve = nearestShared.DistanceToCurve,
@@ -1576,6 +1632,9 @@ namespace process_pipeline.Geometry
                                     true)
                             },
                             PeerReferenceObjectIds = sharedPeerIds,
+                            CandidateTextAnnotations = options.IsTextAnnotationMode
+                                ? BuildTextAnnotationCandidates(orderedShared, assignedPipes)
+                                : new List<TextAnnotationCandidate>(),
                             Description = $"多段共标待核查：管线 [{pipe.Handle}] (图层: {pipe.LayerName}, L={pipe.Length:F1}m) 邻近标注 [{nearestShared.Attachment.Handle}] '{nearestShared.Attachment.BlockNameOrText}'（距曲线={nearestShared.DistanceToCurve:F2}m）已被相邻管线 [{ownerPipeHandle}] 占用"
                         };
                         summary.UnmatchedPipes.Add(sharedMatchItem);
@@ -1838,6 +1897,66 @@ namespace process_pipeline.Geometry
             }
 
             return true;
+        }
+
+        private static List<TextAnnotationCandidate> BuildTextAnnotationCandidates(
+            IEnumerable<CandidatePair> candidates,
+            Dictionary<string, CandidatePair> assignedPipes)
+        {
+            var result = new List<TextAnnotationCandidate>();
+            if (candidates == null)
+                return result;
+
+            var seen = new HashSet<ObjectId>();
+            foreach (CandidatePair cand in candidates.OrderBy(c => c.DistanceToCurve).ThenBy(c => c.Score))
+            {
+                if (cand?.Attachment == null || cand.Attachment.AttachmentId.IsNull || !seen.Add(cand.Attachment.AttachmentId))
+                    continue;
+
+                double? parsedDiam = null;
+                if (cand.Attachment.Attributes != null &&
+                    cand.Attachment.Attributes.TryGetValue("WIDTH", out object wObj) &&
+                    wObj != null &&
+                    double.TryParse(wObj.ToString(), out double wVal) &&
+                    wVal > 0)
+                {
+                    parsedDiam = wVal;
+                }
+
+                string irregReason = string.Empty;
+                if (cand.Attachment.Attributes != null &&
+                    cand.Attachment.Attributes.TryGetValue("IRREGULAR_LABEL", out object irObj) &&
+                    irObj != null)
+                {
+                    irregReason = irObj.ToString().Trim();
+                }
+
+                string ownerPipe = string.Empty;
+                if (assignedPipes != null)
+                {
+                    var ownerPair = assignedPipes.Values.FirstOrDefault(p =>
+                        p?.Attachment != null &&
+                        string.Equals(p.Attachment.Handle, cand.Attachment.Handle, StringComparison.OrdinalIgnoreCase));
+                    if (ownerPair?.Pipe != null && !string.Equals(ownerPair.Pipe.Handle, cand.Pipe?.Handle, StringComparison.OrdinalIgnoreCase))
+                    {
+                        ownerPipe = ownerPair.Pipe.Handle ?? string.Empty;
+                    }
+                }
+
+                result.Add(new TextAnnotationCandidate
+                {
+                    AttachmentId = cand.Attachment.AttachmentId,
+                    Handle = cand.Attachment.Handle ?? string.Empty,
+                    LabelText = cand.Attachment.BlockNameOrText ?? string.Empty,
+                    DistanceToCurve = cand.DistanceToCurve,
+                    ParsedDiameter = parsedDiam,
+                    IsIrregular = !string.IsNullOrWhiteSpace(irregReason),
+                    IrregularReason = irregReason,
+                    OwnerPipeHandle = ownerPipe
+                });
+            }
+
+            return result;
         }
 
         private static void MergeSupplementalTextAttributes(

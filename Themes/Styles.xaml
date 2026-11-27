@@ -709,10 +709,48 @@
                            Margin="8,0,4,0"
                            VerticalAlignment="Center"
                            Foreground="{DynamicResource Brush.Palette.TextInactive}"/>
+                <!-- 右向展开箭头（仅在 Role=SubmenuHeader 有子菜单项时显示） -->
+                <Path x:Name="SubmenuArrow"
+                      Grid.Column="3"
+                      Data="M 0,0 L 4,3.5 L 0,7 Z"
+                      Fill="{DynamicResource Brush.DataGrid.Text.Foreground}"
+                      HorizontalAlignment="Center"
+                      VerticalAlignment="Center"
+                      Visibility="Collapsed"/>
               </Grid>
             </Border>
+            <!-- 原生 AutoCAD 2019 风格右展开二级子菜单 Popup -->
+            <Popup x:Name="PART_Popup"
+                   AllowsTransparency="True"
+                   Placement="Right"
+                   HorizontalOffset="-2"
+                   VerticalOffset="-3"
+                   IsOpen="{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}}"
+                   Focusable="False"
+                   PopupAnimation="None">
+              <Border Background="{DynamicResource Brush.ContextMenu.Background}"
+                      BorderBrush="{DynamicResource Brush.ContextMenu.Border}"
+                      BorderThickness="1"
+                      Padding="2"
+                      SnapsToDevicePixels="True"
+                      UseLayoutRounding="True">
+                <Grid>
+                  <Border HorizontalAlignment="Left"
+                          Width="26"
+                          Background="{DynamicResource Brush.ContextMenu.IconColumnBackground}"
+                          BorderBrush="{DynamicResource Brush.ContextMenu.Separator}"
+                          BorderThickness="0,0,1,0"
+                          SnapsToDevicePixels="True"/>
+                  <StackPanel IsItemsHost="True"
+                              KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                </Grid>
+              </Border>
+            </Popup>
           </Grid>
           <ControlTemplate.Triggers>
+            <Trigger Property="Role" Value="SubmenuHeader">
+              <Setter TargetName="SubmenuArrow" Property="Visibility" Value="Visible"/>
+            </Trigger>
             <Trigger Property="IsHighlighted" Value="True">
               <Setter TargetName="ItemFill" Property="Background" Value="{DynamicResource Brush.ToolBar.Button.HoverBackground}"/>
               <Setter TargetName="ItemBorder" Property="BorderBrush" Value="{DynamicResource Brush.ToolBar.Button.HoverBorder}"/>

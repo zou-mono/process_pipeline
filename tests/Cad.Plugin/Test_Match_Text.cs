@@ -639,6 +639,161 @@ namespace Cad.Plugin
 
                 // 恢复初始未绑定状态
                 undoRedoMgr.Undo();
+
+                // =========================================================================
+                // 5. 规划文字 N:1 共享关联（右键一键关联 / 多候选右展开子菜单 / 不抢占相邻管线 / Undo & Redo）
+                // =========================================================================
+                Logger.Info("--- 阶段五：验证规划文字 N:1 共享关联（105/162/102 共标一键关联 + 265 多候选子菜单 + Undo/Redo） ---");
+                var shareSession = DocumentSessionManager.GetOrCreateSession(planDb);
+                shareSession.ClearAll();
+
+                var shareMgSvc = new MatchGroupService(planDb, null);
+                var shareIssuesMap = shareMgSvc.CheckAll();
+                var shareVm = new process_pipeline.Forms.MainCheckWindowViewModel();
+                shareVm.UpdateFromIssueItems(shareIssuesMap.Values, isIncremental: false);
+
+                var row105 = shareVm.Rows.FirstOrDefault(r => string.Equals(r.Id, "105", StringComparison.OrdinalIgnoreCase));
+                bool row105MenuOk = false;
+                bool shareLinkAndRecheckOk = false;
+                bool shareUndoRedoOk = false;
+
+                if (row105 != null)
+                {
+                    shareVm.SetSelectedRows(new[] { row105 }, syncCadSelection: false);
+                    var cands105 = shareVm.GetSingleRowTextAnnotationCandidates();
+                    row105MenuOk =
+                        !shareVm.CanBindSelectedGroup() &&
+                        shareVm.BindGroupMenuVisibility == System.Windows.Visibility.Collapsed &&
+                        cands105.Count == 1 &&
+                        string.Equals(cands105[0].Handle, "162", StringComparison.OrdinalIgnoreCase) &&
+                        shareVm.SingleDirectTextLinkVisibility == System.Windows.Visibility.Visible &&
+                        shareVm.SingleDirectTextLinkHeader.Contains("[162]") &&
+                        shareVm.SingleDirectTextLinkHeader.Contains("d800-i2.3-L350") &&
+                        shareVm.SubmenuTextLinkVisibility == System.Windows.Visibility.Collapsed &&
+                        shareVm.PickTextLinkMenuVisibility == System.Windows.Visibility.Visible;
+
+                    if (cands105.Count == 1)
+                    {
+                        ObjectId oid162 = cands105[0].AttachmentId;
+                        shareVm.LinkSelectedPipesToTextAnnotation(oid162, planDb);
+
+                        string xdata105After = string.Empty;
+                        string xdata162After = string.Empty;
+                        int groupCountAfter = 0;
+                        using (Transaction trChk = planDb.TransactionManager.StartOpenCloseTransaction())
+                        {
+                            var ent105 = trChk.GetObject(row105.TargetObjectId, OpenMode.ForRead);
+                            var ent162 = trChk.GetObject(oid162, OpenMode.ForRead);
+                            xdata105After = PipeSpatialMatcher.ReadLinkedHandleFromXData(ent105);
+                            xdata162After = PipeSpatialMatcher.ReadLinkedHandleFromXData(ent162);
+                            var gd = (DBDictionary)trChk.GetObject(planDb.GroupDictionaryId, OpenMode.ForRead);
+                            groupCountAfter = gd.Count;
+                        }
+
+                        // 重新全量运行 CHKATTR：验证 105 已合规通过、102 依然合规未被抢走、162 未报孤立，且两者均取得 DN800！
+                        var recheckIssues = shareMgSvc.CheckAll();
+                        bool noneOf105_102_162InIssues =
+                            !recheckIssues.Values.Any(i => string.Equals(i.TargetHandle, "105", StringComparison.OrdinalIgnoreCase)) &&
+                            !recheckIssues.Values.Any(i => string.Equals(i.TargetHandle, "102", StringComparison.OrdinalIgnoreCase)) &&
+                            !recheckIssues.Values.Any(i => string.Equals(i.TargetHandle, "162", StringComparison.OrdinalIgnoreCase));
+
+                        bool bothGotDN800 =
+                            shareSession.DatasetContext.PlanPipesByHandle.TryGetValue("105", out var p105Info) &&
+                            p105Info?.TextDiameter.HasValue == true && Math.Abs(p105Info.TextDiameter.Value - 800.0) < 0.1 &&
+                            shareSession.DatasetContext.PlanPipesByHandle.TryGetValue("102", out var p102Info) &&
+                            p102Info?.TextDiameter.HasValue == true && Math.Abs(p102Info.TextDiameter.Value - 800.0) < 0.1;
+
+                        shareLinkAndRecheckOk =
+                            row105.SourceIssue.Status == IssueReviewStatus.Resolved &&
+                            string.Equals(xdata105After, "162", StringComparison.OrdinalIgnoreCase) &&
+                            string.IsNullOrEmpty(xdata162After) &&
+                            groupCountAfter == 0 &&
+                            noneOf105_102_162InIssues &&
+                            bothGotDN800;
+
+                        // Undo & Redo 验证
+                        shareSession.UndoRedoManager.Undo();
+                        string xdata105Undo;
+                        using (Transaction trU = planDb.TransactionManager.StartOpenCloseTransaction())
+                        {
+                            xdata105Undo = PipeSpatialMatcher.ReadLinkedHandleFromXData(trU.GetObject(row105.TargetObjectId, OpenMode.ForRead));
+                        }
+                        bool undoneOk =
+                            string.IsNullOrEmpty(xdata105Undo) &&
+                            row105.SourceIssue.Status == IssueReviewStatus.Pending;
+
+                        shareSession.UndoRedoManager.Redo();
+                        string xdata105Redo;
+                        using (Transaction trR = planDb.TransactionManager.StartOpenCloseTransaction())
+                        {
+                            xdata105Redo = PipeSpatialMatcher.ReadLinkedHandleFromXData(trR.GetObject(row105.TargetObjectId, OpenMode.ForRead));
+                        }
+                        bool redoneOk =
+                            string.Equals(xdata105Redo, "162", StringComparison.OrdinalIgnoreCase) &&
+                            row105.SourceIssue.Status == IssueReviewStatus.Resolved;
+
+                        shareUndoRedoOk = undoneOk && redoneOk;
+
+                        // 恢复干净状态
+                        shareSession.UndoRedoManager.Undo();
+                    }
+                }
+
+                AssertTrue(
+                    row105MenuOk && shareLinkAndRecheckOk && shareUndoRedoOk,
+                    "[规划文字N:1共享关联] 105右键显示一键关联[162]且隐藏1:1编组菜单、关联后105与102双双合规获DN800零Group污染、Undo/Redo完整可逆");
+
+                // 验证多候选右展开子菜单（以 265 一管多标 6 标注冲突为例）
+                var row265 = shareVm.Rows.FirstOrDefault(r => string.Equals(r.Id, "265", StringComparison.OrdinalIgnoreCase));
+                bool submenu265Ok = false;
+                if (row265 != null)
+                {
+                    shareVm.SetSelectedRows(new[] { row265 }, syncCadSelection: false);
+                    bool submenuShown =
+                        shareVm.SubmenuTextLinkVisibility == System.Windows.Visibility.Visible &&
+                        shareVm.SingleDirectTextLinkVisibility == System.Windows.Visibility.Collapsed &&
+                        shareVm.TextAnnotationLinkOptions.Count == 6;
+
+                    if (submenuShown)
+                    {
+                        var firstOpt = shareVm.TextAnnotationLinkOptions[0];
+                        shareVm.LinkSelectedPipesToTextAnnotation(firstOpt.AttachmentId, planDb);
+                        bool linked265 = row265.SourceIssue.Status == IssueReviewStatus.Resolved;
+                        shareSession.UndoRedoManager.Undo();
+                        bool undone265 = row265.SourceIssue.Status == IssueReviewStatus.Pending;
+                        submenu265Ok = linked265 && undone265;
+                    }
+                }
+
+                AssertTrue(
+                    submenu265Ok,
+                    "[规划文字多候选右展开子菜单] 265(6候选标注)自动切换为右展开子菜单(6项)，选定后立即归档并支持Undo还原");
+
+                // 6. WPF XAML 实例化冒烟验证：在 STA 线程真实执行 new ucMainCheckWindow()（InitializeComponent），
+                //    杜绝任何缺失 StaticResource 键或 XAML 模板错误在编译期漏检
+                System.Exception xamlLoadEx = null;
+                bool xamlWindowInitialized = false;
+                var staThread = new System.Threading.Thread(() =>
+                {
+                    try
+                    {
+                        var win = new process_pipeline.Forms.ucMainCheckWindow();
+                        xamlWindowInitialized = win != null && win.DataContext != null;
+                    }
+                    catch (System.Exception ex)
+                    {
+                        xamlLoadEx = ex;
+                    }
+                });
+                staThread.SetApartmentState(System.Threading.ApartmentState.STA);
+                staThread.Start();
+                staThread.Join(15000);
+
+                AssertTrue(
+                    xamlLoadEx == null && xamlWindowInitialized,
+                    xamlLoadEx == null
+                        ? "[WPF XAML 实例化冒烟] STA 线程真实初始化 ucMainCheckWindow 成功，所有 StaticResource 与控件模板零解析异常"
+                        : $"[WPF XAML 实例化冒烟] ucMainCheckWindow 初始化失败：{xamlLoadEx.GetBaseException().Message}");
             }
 
             string summaryText = $"[test_match_text] 测试完成：通过 {passedChecks} 项，失败 {failedChecks} 项。";

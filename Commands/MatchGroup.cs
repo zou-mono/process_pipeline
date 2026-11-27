@@ -273,14 +273,16 @@ namespace process_pipeline.Commands
                     resolvedItem.Status = IssueReviewStatus.Resolved;
                     if (latestSummary.MatchByPipeId.TryGetValue(keyId, out PipeAttachmentMatchItem matched) &&
                         matched != null &&
-                        matched.Channel == SpatialMatchChannel.CadGroup)
+                        (matched.Channel == SpatialMatchChannel.CadGroup || matched.Channel == SpatialMatchChannel.XDataLink))
                     {
                         resolvedItem.Description = matched.Description;
                         resolvedItem.Remark = $"{matched.Description}（已修复）";
                     }
                     else
                     {
-                        resolvedItem.Remark = "已完成 1:1 图属 Group 绑定（已修复）";
+                        resolvedItem.Remark = IsPlanningTextMode
+                            ? "已完成文字标注核验关联（已修复）"
+                            : "已完成 1:1 图属 Group 绑定（已修复）";
                     }
                 }
             }
