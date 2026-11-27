@@ -21,6 +21,12 @@ namespace process_pipeline.Commands
         {
             if (Doc == null) return;
 
+            var session = DocumentSessionManager.GetOrCreateSession(Doc.Database);
+            CheckPipelineCoordinator.TrySilentlyResolveAndAttachReferenceXrefs(
+                Doc.Database,
+                session?.DatasetContext,
+                Doc.Editor);
+
             var service = new PlanDataCheckService(Doc.Database, Doc.Editor);
             service.Run(CadConfig.TaskNames.CheckPlan, bOnlyUpdate: false);
         }

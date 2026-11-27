@@ -139,6 +139,7 @@ namespace process_pipeline.Core.Maintenance
                 return attached;
 
             string hostPath = SafeGetFullPath(hostPlanDb.Filename);
+            bool anyNewlyAttachedOrReloaded = false;
 
             if (includePrevious &&
                 datasetContext.PreviousDataSource != null &&
@@ -151,9 +152,16 @@ namespace process_pipeline.Core.Maintenance
                 {
                     try
                     {
-                        ManagedXrefInfo info = AttachOrUpdateOverlayXref(hostPlanDb, prevPath, DefaultPreviousXrefName, forceVisible);
+                        ManagedXrefInfo info = AttachOrUpdateOverlayXref(
+                            hostPlanDb,
+                            prevPath,
+                            DefaultPreviousXrefName,
+                            forceVisible,
+                            out bool didAttachOrReload);
                         if (info != null)
                             attached.Add(info);
+                        if (didAttachOrReload)
+                            anyNewlyAttachedOrReloaded = true;
                     }
                     catch (Exception ex)
                     {
@@ -173,9 +181,16 @@ namespace process_pipeline.Core.Maintenance
                 {
                     try
                     {
-                        ManagedXrefInfo info = AttachOrUpdateOverlayXref(hostPlanDb, surveyPath, DefaultSurveyXrefName, forceVisible);
+                        ManagedXrefInfo info = AttachOrUpdateOverlayXref(
+                            hostPlanDb,
+                            surveyPath,
+                            DefaultSurveyXrefName,
+                            forceVisible,
+                            out bool didAttachOrReload);
                         if (info != null)
                             attached.Add(info);
+                        if (didAttachOrReload)
+                            anyNewlyAttachedOrReloaded = true;
                     }
                     catch (Exception ex)
                     {
@@ -187,7 +202,15 @@ namespace process_pipeline.Core.Maintenance
             if (attached.Count > 0)
             {
                 TryApplyXrefFadeVariable(fadePercent);
-                TryRefreshActiveViewport(hostPlanDb);
+                if (anyNewlyAttachedOrReloaded)
+                {
+                    // 首次挂载或重载外部参照后，必须刷新当前图纸图层表并重生成视口，确保 LAYER 管理器与绘图区立即显示 REF_*|* 图层
+                    TryApplyLayerTableChangesAndRefresh(hostPlanDb);
+                }
+                else
+                {
+                    TryRefreshActiveViewport(hostPlanDb);
+                }
             }
 
             return attached;
@@ -205,6 +228,17 @@ namespace process_pipeline.Core.Maintenance
             string xrefBlockName,
             bool forceVisible = false)
         {
+            return AttachOrUpdateOverlayXref(hostDb, xrefFilePath, xrefBlockName, forceVisible, out _);
+        }
+
+        private ManagedXrefInfo AttachOrUpdateOverlayXref(
+            Database hostDb,
+            string xrefFilePath,
+            string xrefBlockName,
+            bool forceVisible,
+            out bool didAttachOrReload)
+        {
+            didAttachOrReload = false;
             if (hostDb == null)
                 throw new ArgumentNullException(nameof(hostDb));
             if (string.IsNullOrWhiteSpace(xrefFilePath) || !File.Exists(xrefFilePath))
@@ -258,6 +292,7 @@ namespace process_pipeline.Core.Maintenance
                     if (!alreadyExists)
                     {
                         xrefBtrId = hostDb.OverlayXref(fullPath, blockName);
+                        didAttachOrReload = true;
                     }
                     else if (needsPathReload && !xrefBtrId.IsNull)
                     {
@@ -265,6 +300,7 @@ namespace process_pipeline.Core.Maintenance
                         {
                             hostDb.ReloadXrefs(ids);
                         }
+                        didAttachOrReload = true;
                     }
 
                     bool isVisibleNow = true;

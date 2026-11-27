@@ -119,10 +119,14 @@ namespace process_pipeline.Commands
                 try
                 {
                     _xrefManager.EnsureDataSourceOverlayXrefs(_db, datasetCtx);
+                    if (_xrefManager.LastWarnings.Count > 0)
+                    {
+                        _ed?.WriteMessage($"\n[参考底图] {string.Join("；", _xrefManager.LastWarnings)}\n");
+                    }
                 }
-                catch
+                catch (System.Exception ex)
                 {
-                    // 外部参照挂载失败不阻塞核心空间计算
+                    _ed?.WriteMessage($"\n[参考底图] 外部参照自动挂载异常：{ex.Message}\n");
                 }
             }
 

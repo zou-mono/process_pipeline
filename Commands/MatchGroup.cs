@@ -32,14 +32,10 @@ namespace process_pipeline.Commands
             if (Doc == null) return;
 
             var session = DocumentSessionManager.GetOrCreateSession(Doc.Database);
-            if (session?.DatasetContext != null)
-            {
-                new DataSourceService().TryAutoResolveDataSources(
-                    Doc.Database,
-                    session.DatasetContext,
-                    needPreviousData: true,
-                    needSurveyData: false);
-            }
+            CheckPipelineCoordinator.TrySilentlyResolveAndAttachReferenceXrefs(
+                Doc.Database,
+                session?.DatasetContext,
+                Doc.Editor);
 
             var service = new MatchGroupService(Doc.Database, Doc.Editor);
             service.Run(CadConfig.TaskNames.MatchGroup, bOnlyUpdate: false);

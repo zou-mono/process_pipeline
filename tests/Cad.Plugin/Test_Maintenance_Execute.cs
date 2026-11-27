@@ -988,7 +988,7 @@ namespace Cad.Plugin
                                     allXrefLayersTurnedBackOn && vmAutoTurnsOffWhenAllLayerClosed,
                                     "[工具栏底图全开全关与原生LAYER联动] 按钮严格控制全部打开/全部隐藏，LAYER 局部开关不影响按钮，LAYER 全关或从全关局部打开时按钮精准联动");
 
-                                // 14.3 卸载外部参照后，再跑单项跨图核查 CHKSURV 自动按需仅挂载勘测底图 REF_勘测数据
+                                // 14.3 卸载外部参照后，再跑单项跨图核查 CHKSURV 自动挂载两套参考底图（REF_上版数据 + REF_勘测数据）
                                 int detached93 = xrefTestVm.ExecuteDetachMaintenanceXrefs(vmDbA);
                                 AssertTrue(detached93 == 2 && !xrefTestVm.IsReferenceXrefVisible,
                                     "[卸载外部参照状态同步] 卸载后工具栏底图按钮自动复位为未挂载态");
@@ -1002,10 +1002,11 @@ namespace Cad.Plugin
                                     showPalette: false);
                                 var sumAfterSurvOnly = xrefMgr93.GetReferenceXrefVisibilitySummary(vmDbA);
                                 AssertTrue(
-                                    sumAfterSurvOnly.AttachedCount == 1 &&
-                                    sumAfterSurvOnly.VisibleCount == 1 &&
+                                    sumAfterSurvOnly.AttachedCount == 2 &&
+                                    sumAfterSurvOnly.VisibleCount == 2 &&
+                                    sumAfterSurvOnly.AttachedNames.Contains(WorkbenchXrefManager.DefaultPreviousXrefName) &&
                                     sumAfterSurvOnly.AttachedNames.Contains(WorkbenchXrefManager.DefaultSurveyXrefName),
-                                    "[跨图核查按需自动挂载] 单跑 CHKSURV(勘测管径核查) 时自动按需挂载 REF_勘测数据 底图");
+                                    "[跨图核查自动挂载双底图] 单跑 CHKSURV(勘测管径核查) 时自动挂载 REF_上版数据 与 REF_勘测数据 两套底图");
 
                                 // 14.4 回归测试：当外部参考 DWG 内部自身带有断链嵌套 Attach Xref（复现 盐田初始.dwg 触发 OverlayXref 抛 eFileAccessErr 场景）时，自动净化挂载不报错
                                 string brokenNestedHolderPath = Path.Combine(tempDir, "VM_含断链嵌套参照_上版.dwg");
@@ -1498,6 +1499,73 @@ namespace Cad.Plugin
                                             allClearedAfterDetach &&
                                             rowMenuCleanWhenNoRowSelected,
                                             "[参考底图分项下拉与行右键瘦身] 左勾独立加载/卸载、右灯独立显隐且与LAYER联动、底部一键全部卸载及行右键去除全局项全部闭环");
+
+                                        // 8. 验证执行 CHKATTR / CHKCUR / CHKRULE 时均默认静默挂载两套外部参照（REF_上版数据 + REF_勘测数据）
+                                        bool prevForceAttach = process_pipeline.Core.CheckPipelineCoordinator.ForceAutoAttachOverlayXrefsForTesting;
+                                        try
+                                        {
+                                            process_pipeline.Core.CheckPipelineCoordinator.ForceAutoAttachOverlayXrefsForTesting = true;
+                                            using (var autoXrefDb = new Database(true, true))
+                                            {
+                                                CreatePlanPolyline(autoXrefDb, 0, 0, 100, 0, "3-污水管-2025新建", layerColorAci: 1);
+                                                AddPlanTextLabel(autoXrefDb, 50, 4, "d500", "2-管线名称-2025");
+
+                                                var autoSess = process_pipeline.Core.DocumentSessionManager.GetOrCreateSession(autoXrefDb);
+                                                autoSess.DatasetContext.PreviousDataSource = new process_pipeline.Core.DataSource.DataSourceDescriptor
+                                                {
+                                                    Kind = process_pipeline.Core.DataSource.DataSourceKind.ExternalDwgFile,
+                                                    FilePath = s11SandboxB,
+                                                    PipeLayers = new List<string> { "0污水-规划新建", "0污水-待补测现状管" },
+                                                    AttachmentLayers = new List<string> { "0污水-属性" }
+                                                };
+                                                autoSess.DatasetContext.SurveyDataSource = new process_pipeline.Core.DataSource.DataSourceDescriptor
+                                                {
+                                                    Kind = process_pipeline.Core.DataSource.DataSourceKind.ExternalDwgFile,
+                                                    FilePath = s11SandboxC,
+                                                    PipeLayers = new List<string> { "勘测管" }
+                                                };
+
+                                                // 8a) 执行 CHKATTR (MatchGroup) -> 自动挂载两套参考底图
+                                                process_pipeline.Core.CheckPipelineCoordinator.ExecuteSingleRule(
+                                                    autoXrefDb,
+                                                    null,
+                                                    process_pipeline.Commands.MatchGroupService.DefaultRuleId,
+                                                    out _,
+                                                    allowInteractiveDialog: false,
+                                                    showPalette: false);
+
+                                                var xrefMgrCheck = new WorkbenchXrefManager();
+                                                var afterAttrPrev = xrefMgrCheck.GetSingleReferenceXrefState(autoXrefDb, WorkbenchXrefManager.DefaultPreviousXrefName);
+                                                var afterAttrSurv = xrefMgrCheck.GetSingleReferenceXrefState(autoXrefDb, WorkbenchXrefManager.DefaultSurveyXrefName);
+                                                bool chkAttrAutoAttachedBoth =
+                                                    afterAttrPrev.IsAttached && afterAttrPrev.IsVisible &&
+                                                    afterAttrSurv.IsAttached && afterAttrSurv.IsVisible;
+
+                                                // 8b) 全部卸载后执行 CHKRULE (MaintainPipe) -> 自动重新挂载两套参考底图
+                                                xrefMgrCheck.DetachReferenceXrefs(autoXrefDb);
+                                                process_pipeline.Core.CheckPipelineCoordinator.ExecuteSingleRule(
+                                                    autoXrefDb,
+                                                    null,
+                                                    process_pipeline.Commands.MaintainPipeService.DefaultRuleId,
+                                                    out _,
+                                                    allowInteractiveDialog: false,
+                                                    showPalette: false);
+
+                                                var afterRulePrev = xrefMgrCheck.GetSingleReferenceXrefState(autoXrefDb, WorkbenchXrefManager.DefaultPreviousXrefName);
+                                                var afterRuleSurv = xrefMgrCheck.GetSingleReferenceXrefState(autoXrefDb, WorkbenchXrefManager.DefaultSurveyXrefName);
+                                                bool chkRuleAutoAttachedBoth =
+                                                    afterRulePrev.IsAttached && afterRulePrev.IsVisible &&
+                                                    afterRuleSurv.IsAttached && afterRuleSurv.IsVisible;
+
+                                                AssertTrue(
+                                                    chkAttrAutoAttachedBoth && chkRuleAutoAttachedBoth,
+                                                    "[核查命令默认挂载双外部参照] 执行 CHKATTR 与 CHKRULE 后均默认自动挂载并显示 REF_上版数据 与 REF_勘测数据 两套外部参照");
+                                            }
+                                        }
+                                        finally
+                                        {
+                                            process_pipeline.Core.CheckPipelineCoordinator.ForceAutoAttachOverlayXrefsForTesting = prevForceAttach;
+                                        }
                                     }
 
                                     // =========================================================================
@@ -1632,6 +1700,7 @@ namespace Cad.Plugin
                                             var badgeC2 = maintBadges.FirstOrDefault(b => b.LabelText == "C[3420,33AE] DN500");
 
                                             bool singleMaintBadgesOk =
+                                                process_pipeline.Utils.GraphicManager.ActiveViewResponsiveCount > 0 &&
                                                 badgeA != null && badgeA.BorderColorIndex == 4 &&
                                                 badgeB != null && badgeB.BorderColorIndex == 30 &&
                                                 badgeBAtt != null && badgeBAtt.BorderColorIndex == 30 && !badgeBAtt.AboveAnchor &&
@@ -1655,26 +1724,29 @@ namespace Cad.Plugin
                                             process_pipeline.Utils.GraphicManager.DrawIssueHighlights(badgeDb, new[] { multiLabelIssue });
                                             var labelTexts = process_pipeline.Utils.GraphicManager.ActiveTransientLabelTexts;
                                             bool singleAll13Rendered =
+                                                process_pipeline.Utils.GraphicManager.ActiveViewResponsiveCount > 0 &&
                                                 labelTexts.Count == 13 &&
                                                 labelTexts.Contains($"[{hPipe2}]") &&
                                                 labelHandles.All(h => labelTexts.Contains($"[{h}]"));
 
-                                            // 3. 多选（2 条问题行）：验证不渲染任何句柄文字标签，仅保留几何高亮
+                                            // 3. 多选（2 条问题行）：验证方案 A 自动降级原生轻量图元（零句柄标签、零视口缩放重绘、保留纯原生高亮）
                                             process_pipeline.Utils.GraphicManager.DrawIssueHighlights(badgeDb, new[] { maintIssue, multiLabelIssue });
                                             bool multiSelectSkipsBadges =
                                                 process_pipeline.Utils.GraphicManager.ActiveTransientBadges.Count == 0 &&
                                                 process_pipeline.Utils.GraphicManager.ActiveTransientLabelTexts.Count == 0 &&
+                                                process_pipeline.Utils.GraphicManager.ActiveViewResponsiveCount == 0 &&
                                                 process_pipeline.Utils.GraphicManager.ActiveTransientCount > 0;
 
                                             // 4. 清空瞬态高亮后计数归零
                                             process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphics();
                                             bool clearedCleanly =
                                                 process_pipeline.Utils.GraphicManager.ActiveTransientCount == 0 &&
+                                                process_pipeline.Utils.GraphicManager.ActiveViewResponsiveCount == 0 &&
                                                 process_pipeline.Utils.GraphicManager.ActiveTransientBadges.Count == 0;
 
                                             AssertTrue(
                                                 singleMaintBadgesOk && singleAll13Rendered && multiSelectSkipsBadges && clearedCleanly,
-                                                "[单选句柄瞬态标签] 单选CHKRULE全量输出A/B/ws/C标签且重合自动错行(0/1/2)、单选13句柄全量无上限、多选隐藏标签且清空归零");
+                                                "[单选句柄瞬态标签与方案A分级降级] 单选CHKRULE全量输出A/B/ws/C标签且重合错行(0/1/2)、单选13句柄全量无上限、多选自动降级原生线零ViewChanged重绘且清空归零");
 
                                             // 5. 验证“描述中涉及的全部本图句柄均高亮并标出”：
                                             //    5a) 真实 新版数据.dwg 上 CHKATTR 的 105（多段共标，标注 [162] 已被相邻管线 [102] 占用）-> 105(洋红)+162(洋红)+102(青色) 全标出，且 102 不污染 RelatedObjectIds

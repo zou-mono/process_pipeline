@@ -53,6 +53,11 @@ namespace process_pipeline.Commands
                 return;
             }
 
+            CheckPipelineCoordinator.TrySilentlyResolveAndAttachReferenceXrefs(
+                Doc.Database,
+                session?.DatasetContext,
+                Doc.Editor);
+
             var geometryFactory = NetTopologySuite.NtsGeometryServices.Instance.CreateGeometryFactory();
             var service = new CompareSegmentService(Doc.Database, Doc.Editor, geometryFactory);
             service.Run(CompareSegmentService.DefaultRuleName, bOnlyUpdate: false);

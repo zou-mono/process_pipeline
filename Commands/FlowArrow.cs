@@ -36,14 +36,10 @@ namespace process_pipeline.Commands
             if (Doc == null) return;
 
             var session = DocumentSessionManager.GetOrCreateSession(Doc.Database);
-            if (session?.DatasetContext != null)
-            {
-                new DataSourceService().TryAutoResolveDataSources(
-                    Doc.Database,
-                    session.DatasetContext,
-                    needPreviousData: true,
-                    needSurveyData: false);
-            }
+            CheckPipelineCoordinator.TrySilentlyResolveAndAttachReferenceXrefs(
+                Doc.Database,
+                session?.DatasetContext,
+                Doc.Editor);
 
             // 1. 直接 new 服务，填参数
             var service = new FlowArrowService(Doc.Database, Doc.Editor, false)

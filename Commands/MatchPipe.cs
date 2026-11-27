@@ -54,14 +54,10 @@ namespace process_pipeline.Commands
                 return;
             }
 
-            if (session?.DatasetContext != null)
-            {
-                new DataSourceService().TryAutoResolveDataSources(
-                    Doc.Database,
-                    session.DatasetContext,
-                    needPreviousData: true,
-                    needSurveyData: false);
-            }
+            CheckPipelineCoordinator.TrySilentlyResolveAndAttachReferenceXrefs(
+                Doc.Database,
+                session?.DatasetContext,
+                Doc.Editor);
 
             var service = new MatchPipeService(Doc.Database, Doc.Editor);
             service.Run(MatchPipeService.DefaultRuleName, bOnlyUpdate: false);

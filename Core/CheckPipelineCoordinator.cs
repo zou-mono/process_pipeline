@@ -218,32 +218,106 @@ namespace process_pipeline.Core
         }
 
         /// <summary>
-        /// 安全为指定规划主图按需挂载或刷新上版 B / 勘测 C 覆盖型外部参照（异常静默兜底，不阻断核查算法）。
+        /// 安全为指定规划主图按需挂载或刷新上版 B / 勘测 C 覆盖型外部参照（异常与告警输出至命令行，不阻断核查算法）。
         /// </summary>
         public static List<ManagedXrefInfo> TryEnsureOverlayXrefs(
             AcadDb.Database planDb,
             PipeDatasetContext datasetContext,
             bool includePrevious,
             bool includeSurvey,
-            bool forceVisible = false)
+            bool forceVisible = false,
+            Editor ed = null)
         {
             if (planDb == null || datasetContext == null || (!includePrevious && !includeSurvey))
                 return new List<ManagedXrefInfo>();
 
+            Editor activeEd = ed;
+            if (activeEd == null && !ConfigManager.IsHeadlessOrSuppressedUi)
+            {
+                try { activeEd = AcadApp.DocumentManager?.MdiActiveDocument?.Editor; } catch { }
+            }
+
             try
             {
                 var xrefMgr = new WorkbenchXrefManager();
-                return xrefMgr.EnsureDataSourceOverlayXrefs(
+                var attached = xrefMgr.EnsureDataSourceOverlayXrefs(
                     planDb,
                     datasetContext,
                     includePrevious: includePrevious,
                     includeSurvey: includeSurvey,
                     forceVisible: forceVisible);
+
+                if (xrefMgr.LastWarnings.Count > 0)
+                {
+                    activeEd?.WriteMessage($"\n[参考底图] {string.Join("；", xrefMgr.LastWarnings)}\n");
+                }
+
+                if (attached.Count > 0 && !ConfigManager.IsHeadlessOrSuppressedUi)
+                {
+                    try { palCheckPipe.Instance.SyncReferenceXrefToolbarState(planDb); } catch { }
+                }
+
+                return attached;
             }
-            catch
+            catch (Exception ex)
             {
+                activeEd?.WriteMessage($"\n[参考底图] 外部参照自动挂载异常：{ex.Message}\n");
                 return new List<ManagedXrefInfo>();
             }
+        }
+
+        /// <summary>
+        /// 静默自动探测并按需挂载两套覆盖型外部参照（REF_上版数据 与 REF_勘测数据，不弹模态框阻断主流程）。
+        /// 仅在当前图纸为规划图纸（含至少 1 条标准规划管线）时挂载参考底图，避免直接打开上版/勘测图单图核查时反向挂载外部参照。
+        /// </summary>
+        public static List<ManagedXrefInfo> TrySilentlyResolveAndAttachReferenceXrefs(
+            AcadDb.Database planDb,
+            PipeDatasetContext datasetContext = null,
+            Editor ed = null,
+            bool forceVisible = false)
+        {
+            if (planDb == null)
+                return new List<ManagedXrefInfo>();
+
+            var session = DocumentSessionManager.GetOrCreateSession(planDb);
+            var ctx = datasetContext ?? session?.DatasetContext ?? new PipeDatasetContext();
+            var dataSourceSvc = new DataSourceService();
+
+            bool prevReady = dataSourceSvc.TryAutoResolveDataSources(planDb, ctx, needPreviousData: true, needSurveyData: false);
+            bool surveyReady = dataSourceSvc.TryAutoResolveDataSources(planDb, ctx, needPreviousData: false, needSurveyData: true);
+
+            if (prevReady || surveyReady)
+            {
+                dataSourceSvc.RememberDataSourcePaths(
+                    prevReady ? ctx.PreviousDataSource : null,
+                    surveyReady ? ctx.SurveyDataSource : null,
+                    saveImmediately: true);
+
+                if (ShouldAutoAttachOverlayXrefs(planDb) && HasAnyPlanningPipeEntity(planDb))
+                {
+                    return TryEnsureOverlayXrefs(
+                        planDb,
+                        ctx,
+                        includePrevious: prevReady,
+                        includeSurvey: surveyReady,
+                        forceVisible: forceVisible,
+                        ed: ed);
+                }
+            }
+
+            return new List<ManagedXrefInfo>();
+        }
+
+        private static bool HasAnyPlanningPipeEntity(AcadDb.Database db)
+        {
+            if (db == null)
+                return false;
+
+            var planLayers = CadConfig.PlanningData.GetAllPipeLayers();
+            if (planLayers == null || planLayers.Count == 0)
+                return false;
+
+            return DataSourceService.CountCurveEntitiesOnLayers(db, planLayers, stopAtCount: 1) > 0;
         }
 
         /// <summary>
@@ -452,25 +526,17 @@ namespace process_pipeline.Core
                     return session?.GetAllIssueItems() ?? Array.Empty<CheckIssueItem>();
                 }
 
-                if (!needPrev &&
-                    string.Equals(ruleId, MatchPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
+                if (!needPrev || !needSurvey)
                 {
-                    new DataSourceService().TryAutoResolveDataSources(db, ctx, needPreviousData: true, needSurveyData: false);
+                    // 仅强制要求单侧数据源的跨图命令（如 CHKSURV / CHKPREV），静默补齐另一套参考底图挂载
+                    TrySilentlyResolveAndAttachReferenceXrefs(db, ctx, ed);
                 }
             }
-            else if (string.Equals(ruleId, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) ||
-                     string.Equals(ruleId, FlowArrowRuleId, StringComparison.OrdinalIgnoreCase))
+            else
             {
-                // Stage 10 Commit 10.2：单独执行图属标注或流向箭头核查时，静默尝试嗅探已配置的上版数据以完成 1:1 同源属性补全（不弹窗阻塞）
-                bool silentPrevReady = new DataSourceService().TryAutoResolveDataSources(
-                    db,
-                    ctx,
-                    needPreviousData: true,
-                    needSurveyData: false);
-                if (silentPrevReady && ShouldAutoAttachOverlayXrefs(db))
-                {
-                    TryEnsureOverlayXrefs(db, ctx, includePrevious: true, includeSurvey: false, forceVisible: false);
-                }
+                // 所有基础核查与质检命令（CHKCUR / CHKATTR / CHKFLOW / CHKQUAL）执行时，
+                // 在规划主图上静默探测并默认加载两套参考底图（REF_上版数据 与 REF_勘测数据），不弹窗阻断
+                TrySilentlyResolveAndAttachReferenceXrefs(db, ctx, ed);
             }
 
             ICheckRule rule = CreateRuleInstance(ruleId, db, ed, suppressBlockingDialog: false);
@@ -588,7 +654,7 @@ namespace process_pipeline.Core
 
                 if (ShouldAutoAttachOverlayXrefs(db))
                 {
-                    TryEnsureOverlayXrefs(db, ctx, includePrevious: prevReady, includeSurvey: surveyReady, forceVisible: false);
+                    TryEnsureOverlayXrefs(db, ctx, includePrevious: prevReady, includeSurvey: surveyReady, forceVisible: false, ed: ed);
                 }
             }
 
