@@ -231,6 +231,210 @@ namespace process_pipeline.Core.Maintenance
             return AttachOrUpdateOverlayXref(hostDb, xrefFilePath, xrefBlockName, forceVisible, out _);
         }
 
+        /// <summary>
+        /// 记录每个宿主文档中已挂载/已重载参考底图的磁盘文件指纹（路径 + UTC 修改时间 + 字节数），
+        /// 供跨标签页/跨进程修改保存外部参照 DWG 后以 O(1) 极速检测并按需自动 ReloadXrefs。
+        /// </summary>
+        private readonly struct LoadedXrefFileStamp
+        {
+            public string FullPath { get; }
+            public long LastWriteUtcTicks { get; }
+            public long FileLength { get; }
+
+            public LoadedXrefFileStamp(string fullPath, long lastWriteUtcTicks, long fileLength)
+            {
+                FullPath = fullPath ?? string.Empty;
+                LastWriteUtcTicks = lastWriteUtcTicks;
+                FileLength = fileLength;
+            }
+
+            public bool Matches(string fullPath, long lastWriteUtcTicks, long fileLength)
+            {
+                return LastWriteUtcTicks == lastWriteUtcTicks &&
+                       FileLength == fileLength &&
+                       string.Equals(FullPath, fullPath ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        private static readonly object _stampLock = new object();
+        private static readonly Dictionary<string, LoadedXrefFileStamp> _loadedXrefStamps =
+            new Dictionary<string, LoadedXrefFileStamp>(StringComparer.OrdinalIgnoreCase);
+
+        private static string BuildStampKey(Database hostDb, string xrefBlockName)
+        {
+            IntPtr ptr = hostDb != null ? hostDb.UnmanagedObject : IntPtr.Zero;
+            return $"{ptr.ToInt64()}|{(xrefBlockName ?? string.Empty).Trim()}";
+        }
+
+        private static bool TryReadFileStamp(string filePath, out long lastWriteUtcTicks, out long fileLength)
+        {
+            lastWriteUtcTicks = 0;
+            fileLength = 0;
+            if (string.IsNullOrWhiteSpace(filePath))
+                return false;
+
+            try
+            {
+                var fi = new FileInfo(filePath);
+                if (!fi.Exists)
+                    return false;
+                lastWriteUtcTicks = fi.LastWriteTimeUtc.Ticks;
+                fileLength = fi.Length;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void RecordLoadedXrefStamp(Database hostDb, string xrefBlockName, string fullPath)
+        {
+            if (hostDb == null || string.IsNullOrWhiteSpace(xrefBlockName))
+                return;
+
+            if (!TryReadFileStamp(fullPath, out long ticks, out long len))
+                return;
+
+            string key = BuildStampKey(hostDb, xrefBlockName);
+            lock (_stampLock)
+            {
+                _loadedXrefStamps[key] = new LoadedXrefFileStamp(fullPath, ticks, len);
+            }
+        }
+
+        private static bool IsLoadedXrefStampStale(Database hostDb, string xrefBlockName, string fullPath, bool seedIfMissing)
+        {
+            if (hostDb == null || string.IsNullOrWhiteSpace(xrefBlockName))
+                return false;
+
+            if (!TryReadFileStamp(fullPath, out long ticks, out long len))
+                return false;
+
+            string key = BuildStampKey(hostDb, xrefBlockName);
+            lock (_stampLock)
+            {
+                if (!_loadedXrefStamps.TryGetValue(key, out LoadedXrefFileStamp prev))
+                {
+                    if (seedIfMissing)
+                    {
+                        _loadedXrefStamps[key] = new LoadedXrefFileStamp(fullPath, ticks, len);
+                    }
+                    return false;
+                }
+
+                return !prev.Matches(fullPath, ticks, len);
+            }
+        }
+
+        private static void RemoveLoadedXrefStamp(Database hostDb, string xrefBlockName)
+        {
+            if (hostDb == null || string.IsNullOrWhiteSpace(xrefBlockName))
+                return;
+
+            string key = BuildStampKey(hostDb, xrefBlockName);
+            lock (_stampLock)
+            {
+                _loadedXrefStamps.Remove(key);
+            }
+        }
+
+        /// <summary>
+        /// 极速 O(1) 检测宿主图纸已挂载的参考底图（REF_上版数据 / REF_勘测数据）磁盘文件是否已在其他标签页或外部 CAD 进程中被修改保存；
+        /// 若有变更则自动调用 ReloadXrefs 刷新图面并同步失效对应后台数据缓存，未变更时零开销跳过。
+        /// </summary>
+        public List<string> ReloadModifiedReferenceXrefsIfNeeded(
+            Database hostDb,
+            PipeDatasetContext datasetContext = null)
+        {
+            var reloadedNames = new List<string>();
+            if (hostDb == null)
+                return reloadedNames;
+
+            var pendingReload = new List<(ObjectId BtrId, string BlockName, string FullPath)>();
+            try
+            {
+                using (OpenCloseTransaction tr = hostDb.TransactionManager.StartOpenCloseTransaction())
+                {
+                    if (tr.GetObject(hostDb.BlockTableId, OpenMode.ForRead) is BlockTable bt)
+                    {
+                        foreach (string name in new[] { DefaultPreviousXrefName, DefaultSurveyXrefName })
+                        {
+                            if (!bt.Has(name))
+                                continue;
+
+                            ObjectId btrId = bt[name];
+                            if (tr.GetObject(btrId, OpenMode.ForRead) is BlockTableRecord btr &&
+                                (btr.IsFromExternalReference || btr.IsFromOverlayReference) &&
+                                !btr.IsUnloaded)
+                            {
+                                string fullPath = ResolveXrefFullPath(hostDb, btr);
+                                if (!string.IsNullOrWhiteSpace(fullPath) &&
+                                    IsLoadedXrefStampStale(hostDb, name, fullPath, seedIfMissing: true))
+                                {
+                                    pendingReload.Add((btrId, name, fullPath));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                return reloadedNames;
+            }
+
+            if (pendingReload.Count == 0)
+                return reloadedNames;
+
+            Database prevWorking = HostApplicationServices.WorkingDatabase;
+            using (PaletteRefreshManager.SuppressEventsScope())
+            using (AcquireDocumentLockIfNeeded(hostDb))
+            {
+                try
+                {
+                    HostApplicationServices.WorkingDatabase = hostDb;
+                    TryEnsureDemandLoadWithCopy();
+
+                    using (var ids = new ObjectIdCollection())
+                    {
+                        foreach (var item in pendingReload)
+                        {
+                            ids.Add(item.BtrId);
+                        }
+                        hostDb.ReloadXrefs(ids);
+                    }
+
+                    foreach (var item in pendingReload)
+                    {
+                        RecordLoadedXrefStamp(hostDb, item.BlockName, item.FullPath);
+                        reloadedNames.Add(item.BlockName);
+                    }
+
+                    TryRefreshActiveViewport(hostDb);
+
+                    if (datasetContext != null &&
+                        reloadedNames.Any(n => string.Equals(n, DefaultPreviousXrefName, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        datasetContext.InvalidatePreviousData();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LastWarnings.Add($"外部参照自动重载失败：{ex.Message}");
+                }
+                finally
+                {
+                    if (prevWorking != null)
+                    {
+                        try { HostApplicationServices.WorkingDatabase = prevWorking; } catch { }
+                    }
+                }
+            }
+
+            return reloadedNames;
+        }
+
         private ManagedXrefInfo AttachOrUpdateOverlayXref(
             Database hostDb,
             string xrefFilePath,
@@ -272,7 +476,7 @@ namespace process_pipeline.Core.Maintenance
                             if (existingBtr.IsFromExternalReference || existingBtr.IsFromOverlayReference)
                             {
                                 alreadyExists = true;
-                                string oldPath = SafeGetFullPath(existingBtr.PathName);
+                                string oldPath = ResolveXrefFullPath(hostDb, existingBtr);
                                 if (!string.Equals(oldPath, fullPath, StringComparison.OrdinalIgnoreCase))
                                 {
                                     existingBtr.UpgradeOpen();
@@ -284,6 +488,11 @@ namespace process_pipeline.Core.Maintenance
                                 {
                                     needsPathReload = true;
                                 }
+                                else if (!existingBtr.IsUnloaded &&
+                                         IsLoadedXrefStampStale(hostDb, blockName, fullPath, seedIfMissing: true))
+                                {
+                                    needsPathReload = true;
+                                }
                             }
                         }
                         trCheck.Commit();
@@ -292,6 +501,7 @@ namespace process_pipeline.Core.Maintenance
                     if (!alreadyExists)
                     {
                         xrefBtrId = hostDb.OverlayXref(fullPath, blockName);
+                        RecordLoadedXrefStamp(hostDb, blockName, fullPath);
                         didAttachOrReload = true;
                     }
                     else if (needsPathReload && !xrefBtrId.IsNull)
@@ -300,6 +510,7 @@ namespace process_pipeline.Core.Maintenance
                         {
                             hostDb.ReloadXrefs(ids);
                         }
+                        RecordLoadedXrefStamp(hostDb, blockName, fullPath);
                         didAttachOrReload = true;
                     }
 
@@ -442,6 +653,18 @@ namespace process_pipeline.Core.Maintenance
                             {
                                 hostDb.ReloadXrefs(idCol);
                             }
+                            using (OpenCloseTransaction trStamp = hostDb.TransactionManager.StartOpenCloseTransaction())
+                            {
+                                foreach (ObjectId mid in matchingXrefIds)
+                                {
+                                    if (!mid.IsNull && mid.IsValid && !mid.IsErased &&
+                                        trStamp.GetObject(mid, OpenMode.ForRead, false) is BlockTableRecord mbtr &&
+                                        !string.IsNullOrWhiteSpace(mbtr.Name))
+                                    {
+                                        RecordLoadedXrefStamp(hostDb, mbtr.Name, fullTargetPath);
+                                    }
+                                }
+                            }
                         }
                         catch
                         {
@@ -528,6 +751,10 @@ namespace process_pipeline.Core.Maintenance
 
                     if (detachedCount > 0)
                     {
+                        foreach (string refName in nameSet)
+                        {
+                            RemoveLoadedXrefStamp(hostDb, refName);
+                        }
                         TryApplyLayerTableChangesAndRefresh(hostDb);
                     }
 
@@ -1214,7 +1441,7 @@ namespace process_pipeline.Core.Maintenance
                         (btr.IsFromExternalReference || btr.IsFromOverlayReference) &&
                         !btr.IsUnloaded)
                     {
-                        string xrefPath = SafeGetFullPath(btr.PathName);
+                        string xrefPath = ResolveXrefFullPath(hostDb, btr);
                         if (string.Equals(xrefPath, fullTargetPath, StringComparison.OrdinalIgnoreCase))
                         {
                             ids.Add(btrId);
@@ -1287,6 +1514,50 @@ namespace process_pipeline.Core.Maintenance
                 // Ignore
             }
             return DwgVersion.Current;
+        }
+
+        /// <summary>
+        /// 解析外部参照块表记录的真实磁盘绝对路径：
+        /// 兼容 AutoCAD 2019 默认 REFPATHTYPE=1 保存的相对路径（如 ".\上版数据.dwg"），优先读取已解析 XrefDatabase.Filename，
+        /// 其次相对宿主图纸 hostDb.Filename 所在目录拼接为绝对路径，避免被进程工作目录误解析。
+        /// </summary>
+        private static string ResolveXrefFullPath(Database hostDb, BlockTableRecord btr)
+        {
+            if (btr == null)
+                return string.Empty;
+
+            try
+            {
+                Database xrefDb = btr.GetXrefDatabase(false);
+                if (xrefDb != null && !string.IsNullOrWhiteSpace(xrefDb.Filename) && File.Exists(xrefDb.Filename))
+                {
+                    return SafeGetFullPath(xrefDb.Filename);
+                }
+            }
+            catch { }
+
+            string raw = (btr.PathName ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(raw))
+                return string.Empty;
+
+            try
+            {
+                if (!Path.IsPathRooted(raw))
+                {
+                    string hostFile = hostDb?.Filename;
+                    if (!string.IsNullOrWhiteSpace(hostFile))
+                    {
+                        string hostDir = Path.GetDirectoryName(hostFile);
+                        if (!string.IsNullOrWhiteSpace(hostDir))
+                        {
+                            return Path.GetFullPath(Path.Combine(hostDir, raw));
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            return SafeGetFullPath(raw);
         }
 
         private static string SafeGetFullPath(string rawPath)

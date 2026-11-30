@@ -2396,10 +2396,21 @@ namespace process_pipeline.Forms
                 ActivateRuleInView(session.ActiveRule.RuleId);
             }
 
+            List<string> autoReloadedXrefs = null;
+            try
+            {
+                autoReloadedXrefs = new WorkbenchXrefManager().ReloadModifiedReferenceXrefsIfNeeded(targetDb, session?.DatasetContext);
+            }
+            catch { }
+
             RefreshDataSourceSummaryText(targetDb);
             NotifyUndoRedoStateChanged();
 
-            if (!hasExecutedRules)
+            if (autoReloadedXrefs != null && autoReloadedXrefs.Count > 0)
+            {
+                StatusText = $"检测到外部参照已更新并自动重载：{string.Join("、", autoReloadedXrefs)}";
+            }
+            else if (!hasExecutedRules)
             {
                 StatusText = "当前文档尚未执行核查，请点击工具栏【一键基础核查】或【单项核查】";
             }
@@ -6946,6 +6957,11 @@ namespace process_pipeline.Forms
             if (doc == null) return;
 
             var session = DocumentSessionManager.GetOrCreateSession(doc.Database);
+            try
+            {
+                new WorkbenchXrefManager().ReloadModifiedReferenceXrefsIfNeeded(doc.Database, session?.DatasetContext);
+            }
+            catch { }
             var activeRules = new List<ICheckRule>();
             if (session?.ActiveRules != null && session.ActiveRules.Count > 0)
             {

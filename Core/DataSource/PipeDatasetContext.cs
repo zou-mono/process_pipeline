@@ -453,6 +453,35 @@ namespace process_pipeline.Core.DataSource
         public bool IsPreviousDataCacheValid { get; private set; }
 
         /// <summary>
+        /// 上次加载上版数据缓存时对应的数据源指纹（包含路径、磁盘 LastWriteTimeUtc 与字节数），用于跨标签页/跨进程修改自动失效检测。
+        /// </summary>
+        public string LoadedPreviousCacheKey { get; private set; } = string.Empty;
+
+        /// <summary>
+        /// 校验当前上版数据内存缓存是否仍然有效且与磁盘最新文件状态一致；
+        /// 若外部标签页或外部 CAD 进程已修改保存上版数据 DWG，自动失效旧缓存并返回 false。
+        /// </summary>
+        public bool IsPreviousDataCacheCurrent()
+        {
+            if (!IsPreviousDataCacheValid)
+                return false;
+
+            if (PreviousDataSource != null &&
+                PreviousDataSource.IsValid &&
+                !string.IsNullOrWhiteSpace(LoadedPreviousCacheKey))
+            {
+                string latestKey = PreviousDataSource.GetCacheKey();
+                if (!string.Equals(latestKey, LoadedPreviousCacheKey, StringComparison.Ordinal))
+                {
+                    InvalidatePreviousData();
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>
         /// 新版规划管线与上版数据的 1:1 几何同源属性挂接结果是否有效。
         /// </summary>
         public bool IsHomologousBindingValid { get; private set; }
@@ -536,6 +565,9 @@ namespace process_pipeline.Core.DataSource
             PreviousPolylineIndex = polyTree;
             PreviousSegmentIndex = segTree;
             IsPreviousDataCacheValid = true;
+            LoadedPreviousCacheKey = PreviousDataSource != null && PreviousDataSource.IsValid
+                ? PreviousDataSource.GetCacheKey()
+                : string.Empty;
             IsHomologousBindingValid = false;
         }
 
@@ -553,6 +585,7 @@ namespace process_pipeline.Core.DataSource
         public void InvalidatePreviousData()
         {
             IsPreviousDataCacheValid = false;
+            LoadedPreviousCacheKey = string.Empty;
             IsHomologousBindingValid = false;
             PreviousAttributeLinksByHandle = null;
         }

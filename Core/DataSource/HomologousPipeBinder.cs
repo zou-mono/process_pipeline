@@ -72,7 +72,7 @@ namespace process_pipeline.Core.DataSource
             if (!forceRebind &&
                 explicitPreviousDb == null &&
                 preloadedPreviousLinks == null &&
-                ctx.IsPreviousDataCacheValid &&
+                ctx.IsPreviousDataCacheCurrent() &&
                 ctx.IsHomologousBindingValid)
             {
                 return ctx.PlanPipesById.Values.Count(p => p != null && p.HasHomologousPreviousMatch);
@@ -299,7 +299,7 @@ namespace process_pipeline.Core.DataSource
             IDictionary<string, AttributeLinkResolution> preloadedLinks = null)
         {
             if (preloadedLinks != null &&
-                ctx.IsPreviousDataCacheValid &&
+                ctx.IsPreviousDataCacheCurrent() &&
                 ctx.PreviousPolylines != null &&
                 ctx.PreviousPolylines.Count > 0)
             {
@@ -311,7 +311,7 @@ namespace process_pipeline.Core.DataSource
 
             if (!forceReload &&
                 explicitPreviousDb == null &&
-                ctx.IsPreviousDataCacheValid &&
+                ctx.IsPreviousDataCacheCurrent() &&
                 ctx.PreviousAttributeLinksByHandle != null &&
                 ctx.PreviousPolylines != null &&
                 ctx.PreviousPolylines.Count > 0)

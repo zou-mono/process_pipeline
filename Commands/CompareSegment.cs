@@ -367,7 +367,7 @@ namespace process_pipeline.Commands
             }
 
             // 当上版数据缓存已被标记失效（或外部文件修改时间戳变化）时，自动重新加载最新上版数据
-            bool forceReloadPrev = !datasetContext.IsPreviousDataCacheValid;
+            bool forceReloadPrev = !datasetContext.IsPreviousDataCacheCurrent();
 
             CompareSegmentCheckReport latestReport = InspectPlanVsPreviousData(
                 datasetContext,
@@ -1077,7 +1077,7 @@ namespace process_pipeline.Commands
             AcadDb.Database explicitPreviousDb,
             bool forceReload)
         {
-            if (!forceReload && ctx.IsPreviousDataCacheValid && ctx.PreviousPolylines != null && ctx.PreviousPolylines.Count > 0)
+            if (!forceReload && ctx.IsPreviousDataCacheCurrent() && ctx.PreviousPolylines != null && ctx.PreviousPolylines.Count > 0)
             {
                 return;
             }

@@ -1117,6 +1117,73 @@ namespace Cad.Plugin
                     AssertTrue(
                         newDirPriorityOk && fallbackRememberedOk && xrefPairO1Ok,
                         "[同目录优先嗅探 + Xref O(1) 查询] 新目录优先命中同级上版/勘测文件不串台、无同级文件时精准回退历史记忆路径，且 Xref O(1) 状态查询准确");
+
+                    // 场景 11：验证跨标签页 / 跨进程修改并保存上版数据后，外部参照与后台缓存按文件指纹自动重载/失效
+                    Logger.Info("--- 场景 11：验证外部参照与后台缓存跨标签页/跨进程修改保存自动联动更新 ---");
+                    using (var syncHostDb = new Database(false, true))
+                    {
+                        syncHostDb.ReadDwgFile(newPlan, FileOpenMode.OpenForReadAndAllShare, true, "");
+                        var syncCtx = new process_pipeline.Core.DataSource.PipeDatasetContext
+                        {
+                            PreviousDataSource = new process_pipeline.Core.DataSource.DataSourceDescriptor
+                            {
+                                Kind = process_pipeline.Core.DataSource.DataSourceKind.ExternalDwgFile,
+                                FilePath = newPrev,
+                                DisplayName = "上版数据.dwg",
+                                PipeLayers = new List<string>(CadConfig.PreviousData.PipeLayers),
+                                AttachmentLayers = new List<string>(CadConfig.PreviousData.AttributeLayers)
+                            }
+                        };
+                        syncCtx.UpdatePreviousDataset(new List<process_pipeline.Models.CadPolyline>());
+
+                        var xrefMgr11 = new process_pipeline.Core.Maintenance.WorkbenchXrefManager();
+                        xrefMgr11.AttachOrUpdateOverlayXref(
+                            syncHostDb,
+                            newPrev,
+                            process_pipeline.Core.Maintenance.WorkbenchXrefManager.DefaultPreviousXrefName,
+                            forceVisible: true);
+
+                        // 1) 未修改外部文件前：缓存保持有效且 ReloadModifiedReferenceXrefsIfNeeded 零开销跳过
+                        bool unchangedBeforeOk =
+                            syncCtx.IsPreviousDataCacheCurrent() &&
+                            xrefMgr11.ReloadModifiedReferenceXrefsIfNeeded(syncHostDb, syncCtx).Count == 0;
+
+                        // 2) 模拟在另一标签页或外部 CAD 进程修改并保存上版数据 DWG（向模型空间追加一条曲线并写回磁盘）
+                        string tempSavePath = newPrev + ".tmp_save.dwg";
+                        using (var extPrevDb = new Database(false, true))
+                        {
+                            extPrevDb.ReadDwgFile(newPrev, FileOpenMode.OpenForReadAndAllShare, true, "");
+                            extPrevDb.CloseInput(true);
+                            using (Transaction trExt = extPrevDb.TransactionManager.StartTransaction())
+                            {
+                                var btExt = (BlockTable)trExt.GetObject(extPrevDb.BlockTableId, OpenMode.ForRead);
+                                var msExt = (BlockTableRecord)trExt.GetObject(btExt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+                                var extraLine = new Line(
+                                    new Autodesk.AutoCAD.Geometry.Point3d(0, 0, 0),
+                                    new Autodesk.AutoCAD.Geometry.Point3d(10, 0, 0));
+                                extraLine.SetDatabaseDefaults(extPrevDb);
+                                msExt.AppendEntity(extraLine);
+                                trExt.AddNewlyCreatedDBObject(extraLine, true);
+                                trExt.Commit();
+                            }
+                            extPrevDb.SaveAs(tempSavePath, DwgVersion.Current);
+                        }
+                        File.Copy(tempSavePath, newPrev, true);
+                        File.Delete(tempSavePath);
+                        // 显式前推 2 秒修改时间，防止测试在 10ms 内高速执行导致文件系统时间粒度一致
+                        File.SetLastWriteTimeUtc(newPrev, DateTime.UtcNow.AddSeconds(2));
+
+                        // 3) 校验后台缓存自动失效 + 外部参照自动重载 + 二次调用零重复重载
+                        bool cacheAutoInvalidated = !syncCtx.IsPreviousDataCacheCurrent() && !syncCtx.IsPreviousDataCacheValid;
+                        var reloadedList = xrefMgr11.ReloadModifiedReferenceXrefsIfNeeded(syncHostDb, syncCtx);
+                        bool xrefAutoReloaded = reloadedList.Count == 1 &&
+                                                string.Equals(reloadedList[0], process_pipeline.Core.Maintenance.WorkbenchXrefManager.DefaultPreviousXrefName, StringComparison.OrdinalIgnoreCase);
+                        bool noDuplicateReload = xrefMgr11.ReloadModifiedReferenceXrefsIfNeeded(syncHostDb, syncCtx).Count == 0;
+
+                        AssertTrue(
+                            unchangedBeforeOk && cacheAutoInvalidated && xrefAutoReloaded && noDuplicateReload,
+                            $"[跨进程/跨标签页自动联动] unchanged={unchangedBeforeOk}, cacheInv={cacheAutoInvalidated}, xrefReload={xrefAutoReloaded}(cnt={reloadedList.Count}), noDup={noDuplicateReload}, warn={string.Join(";", xrefMgr11.LastWarnings)}");
+                    }
                 }
                 finally
                 {
