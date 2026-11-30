@@ -53,6 +53,8 @@ namespace Cad.Plugin
             RunCase("12.1-02 ucPipeAttributeWindow WPF STA 真实实例化与交互筛选冒烟", TestWpfStaInstantiationAndFiltering);
             RunCase("12.1-03 上版数据 ws 块定义原始从上到下 19 字段顺序提取校验", TestWsOriginalFieldOrderFromPreviousDwg);
             RunCase("12.1-04 新版数据基础台账加载、图层筛选与关键字搜索校验", TestBasicLoaderOnRealPlanDrawing);
+            RunCase("12.2-01 左侧树点击管线编号自动定位与开关控制校验", TestTreeClickAutoZoomAndToggle);
+            RunCase("12.2-02 CAD 图面点选管线及绑定块双向同步与自动放宽筛选校验", TestCadSelectionBidirectionalSync);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -244,6 +246,127 @@ namespace Cad.Plugin
                     $"管线 [{sampleRec.PipeHandle}] LEN 字段应自动计算几何长度");
 
                 Logger.Info($"[12.1-04] 新版数据基础台账加载完成：共 {snapshot.Records.Count} 条管线，{snapshot.AvailableLayers.Count} 个图层，字段来源：{snapshot.SchemaSourceDescription}");
+            }
+        }
+
+        private static void TestTreeClickAutoZoomAndToggle()
+        {
+            System.Exception threadException = null;
+            var staThread = new Thread(() =>
+            {
+                try
+                {
+                    var control = new ucPipeAttributeWindow();
+                    var vm = control.ViewModel;
+                    var locatedCalls = new List<(string Handle, bool Zoom)>();
+                    vm.LocateInCadHook = (rec, zoom) => locatedCalls.Add((rec.PipeHandle, zoom));
+
+                    var schemas = PipeAttributeSchemaReader.CreateDefaultSchemas();
+                    var snapshot = new PipeAttributeSnapshot
+                    {
+                        BlockName = "ws",
+                        FieldSchemas = schemas,
+                        AvailableLayers = new List<string> { "3-污水管-现状" },
+                        Records = new List<PipeAttributeRecord>
+                        {
+                            new PipeAttributeRecord
+                            {
+                                PipeHandle = "105",
+                                LayerName = "3-污水管-现状",
+                                GroupState = PipeAttributeGroupState.PendingCheck,
+                                Fields = schemas.Select(s => new PipeAttributeFieldEntry { Tag = s.Tag, DisplayName = s.DisplayLabel, OrderIndex = s.OrderIndex }).ToList()
+                            },
+                            new PipeAttributeRecord
+                            {
+                                PipeHandle = "106",
+                                LayerName = "3-污水管-现状",
+                                GroupState = PipeAttributeGroupState.PendingUpdate,
+                                Fields = schemas.Select(s => new PipeAttributeFieldEntry { Tag = s.Tag, DisplayName = s.DisplayLabel, OrderIndex = s.OrderIndex }).ToList()
+                            }
+                        }
+                    };
+
+                    vm.LoadSnapshot(snapshot);
+                    AssertTrue(locatedCalls.Count == 0, "初始加载自动选中首行时不应主动跳转用户 CAD 视口");
+                    AssertTrue(vm.AutoZoomOnSelect, "点击编号自动定位开关应默认开启");
+
+                    // 模拟用户点击节点 106 -> 应触发 zoom = true
+                    var node106 = vm.TreeNodes[1].Children[0];
+                    vm.OnTreeSelectionChanged(node106, userInitiated: true);
+                    AssertTrue(locatedCalls.Count == 1 && locatedCalls[0].Handle == "106" && locatedCalls[0].Zoom,
+                        "开启自动定位时点击树节点应触发缩放跳转定位");
+
+                    // 关闭自动定位后点击节点 105 -> 高亮但不缩放 (zoom = false)
+                    vm.ToggleAutoZoomCommand.Execute(null);
+                    AssertTrue(!vm.AutoZoomOnSelect, "切换自动定位开关应变为关闭");
+                    var node105 = vm.TreeNodes[0].Children[0];
+                    vm.OnTreeSelectionChanged(node105, userInitiated: true);
+                    AssertTrue(locatedCalls.Count == 2 && locatedCalls[1].Handle == "105" && !locatedCalls[1].Zoom,
+                        "关闭自动定位时点击树节点应仅高亮不强制缩放");
+
+                    // 手动执行定位命令 -> 强制 zoom = true
+                    vm.LocateSelectedPipeCommand.Execute(null);
+                    AssertTrue(locatedCalls.Count == 3 && locatedCalls[2].Handle == "105" && locatedCalls[2].Zoom,
+                        "手动执行定位命令应强制缩放跳转");
+                }
+                catch (System.Exception ex)
+                {
+                    threadException = ex;
+                }
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.Start();
+            staThread.Join();
+            if (threadException != null) throw threadException;
+        }
+
+        private static void TestCadSelectionBidirectionalSync()
+        {
+            string planDwgPath = ResolveDataFilePath("新版数据.dwg");
+            using (var planDb = new Database(false, true))
+            {
+                planDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                planDb.CloseInput(true);
+
+                var snapshot = PipeAttributeBasicLoader.LoadSnapshot(planDb);
+                AssertTrue(snapshot.Records.Count >= 2, "测试图纸至少需包含 2 条管线");
+
+                var recA = snapshot.Records[0];
+                var recB = snapshot.Records.FirstOrDefault(r => !string.Equals(r.LayerName, recA.LayerName, StringComparison.OrdinalIgnoreCase))
+                    ?? snapshot.Records[1];
+
+                // 为 recB 附加模拟绑定块 ObjectId 验证点击块也能反查定位
+                recB.BlockId = recA.PipeId == recB.PipeId ? ObjectId.Null : snapshot.Records[snapshot.Records.Count - 1].PipeId;
+                ObjectId simulatedBlockId = recB.BlockId;
+                // 避免与最后一条管线的 PipeId 碰撞，从记录表移除最后一条用于独立测试块反查
+                if (!simulatedBlockId.IsNull)
+                {
+                    snapshot.Records.RemoveAt(snapshot.Records.Count - 1);
+                }
+
+                var vm = new PipeAttributeWindowViewModel();
+                int cadLocateCallCount = 0;
+                vm.LocateInCadHook = (_, __) => cadLocateCallCount++;
+
+                vm.LoadSnapshot(snapshot);
+                // 先限定只看 recA 的图层，隐藏 recB
+                vm.SelectedLayerFilter = recA.LayerName;
+
+                // 模拟在 CAD 图面直接点击 recB 的管线 -> 应自动放宽图层筛选并选中 recB，且不反跳回 CAD
+                bool okByPipe = vm.SelectByCadObjectIds(new[] { recB.PipeId });
+                AssertTrue(okByPipe, "图面选中 recB 管线应成功同步至属性面板");
+                AssertTrue(string.Equals(vm.SelectedTreeNode?.Record?.PipeHandle, recB.PipeHandle, StringComparison.OrdinalIgnoreCase),
+                    "面板应同步选中 recB 句柄");
+                AssertTrue(cadLocateCallCount == 0, "来自 CAD 图面的选择同步不应反向触发自动缩放");
+
+                // 模拟在 CAD 图面直接点击 recB 绑定的 ws 块 -> 同样应定位到 recB
+                vm.SelectPipeByHandle(recA.PipeHandle, fromCadSelection: true);
+                if (!simulatedBlockId.IsNull)
+                {
+                    bool okByBlock = vm.SelectByCadObjectIds(new[] { simulatedBlockId });
+                    AssertTrue(okByBlock && string.Equals(vm.SelectedTreeNode?.Record?.PipeHandle, recB.PipeHandle, StringComparison.OrdinalIgnoreCase),
+                        "图面点击已绑定 ws 属性块时应同步定位至对应管线");
+                }
             }
         }
 

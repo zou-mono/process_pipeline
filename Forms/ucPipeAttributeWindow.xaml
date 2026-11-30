@@ -260,6 +260,7 @@
 
   <i:Interaction.Behaviors>
     <core:CadThemeBehavior/>
+    <core:CadSelectionSyncBehavior OnCadSelectionChanged="{Binding CadSelectionChangedCommand}"/>
   </i:Interaction.Behaviors>
 
   <Grid Background="{DynamicResource Brush.Palette.ContainerBackground}">
@@ -393,7 +394,44 @@
                     Grid.Row="1"
                     ItemsSource="{Binding TreeNodes}"
                     SelectedItemChanged="TreeView_SelectedItemChanged"
+                    PreviewMouseRightButtonDown="TreeView_PreviewMouseRightButtonDown"
+                    MouseDoubleClick="TreeView_MouseDoubleClick"
                     Style="{StaticResource AttrTreeViewStyle}">
+            <TreeView.ContextMenu>
+              <ContextMenu Style="{StaticResource CadContextMenuStyle}">
+                <ContextMenu.Resources>
+                  <ResourceDictionary>
+                    <ResourceDictionary.MergedDictionaries>
+                      <ResourceDictionary Source="/process_pipeline;component/Themes/App.xaml"/>
+                    </ResourceDictionary.MergedDictionaries>
+                  </ResourceDictionary>
+                </ContextMenu.Resources>
+                <MenuItem Header="定位至管线范围"
+                          Command="{Binding LocateSelectedPipeCommand}"
+                          Visibility="{Binding HasSinglePipeSelectionVisibility}">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.ZoomTarget}" Width="16" Height="16" Focusable="False"/>
+                  </MenuItem.Icon>
+                </MenuItem>
+                <MenuItem Header="点击编号自动定位"
+                          Command="{Binding ToggleAutoZoomCommand}"
+                          StaysOpenOnClick="True">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.CheckMarkSmall}"
+                                    Width="12" Height="12"
+                                    HorizontalAlignment="Center" VerticalAlignment="Center"
+                                    Focusable="False"
+                                    Visibility="{Binding AutoZoomCheckVisibility}"/>
+                  </MenuItem.Icon>
+                </MenuItem>
+                <Separator Style="{StaticResource CadContextMenuSeparatorStyle}"/>
+                <MenuItem Header="刷新属性台账" Command="{Binding RefreshCommand}">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.Refresh}" Width="16" Height="16" Focusable="False"/>
+                  </MenuItem.Icon>
+                </MenuItem>
+              </ContextMenu>
+            </TreeView.ContextMenu>
             <TreeView.ItemTemplate>
               <HierarchicalDataTemplate ItemsSource="{Binding Children}">
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center" ToolTip="{Binding NodeToolTip}">

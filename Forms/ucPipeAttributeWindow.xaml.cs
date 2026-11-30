@@ -8,12 +8,19 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.EditorInput;
+using process_pipeline.Commands;
 using process_pipeline.Core;
 using process_pipeline.Core.AttributeEditor;
+using process_pipeline.Core.Config;
+using process_pipeline.Core.Maintenance;
 using process_pipeline.Models;
 using process_pipeline.Themes;
+using process_pipeline.Utils;
 using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
+using Database = Autodesk.AutoCAD.DatabaseServices.Database;
 using Visibility = System.Windows.Visibility;
 
 namespace process_pipeline.Forms
@@ -32,6 +39,7 @@ namespace process_pipeline.Forms
             InitializeComponent();
             CadThemes.ApplyCadTheme(this);
             DataContext = _vm;
+            _vm.RequestBringNodeIntoView += OnRequestBringNodeIntoView;
         }
 
         public void LoadFromDatabase(Database db, Database explicitTemplateDb = null, string explicitTemplateDwgPath = null)
@@ -46,7 +54,72 @@ namespace process_pipeline.Forms
 
         private void TreeView_SelectedItemChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
         {
-            _vm.OnTreeSelectionChanged(e.NewValue as PipeAttrTreeNodeVm);
+            _vm.OnTreeSelectionChanged(e.NewValue as PipeAttrTreeNodeVm, userInitiated: true);
+        }
+
+        private void TreeView_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            var dep = e.OriginalSource as DependencyObject;
+            while (dep != null && !(dep is TreeViewItem))
+            {
+                dep = VisualTreeHelper.GetParent(dep);
+            }
+
+            if (dep is TreeViewItem item)
+            {
+                item.Focus();
+                item.IsSelected = true;
+            }
+        }
+
+        private void TreeView_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+        {
+            if (_vm.SelectedTreeNode != null && !_vm.SelectedTreeNode.IsGroupHeader)
+            {
+                _vm.LocateSelectedPipe(forceZoom: true);
+                e.Handled = true;
+            }
+        }
+
+        private void OnRequestBringNodeIntoView(PipeAttrTreeNodeVm targetNode)
+        {
+            if (targetNode == null || tvPipes == null)
+                return;
+
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                try
+                {
+                    var tvi = FindTreeViewItemContainer(tvPipes, targetNode);
+                    tvi?.BringIntoView();
+                }
+                catch
+                {
+                    // 忽略容器尚未生成时的滚动定位异常
+                }
+            }), System.Windows.Threading.DispatcherPriority.Background);
+        }
+
+        private static TreeViewItem FindTreeViewItemContainer(ItemsControl parent, object targetItem)
+        {
+            if (parent == null || targetItem == null)
+                return null;
+
+            if (parent.ItemContainerGenerator.ContainerFromItem(targetItem) is TreeViewItem direct)
+                return direct;
+
+            for (int i = 0; i < parent.Items.Count; i++)
+            {
+                if (parent.ItemContainerGenerator.ContainerFromIndex(i) is TreeViewItem childContainer)
+                {
+                    childContainer.ApplyTemplate();
+                    var found = FindTreeViewItemContainer(childContainer, targetItem);
+                    if (found != null)
+                        return found;
+                }
+            }
+
+            return null;
         }
     }
 
@@ -62,10 +135,20 @@ namespace process_pipeline.Forms
         private string _selectedLayerFilter = AllLayersOption;
         private string _searchKeyword = string.Empty;
         private PipeAttrTreeNodeVm _selectedTreeNode;
+        private bool _autoZoomOnSelect = true;
+        private bool _isSyncingTreeToCad;
+        private bool _isSyncingCadToTree;
         private string _pipeListHeaderText = "管线列表 (0)";
         private string _statusSummaryText = "暂未加载管线数据";
         private string _emptyDetailHintText = "请点击左侧管线编号查看属性";
         private Visibility _emptyDetailHintVisibility = Visibility.Visible;
+
+        public event Action<PipeAttrTreeNodeVm> RequestBringNodeIntoView;
+
+        /// <summary>
+        /// 测试可注入定位钩子（为 null 时调用真实 AutoCAD 定位与瞬态高亮）。
+        /// </summary>
+        public Action<PipeAttributeRecord, bool> LocateInCadHook { get; set; }
 
         public ObservableCollection<string> LayerFilterOptions { get; } = new ObservableCollection<string> { AllLayersOption };
         public ObservableCollection<PipeAttrTreeNodeVm> TreeNodes { get; } = new ObservableCollection<PipeAttrTreeNodeVm>();
@@ -73,13 +156,40 @@ namespace process_pipeline.Forms
 
         public ICommand RefreshCommand { get; }
         public ICommand ClearSearchCommand { get; }
+        public ICommand LocateSelectedPipeCommand { get; }
+        public ICommand ToggleAutoZoomCommand { get; }
+        public ICommand CadSelectionChangedCommand { get; }
 
         public PipeAttributeWindowViewModel()
         {
             RefreshCommand = new RelayCommand(_ => RefreshCurrentDatabase());
             ClearSearchCommand = new RelayCommand(_ => SearchKeyword = string.Empty);
+            LocateSelectedPipeCommand = new RelayCommand(_ => LocateSelectedPipe(forceZoom: true), _ => HasSinglePipeSelection);
+            ToggleAutoZoomCommand = new RelayCommand(_ => AutoZoomOnSelect = !AutoZoomOnSelect);
+            CadSelectionChangedCommand = new RelayCommand(_ => OnCadImpliedSelectionChanged());
             RebuildEmptyPlaceholderTree();
         }
+
+        public bool AutoZoomOnSelect
+        {
+            get => _autoZoomOnSelect;
+            set
+            {
+                if (SetField(ref _autoZoomOnSelect, value))
+                {
+                    OnPropertyChanged(nameof(AutoZoomCheckVisibility));
+                }
+            }
+        }
+
+        public Visibility AutoZoomCheckVisibility =>
+            _autoZoomOnSelect ? Visibility.Visible : Visibility.Hidden;
+
+        public bool HasSinglePipeSelection =>
+            _selectedTreeNode != null && !_selectedTreeNode.IsGroupHeader && _selectedTreeNode.Record != null;
+
+        public Visibility HasSinglePipeSelectionVisibility =>
+            HasSinglePipeSelection ? Visibility.Visible : Visibility.Collapsed;
 
         public string SelectedLayerFilter
         {
@@ -201,9 +311,12 @@ namespace process_pipeline.Forms
             RebuildFilteredTree();
         }
 
-        public void OnTreeSelectionChanged(PipeAttrTreeNodeVm node)
+        public void OnTreeSelectionChanged(PipeAttrTreeNodeVm node, bool userInitiated = false)
         {
             SelectedTreeNode = node;
+            OnPropertyChanged(nameof(HasSinglePipeSelection));
+            OnPropertyChanged(nameof(HasSinglePipeSelectionVisibility));
+            (LocateSelectedPipeCommand as RelayCommand)?.RaiseCanExecuteChanged();
             CurrentAttributeRows.Clear();
 
             if (node == null)
@@ -234,6 +347,221 @@ namespace process_pipeline.Forms
                 CurrentAttributeRows.Add(new PipeAttrFieldRowVm(field));
             }
             EmptyDetailHintVisibility = Visibility.Collapsed;
+
+            // 用户在左侧树点击具体管线编号时，立即高亮并按开关决定是否自动缩放跳转至管线空间范围
+            if (userInitiated && !_isSyncingCadToTree)
+            {
+                LocateRecordInCad(node.Record, zoomToExtents: _autoZoomOnSelect);
+            }
+        }
+
+        public void LocateSelectedPipe(bool forceZoom = true)
+        {
+            if (_selectedTreeNode == null || _selectedTreeNode.IsGroupHeader || _selectedTreeNode.Record == null)
+                return;
+
+            LocateRecordInCad(_selectedTreeNode.Record, zoomToExtents: forceZoom);
+        }
+
+        private void LocateRecordInCad(PipeAttributeRecord record, bool zoomToExtents)
+        {
+            if (record == null)
+                return;
+
+            if (LocateInCadHook != null)
+            {
+                LocateInCadHook(record, zoomToExtents);
+                return;
+            }
+
+            if (ConfigManager.IsHeadlessOrSuppressedUi)
+                return;
+
+            Document doc = AcadApp.DocumentManager?.MdiActiveDocument;
+            if (doc == null || doc.Database == null || doc.Editor == null)
+                return;
+
+            if (record.PipeId.IsNull || !record.PipeId.IsValid || record.PipeId.IsErased)
+                return;
+
+            if (!WorkbenchXrefManager.IsSameDatabase(record.PipeId.Database, doc.Database))
+                return;
+
+            _isSyncingTreeToCad = true;
+            try
+            {
+                using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(doc.Database))
+                {
+                    // 1. 绘制瞬态高亮（主目标管线 + 已绑定 ws 属性块外框 + 句柄标签）
+                    var issuePreview = new CheckIssueItem
+                    {
+                        IssueId = $"PIPEATTR:{record.PipeHandle}",
+                        RuleId = "PIPEATTR",
+                        RuleName = "管线属性编辑",
+                        TargetObjectId = record.PipeId,
+                        TargetHandle = record.PipeHandle,
+                        LayerName = record.LayerName
+                    };
+                    if (record.HasBoundBlock && !record.BlockId.IsNull && record.BlockId.IsValid && !record.BlockId.IsErased)
+                    {
+                        issuePreview.RelatedObjectIds.Add(record.BlockId);
+                    }
+                    GraphicManager.DrawIssueHighlights(doc.Database, new[] { issuePreview });
+
+                    // 2. 选中并按需缩放跳转至管线空间范围
+                    var selector = new SelectByHandleService(doc.Database, doc.Editor);
+                    var extraZoomIds = record.HasBoundBlock && !record.BlockId.IsNull && record.BlockId.IsValid && !record.BlockId.IsErased
+                        ? new[] { record.BlockId }
+                        : null;
+                    selector.SelectByHandles(new[] { record.PipeId }, bZoomToExtent: zoomToExtents, additionalZoomObjs: extraZoomIds);
+                }
+            }
+            catch (Exception ex)
+            {
+                NLog.LogManager.GetCurrentClassLogger().Warn(ex, $"定位管线 [{record.PipeHandle}] 失败");
+            }
+            finally
+            {
+                _isSyncingTreeToCad = false;
+            }
+        }
+
+        private void OnCadImpliedSelectionChanged()
+        {
+            if (_isSyncingTreeToCad || ConfigManager.IsHeadlessOrSuppressedUi)
+                return;
+
+            Document doc = AcadApp.DocumentManager?.MdiActiveDocument;
+            if (doc == null || doc.Editor == null)
+                return;
+
+            if (_activeDatabase != null && !WorkbenchXrefManager.IsSameDatabase(doc.Database, _activeDatabase))
+                return;
+
+            try
+            {
+                PromptSelectionResult sel = doc.Editor.SelectImplied();
+                if (sel == null || sel.Status != PromptStatus.OK || sel.Value == null || sel.Value.Count == 0)
+                    return;
+
+                ObjectId[] ids = sel.Value.GetObjectIds();
+                if (ids != null && ids.Length > 0)
+                {
+                    SelectByCadObjectIds(ids);
+                }
+            }
+            catch
+            {
+                // 忽略 CAD 选择集瞬间不可用异常
+            }
+        }
+
+        /// <summary>
+        /// CAD 图面点选/框选同步至属性面板：支持通过管线 ObjectId 或其已绑定 ws 块 ObjectId 反向定位。
+        /// 若目标管线被当前图层或搜索条件隐藏，自动放宽筛选确保图面选中项 100% 可见。
+        /// </summary>
+        public bool SelectByCadObjectIds(IReadOnlyCollection<ObjectId> selectedIds)
+        {
+            if (selectedIds == null || selectedIds.Count == 0 || _snapshot?.Records == null || _snapshot.Records.Count == 0)
+                return false;
+
+            var idSet = new HashSet<ObjectId>(selectedIds.Where(id => !id.IsNull));
+            if (idSet.Count == 0)
+                return false;
+
+            PipeAttributeRecord matchedRecord = _snapshot.Records.FirstOrDefault(r =>
+                r != null &&
+                ((!r.PipeId.IsNull && idSet.Contains(r.PipeId)) ||
+                 (!r.BlockId.IsNull && idSet.Contains(r.BlockId))));
+
+            if (matchedRecord == null)
+                return false;
+
+            return SelectPipeByHandle(matchedRecord.PipeHandle, fromCadSelection: true);
+        }
+
+        /// <summary>
+        /// 按句柄在左侧树中定位并选中指定管线（若当前筛选隐藏了该管线则自动清除冲突筛选）。
+        /// </summary>
+        public bool SelectPipeByHandle(string pipeHandle, bool fromCadSelection = false)
+        {
+            if (string.IsNullOrWhiteSpace(pipeHandle))
+                return false;
+
+            string targetHandle = pipeHandle.Trim();
+            PipeAttrTreeNodeVm foundLeaf = FindLeafNodeByHandle(targetHandle);
+
+            if (foundLeaf == null)
+            {
+                bool existsInAll = _snapshot?.Records != null &&
+                    _snapshot.Records.Any(r => r != null && string.Equals(r.PipeHandle, targetHandle, StringComparison.OrdinalIgnoreCase));
+                if (!existsInAll)
+                    return false;
+
+                // 自动放宽图层与搜索条件，确保目标管线可见
+                _selectedLayerFilter = AllLayersOption;
+                _searchKeyword = string.Empty;
+                OnPropertyChanged(nameof(SelectedLayerFilter));
+                OnPropertyChanged(nameof(SearchKeyword));
+                OnPropertyChanged(nameof(SearchPlaceholderVisibility));
+                OnPropertyChanged(nameof(ClearSearchVisibility));
+                RebuildFilteredTree();
+
+                foundLeaf = FindLeafNodeByHandle(targetHandle);
+                if (foundLeaf == null)
+                    return false;
+            }
+
+            _isSyncingCadToTree = fromCadSelection;
+            try
+            {
+                foreach (var group in TreeNodes)
+                {
+                    if (group.Children.Contains(foundLeaf))
+                    {
+                        group.IsExpanded = true;
+                        break;
+                    }
+                }
+
+                ClearAllTreeSelectionFlags();
+                foundLeaf.IsSelected = true;
+                OnTreeSelectionChanged(foundLeaf, userInitiated: !fromCadSelection);
+                RequestBringNodeIntoView?.Invoke(foundLeaf);
+                return true;
+            }
+            finally
+            {
+                _isSyncingCadToTree = false;
+            }
+        }
+
+        private PipeAttrTreeNodeVm FindLeafNodeByHandle(string handle)
+        {
+            foreach (var group in TreeNodes)
+            {
+                foreach (var child in group.Children)
+                {
+                    if (child.Record != null &&
+                        string.Equals(child.Record.PipeHandle, handle, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return child;
+                    }
+                }
+            }
+            return null;
+        }
+
+        private void ClearAllTreeSelectionFlags()
+        {
+            foreach (var group in TreeNodes)
+            {
+                group.IsSelected = false;
+                foreach (var child in group.Children)
+                {
+                    child.IsSelected = false;
+                }
+            }
         }
 
         private void RebuildFilteredTree()
