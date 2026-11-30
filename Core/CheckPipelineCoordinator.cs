@@ -72,7 +72,7 @@ namespace process_pipeline.Core
             new CheckRuleOptionItem
             {
                 RuleId = PlanDataCheckService.DefaultRuleId,
-                DisplayName = "新版数据核查 (CHKCUR)",
+                DisplayName = "1. 新版数据核查 (CHKCUR)",
                 CommandName = "CHKCUR",
                 RequiresPreviousData = false,
                 RequiresSurveyData = false,
@@ -81,7 +81,7 @@ namespace process_pipeline.Core
             new CheckRuleOptionItem
             {
                 RuleId = MatchGroupService.DefaultRuleId,
-                DisplayName = "图属标注核查 (CHKATTR)",
+                DisplayName = "2. 图属标注核查 (CHKATTR)",
                 CommandName = "CHKATTR",
                 RequiresPreviousData = false,
                 RequiresSurveyData = false,
@@ -90,7 +90,7 @@ namespace process_pipeline.Core
             new CheckRuleOptionItem
             {
                 RuleId = FlowArrowRuleId,
-                DisplayName = "流向箭头核查 (CHKFLOW)",
+                DisplayName = "3. 流向箭头核查 (CHKFLOW)",
                 CommandName = "CHKFLOW",
                 RequiresPreviousData = false,
                 RequiresSurveyData = false,
@@ -99,7 +99,7 @@ namespace process_pipeline.Core
             new CheckRuleOptionItem
             {
                 RuleId = MaintainPipeService.DefaultRuleId,
-                DisplayName = "业务规则核查 (CHKRULE)",
+                DisplayName = "4. 业务规则核查 (CHKRULE)",
                 CommandName = "CHKRULE",
                 RequiresPreviousData = true,
                 RequiresSurveyData = true,
@@ -108,7 +108,7 @@ namespace process_pipeline.Core
             new CheckRuleOptionItem
             {
                 RuleId = QualityCheckService.DefaultRuleId,
-                DisplayName = "成果质量核验 (CHKQUAL)",
+                DisplayName = "5. 成果质量核验 (CHKQUAL)",
                 CommandName = "CHKQUAL",
                 RequiresPreviousData = false,
                 RequiresSurveyData = false,

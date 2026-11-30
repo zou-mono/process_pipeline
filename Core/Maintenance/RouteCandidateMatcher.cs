@@ -82,6 +82,22 @@ namespace process_pipeline.Core.Maintenance
         public Dictionary<string, string> ClaimedPreviousBByHandle { get; set; } =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>
+        /// 若本条规划管线因前置核查未通过而被短路阻断（如 CheckPlan 图层不合规或 MatchGroup 缺文字标注），
+        /// 记录对应前置规则 ID（如 "CheckPlan" / "MatchGroup"），供右键菜单上下文感知透出就地修复项。
+        /// </summary>
+        public string PreconditionStage { get; set; } = string.Empty;
+
+        /// <summary>
+        /// 从共享数据准备层（PipeDatasetContext.LastPlanTextMatchSummary）透传的前置文字标注匹配详情（含候选标注与占用管线）。
+        /// </summary>
+        public PipeAttachmentMatchItem PreconditionTextMatchItem { get; set; }
+
+        /// <summary>
+        /// 从共享数据准备层（PipeDatasetContext.LastPlanDataCheckReport）透传的前置新版数据规范异常详情。
+        /// </summary>
+        public PreCheckItem PreconditionPlanCheckItem { get; set; }
+
         public ReviewCaseCandidate ResolveSelectedCandidate()
         {
             if (Evaluation == null)
@@ -266,7 +282,7 @@ namespace process_pipeline.Core.Maintenance
                 forceRebind: true,
                 preloadedPreviousLinks: prevLinksByHandle.Count > 0 ? prevLinksByHandle : null);
 
-            // 3. 调用 MatchPipeService 获取规划 A 与拓扑合并后勘测管 C 的分段匹配报告
+            // 3. 调用 MatchPipeService 获取规划 A 与拓扑合并后勘测管 C 的分段匹配报告（复用步骤 2 刚采集完成的共享规划管线与文字标注准备层，零重复扫描）
             var matchPipeService = new MatchPipeService(planDb, null)
             {
                 OverrideSurveyDatabase = explicitSurveyDb
@@ -275,7 +291,8 @@ namespace process_pipeline.Core.Maintenance
                 ctx,
                 explicitSurveyDb,
                 existingIssuesById: null,
-                progress: progress);
+                progress: progress,
+                reusePreparedPlanContext: true);
 
             string planDwgPath = SafeGetDbPath(planDb);
             string surveyDwgPath = explicitSurveyDb != null
@@ -337,9 +354,11 @@ namespace process_pipeline.Core.Maintenance
                 }
             }
 
-            // 5. 汇总已被已修复（Resolved）规划管线占用的上版 B 句柄，逐条组装规划管线 A 的 RouteMatchContext 并执行规则引擎评估
+            // 5. 汇总已被已修复（Resolved）规划管线占用的上版 B 句柄，并索引共享准备层中的前置 CHKCUR/CHKATTR 异常详情（O(1) 零重复扫描）
             var hostSession = DocumentSessionManager.GetOrCreateSession(planDb);
             var claimedBMap = SourceRoleRegistry.CollectClaimedPreviousBMap(planDb, hostSession?.ExecutedMaintenanceReceipts);
+            var preconditionTextByPipeId = BuildPreconditionTextLookup(ctx.LastPlanTextMatchSummary);
+            var preconditionPlanByPipeId = BuildPreconditionPlanLookup(ctx.LastPlanDataCheckReport);
 
             foreach (EnrichedPlanPipeInfo planInfo in orderedPlanPipes)
             {
@@ -508,6 +527,9 @@ namespace process_pipeline.Core.Maintenance
                 ApplySelectedCaseOverride(eval, userOverride);
 
                 Point3d repLocation = GetMidPointOfLineString(planInfo.Polyline.Geometry);
+                preconditionTextByPipeId.TryGetValue(planInfo.PipeId, out PipeAttachmentMatchItem preTextItem);
+                preconditionPlanByPipeId.TryGetValue(planInfo.PipeId, out PreCheckItem prePlanItem);
+
                 var payload = new MaintenanceIssuePayload
                 {
                     ReviewId = routeCtx.ReviewId,
@@ -520,7 +542,9 @@ namespace process_pipeline.Core.Maintenance
                     UserOverride = userOverride ?? new MaintenanceUserOverride(),
                     VisualGeometriesB = visualB,
                     VisualGeometriesC = visualC,
-                    ClaimedPreviousBByHandle = new Dictionary<string, string>(claimedBMap, StringComparer.OrdinalIgnoreCase)
+                    ClaimedPreviousBByHandle = new Dictionary<string, string>(claimedBMap, StringComparer.OrdinalIgnoreCase),
+                    PreconditionTextMatchItem = preTextItem,
+                    PreconditionPlanCheckItem = prePlanItem
                 };
 
                 var peerPlanIds = new List<ObjectId>();
@@ -577,6 +601,10 @@ namespace process_pipeline.Core.Maintenance
                     PossibleMatches = helperLines,
                     RulePayload = payload
                 };
+
+                // 单管线前置顺序短路透传：若当前管线因前置 CHKCUR（图层不合规）或 CHKATTR（缺文字标注/多段共标）被阻断，
+                // 直接将共享准备层的前置诊断、候选标注与占用参考管线透传至本行，支持在 CHKRULE 右键就地修复并自动重算。
+                ApplyPreconditionDiagnosticsToIssue(issueItem, payload, eval);
 
                 // 若先前已被人工标记为 Ignored 或已执行完成 Resolved，保留人工归档状态
                 if (existingItemsByIssueId != null &&
@@ -637,7 +665,185 @@ namespace process_pipeline.Core.Maintenance
                 ? ProblemLevel.Error
                 : ProblemLevel.Warning;
 
+            ApplyPreconditionDiagnosticsToIssue(issueItem, payload, eval);
+
             return eval;
+        }
+
+        private static Dictionary<ObjectId, PipeAttachmentMatchItem> BuildPreconditionTextLookup(PipeSpatialMatchSummary summary)
+        {
+            var dict = new Dictionary<ObjectId, PipeAttachmentMatchItem>();
+            if (summary == null)
+                return dict;
+
+            if (summary.UnmatchedPipes != null)
+            {
+                foreach (var item in summary.UnmatchedPipes)
+                {
+                    if (item?.Pipe != null && !item.Pipe.PipeId.IsNull)
+                    {
+                        dict[item.Pipe.PipeId] = item;
+                    }
+                }
+            }
+
+            if (summary.ConflictMatches != null)
+            {
+                foreach (var item in summary.ConflictMatches)
+                {
+                    if (item?.Pipe != null && !item.Pipe.PipeId.IsNull && !dict.ContainsKey(item.Pipe.PipeId))
+                    {
+                        dict[item.Pipe.PipeId] = item;
+                    }
+                }
+            }
+
+            if (summary.UniqueMatches != null)
+            {
+                foreach (var item in summary.UniqueMatches)
+                {
+                    if (item?.Pipe != null && !item.Pipe.PipeId.IsNull &&
+                        item.MatchedAttachment?.Attributes != null &&
+                        item.MatchedAttachment.Attributes.ContainsKey("IRREGULAR_LABEL") &&
+                        !dict.ContainsKey(item.Pipe.PipeId))
+                    {
+                        dict[item.Pipe.PipeId] = item;
+                    }
+                }
+            }
+
+            return dict;
+        }
+
+        private static Dictionary<ObjectId, PreCheckItem> BuildPreconditionPlanLookup(PlanDataCheckReport report)
+        {
+            var dict = new Dictionary<ObjectId, PreCheckItem>();
+            if (report == null)
+                return dict;
+
+            if (report.NonStandardLayerItems != null)
+            {
+                foreach (var item in report.NonStandardLayerItems)
+                {
+                    if (item != null && !item.TargetObjectId.IsNull)
+                    {
+                        dict[item.TargetObjectId] = item;
+                    }
+                }
+            }
+
+            if (report.ColorLayerMismatchItems != null)
+            {
+                foreach (var item in report.ColorLayerMismatchItems)
+                {
+                    if (item != null && !item.TargetObjectId.IsNull && !dict.ContainsKey(item.TargetObjectId))
+                    {
+                        dict[item.TargetObjectId] = item;
+                    }
+                }
+            }
+
+            return dict;
+        }
+
+        /// <summary>
+        /// 按单管线前置顺序短路规则将 CHKCUR / CHKATTR 的前置问题诊断与高亮引用透传至 CHKRULE 行，
+        /// 当该行就地修复后自动清空前置标记与旧文字标注高亮。
+        /// </summary>
+        internal static void ApplyPreconditionDiagnosticsToIssue(
+            CheckIssueItem issueItem,
+            MaintenanceIssuePayload payload,
+            RuleEvaluationResult eval)
+        {
+            if (issueItem == null || payload == null || eval == null)
+                return;
+
+            PipeFeature planA = payload.MatchContext?.PlanA;
+            bool isMissingPlanDiameter =
+                eval.RecommendedStatus == IssueReviewStatus.Pending &&
+                string.Equals(eval.ErrorCode, MaintenanceRuleEngine.ErrorUncomparableDiameter, StringComparison.OrdinalIgnoreCase) &&
+                (planA?.Diameter == null || !planA.Diameter.IsComparableCircular || !planA.Diameter.WidthMm.HasValue);
+
+            bool isUnknownPlanCategory =
+                eval.RecommendedStatus == IssueReviewStatus.Pending &&
+                string.Equals(eval.ErrorCode, MaintenanceRuleEngine.ErrorRuleConflictOrUncovered, StringComparison.OrdinalIgnoreCase) &&
+                planA != null &&
+                planA.PlanCategory == PlanPipeCategory.Unknown;
+
+            if (isUnknownPlanCategory)
+            {
+                payload.PreconditionStage = PlanDataCheckService.DefaultRuleId;
+                string preDesc = payload.PreconditionPlanCheckItem != null &&
+                                 !string.IsNullOrWhiteSpace(payload.PreconditionPlanCheckItem.Description)
+                    ? payload.PreconditionPlanCheckItem.Description
+                    : eval.ObjectiveDescription;
+                issueItem.Description = $"[E005] [前置-新版数据核查] {preDesc}";
+                issueItem.Remark = issueItem.Description;
+                issueItem.Solution = "当前规划管线图层无法识别规划状态；请右键直接【移入推荐标准图层】或先执行 1. 新版数据核查 (CHKCUR)，修复后将自动重算本行维护方案";
+                return;
+            }
+
+            if (isMissingPlanDiameter)
+            {
+                payload.PreconditionStage = MatchGroupService.DefaultRuleId;
+                PipeAttachmentMatchItem tm = payload.PreconditionTextMatchItem;
+                if (tm != null && !string.IsNullOrWhiteSpace(tm.Description))
+                {
+                    issueItem.Description = $"[E001] [前置-图属标注核查] {tm.Description}";
+                    issueItem.Remark = issueItem.Description;
+
+                    bool hasCandidates =
+                        (tm.CandidateTextAnnotations != null && tm.CandidateTextAnnotations.Count > 0) ||
+                        (tm.MatchedAttachment != null && !tm.MatchedAttachment.AttachmentId.IsNull);
+
+                    issueItem.Solution = hasCandidates
+                        ? "当前规划管线尚未关联有效文字标注（无法读取管径）；请右键直接关联候选文字标注或【图面拾取标注关联...】，关联后将自动重算本行维护方案"
+                        : "当前规划管线周边未找到有效文字标注；请右键点击【图面拾取标注关联...】或在图面补充规范管径标注后刷新重算";
+
+                    // 同步透传候选文字标注（如 162）与占用管线（如 102），使 CHKRULE 单击该行也能在图面完整标出 105+162+102
+                    var related = issueItem.RelatedObjectIds ?? (issueItem.RelatedObjectIds = new List<ObjectId>());
+                    related.Clear();
+                    var seenRel = new HashSet<ObjectId>();
+                    if (tm.MatchedAttachment != null && !tm.MatchedAttachment.AttachmentId.IsNull && seenRel.Add(tm.MatchedAttachment.AttachmentId))
+                    {
+                        related.Add(tm.MatchedAttachment.AttachmentId);
+                    }
+                    if (tm.CandidateTextAnnotations != null)
+                    {
+                        foreach (var cand in tm.CandidateTextAnnotations)
+                        {
+                            if (cand != null && !cand.AttachmentId.IsNull && seenRel.Add(cand.AttachmentId))
+                            {
+                                related.Add(cand.AttachmentId);
+                            }
+                        }
+                    }
+
+                    if (tm.PeerReferenceObjectIds != null && tm.PeerReferenceObjectIds.Count > 0)
+                    {
+                        var peers = issueItem.PeerReferenceObjectIds ?? (issueItem.PeerReferenceObjectIds = new List<ObjectId>());
+                        foreach (ObjectId pid in tm.PeerReferenceObjectIds)
+                        {
+                            if (!pid.IsNull && !peers.Contains(pid))
+                            {
+                                peers.Add(pid);
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    issueItem.Solution = "当前规划管线缺少可比较管径；请右键点击【图面拾取标注关联...】或在图面补充规范管径标注后刷新重算";
+                }
+                return;
+            }
+
+            // 前置问题已清除：复位 PreconditionStage 并清理旧前置文字标注引用
+            if (!string.IsNullOrEmpty(payload.PreconditionStage))
+            {
+                payload.PreconditionStage = string.Empty;
+                issueItem.RelatedObjectIds?.Clear();
+            }
         }
 
         public static void ApplyUserOverrideToContext(

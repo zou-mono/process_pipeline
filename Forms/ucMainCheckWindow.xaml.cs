@@ -3510,18 +3510,38 @@ namespace process_pipeline.Forms
         public ObservableCollection<TextAnnotationMenuOptionVm> TextAnnotationLinkOptions => _textAnnotationLinkOptions;
 
         /// <summary>
-        /// 获取当前右键目标行中适用于“规划文字标注关联”的管线行（仅限 CHKATTR 规划文字模式、非孤立文字行、未归档为已修复）。
+        /// 获取当前右键目标行中适用于“规划文字标注关联”的管线行：
+        /// 1. CHKATTR 规划文字模式、非孤立文字行、未归档为已修复；
+        /// 2. CHKRULE 中因前置缺文字标注/缺管径被短路阻断（PreconditionStage == MatchGroup）的未归档行，支持就地关联并自动重算。
         /// </summary>
         public IReadOnlyList<PipeRowVm> GetLinkablePlanningTextPipeRows()
         {
             return GetActionTargetRows()
                 .Where(r => r?.SourceIssue != null &&
-                            string.Equals(r.SourceIssue.RuleId, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
                             r.SourceIssue.Status != IssueReviewStatus.Resolved &&
-                            !IsOrphanAttachmentRow(r) &&
                             !r.TargetObjectId.IsNull &&
-                            IsPlanningTextIssueRow(r))
+                            IsLinkablePlanningTextRow(r))
                 .ToList();
+        }
+
+        private static bool IsLinkablePlanningTextRow(PipeRowVm row)
+        {
+            if (row?.SourceIssue == null)
+                return false;
+
+            if (string.Equals(row.SourceIssue.RuleId, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
+            {
+                return !IsOrphanAttachmentRow(row) && IsPlanningTextIssueRow(row);
+            }
+
+            if (string.Equals(row.SourceIssue.RuleId, MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                row.SourceIssue.RulePayload is MaintenanceIssuePayload mp &&
+                string.Equals(mp.PreconditionStage, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            return false;
         }
 
         private static bool IsPlanningTextIssueRow(PipeRowVm row)
@@ -3535,8 +3555,19 @@ namespace process_pipeline.Forms
             return false;
         }
 
+        private static PipeAttachmentMatchItem TryGetTextMatchPayload(PipeRowVm row)
+        {
+            if (row?.SourceIssue?.RulePayload is PipeAttachmentMatchItem directPm)
+                return directPm;
+
+            if (row?.SourceIssue?.RulePayload is MaintenanceIssuePayload mp)
+                return mp.PreconditionTextMatchItem;
+
+            return null;
+        }
+
         /// <summary>
-        /// 获取单选规划管线行对应的全部有效候选文字标注列表（按距离排序、去重）。
+        /// 获取单选规划管线行对应的全部有效候选文字标注列表（按距离排序、去重；同时兼容 CHKATTR 与 CHKRULE 前置短路行）。
         /// </summary>
         public IReadOnlyList<TextAnnotationCandidate> GetSingleRowTextAnnotationCandidates()
         {
@@ -3548,7 +3579,8 @@ namespace process_pipeline.Forms
             var result = new List<TextAnnotationCandidate>();
             var seen = new HashSet<ObjectId>();
 
-            if (row.SourceIssue?.RulePayload is PipeAttachmentMatchItem pm)
+            PipeAttachmentMatchItem pm = TryGetTextMatchPayload(row);
+            if (pm != null)
             {
                 if (pm.CandidateTextAnnotations != null)
                 {
@@ -3734,7 +3766,10 @@ namespace process_pipeline.Forms
             if (targetRows.Count == 0)
                 return;
 
-            var rowsByPipeId = new Dictionary<ObjectId, List<(PipeRowVm Row, CheckIssueItem BeforeSnapshot)>>(targetRows.Count);
+            bool triggeredFromMaintRule = targetRows.All(r =>
+                string.Equals(r?.SourceIssue?.RuleId, MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase));
+
+            var attrRowsByPipeId = new Dictionary<ObjectId, List<(PipeRowVm Row, CheckIssueItem BeforeSnapshot)>>(targetRows.Count);
             var batchItems = new List<(ObjectId PipeId, CheckIssueItem BeforeSnapshot)>(targetRows.Count);
             var seenPipes = new HashSet<ObjectId>();
 
@@ -3744,16 +3779,39 @@ namespace process_pipeline.Forms
                 if (pipeId.IsNull || !pipeId.IsValid || pipeId.IsErased || pipeId == targetTextId)
                     continue;
 
-                CheckIssueItem snapshot = row.SourceIssue.CloneSnapshot();
-                if (!rowsByPipeId.TryGetValue(pipeId, out var rowList))
+                // 同时捕获同一 pipeId 下已存在的 CHKATTR 行，使无论从 CHKATTR 还是 CHKRULE 触发关联都保持两边同步与完整可逆
+                if (!attrRowsByPipeId.TryGetValue(pipeId, out var attrRowList))
                 {
-                    rowList = new List<(PipeRowVm, CheckIssueItem)>();
-                    rowsByPipeId[pipeId] = rowList;
+                    attrRowList = new List<(PipeRowVm, CheckIssueItem)>();
+                    attrRowsByPipeId[pipeId] = attrRowList;
                 }
-                rowList.Add((row, snapshot));
+
+                if (string.Equals(row.SourceIssue?.RuleId, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!attrRowList.Any(x => ReferenceEquals(x.Row, row)))
+                    {
+                        attrRowList.Add((row, row.SourceIssue.CloneSnapshot()));
+                    }
+                }
+                else if (_objectIdToRowsMap.TryGetValue(pipeId, out var siblingRows) && siblingRows != null)
+                {
+                    foreach (PipeRowVm sib in siblingRows)
+                    {
+                        if (sib?.SourceIssue != null &&
+                            string.Equals(sib.SourceIssue.RuleId, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                            sib.SourceIssue.Status != IssueReviewStatus.Resolved &&
+                            !attrRowList.Any(x => ReferenceEquals(x.Row, sib)))
+                        {
+                            attrRowList.Add((sib, sib.SourceIssue.CloneSnapshot()));
+                        }
+                    }
+                }
 
                 if (seenPipes.Add(pipeId))
                 {
+                    CheckIssueItem snapshot = attrRowList.Count > 0
+                        ? attrRowList[0].BeforeSnapshot.CloneSnapshot()
+                        : row.SourceIssue.CloneSnapshot();
                     batchItems.Add((pipeId, snapshot));
                 }
             }
@@ -3782,9 +3840,9 @@ namespace process_pipeline.Forms
                         foreach (var item in restoredList)
                         {
                             affectedIds.Add(item.PipeId);
-                            if (rowsByPipeId.TryGetValue(item.PipeId, out var matchedRows))
+                            if (attrRowsByPipeId.TryGetValue(item.PipeId, out var matchedAttrRows))
                             {
-                                foreach (var pair in matchedRows)
+                                foreach (var pair in matchedAttrRows)
                                 {
                                     CheckIssueItem targetSnap = isUndo
                                         ? pair.BeforeSnapshot?.CloneSnapshot()
@@ -3820,9 +3878,18 @@ namespace process_pipeline.Forms
                 ? $"[{op.LinkedTextHandle}]"
                 : $"[{op.LinkedTextHandle}] '{op.LinkedTextDisplay}'";
 
-            StatusText = batchItems.Count == 1
-                ? $"已关联管线 [{targetRows[0].Id}] 至共享文字标注 {textDesc}，并归档至【已修复】"
-                : $"已批量关联 {batchItems.Count} 条管线至共享文字标注 {textDesc}，并归档至【已修复】";
+            if (triggeredFromMaintRule)
+            {
+                StatusText = batchItems.Count == 1
+                    ? $"已关联管线 [{targetRows[0].Id}] 至共享文字标注 {textDesc}，并自动重算业务规则"
+                    : $"已批量关联 {batchItems.Count} 条管线至共享文字标注 {textDesc}，并自动重算业务规则";
+            }
+            else
+            {
+                StatusText = batchItems.Count == 1
+                    ? $"已关联管线 [{targetRows[0].Id}] 至共享文字标注 {textDesc}，并归档至【已修复】"
+                    : $"已批量关联 {batchItems.Count} 条管线至共享文字标注 {textDesc}，并归档至【已修复】";
+            }
         }
 
         /// <summary>
@@ -4086,11 +4153,14 @@ namespace process_pipeline.Forms
         {
             return GetActionTargetRows()
                 .Where(r => r?.SourceIssue != null &&
-                            string.Equals(r.SourceIssue.RuleId, PlanDataCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
                             r.SourceIssue.Status != IssueReviewStatus.Resolved &&
                             !r.TargetObjectId.IsNull &&
                             r.TargetObjectId.IsValid &&
-                            !r.TargetObjectId.IsErased)
+                            !r.TargetObjectId.IsErased &&
+                            (string.Equals(r.SourceIssue.RuleId, PlanDataCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) ||
+                             (string.Equals(r.SourceIssue.RuleId, MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                              r.SourceIssue.RulePayload is MaintenanceIssuePayload mp &&
+                              string.Equals(mp.PreconditionStage, PlanDataCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))))
                 .ToList();
         }
 
@@ -4377,7 +4447,8 @@ namespace process_pipeline.Forms
             if (issue == null || row.TargetObjectId.IsNull || !row.TargetObjectId.IsValid || row.TargetObjectId.IsErased)
                 return;
 
-            var payload = issue.RulePayload as PreCheckItem;
+            var payload = issue.RulePayload as PreCheckItem
+                ?? (issue.RulePayload as MaintenanceIssuePayload)?.PreconditionPlanCheckItem;
             string code = payload?.Code ?? string.Empty;
             string desc = (issue.Description ?? string.Empty) + " " + (issue.Remark ?? string.Empty);
 
@@ -4621,6 +4692,10 @@ namespace process_pipeline.Forms
                             {
                                 foreach (var pair in matchedRows)
                                 {
+                                    // 仅对 CHKCUR 行直接覆盖为 Resolved 快照；CHKRULE 行交由下方 SyncRelatedMaintenanceRowsAfterPlanEdit 自动重评
+                                    if (!string.Equals(pair.Row?.SourceIssue?.RuleId, PlanDataCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
+                                        continue;
+
                                     CheckIssueItem targetSnap = isUndo
                                         ? pair.BeforeSnapshot?.CloneSnapshot()
                                         : item.Snapshot?.CloneSnapshot();
@@ -4740,6 +4815,10 @@ namespace process_pipeline.Forms
                             {
                                 foreach (var pair in matchedRows)
                                 {
+                                    // 仅对 CHKCUR 行直接覆盖为 Resolved 快照；CHKRULE 行交由下方 SyncRelatedMaintenanceRowsAfterPlanEdit 自动重评
+                                    if (!string.Equals(pair.Row?.SourceIssue?.RuleId, PlanDataCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
+                                        continue;
+
                                     CheckIssueItem targetSnap = isUndo
                                         ? pair.BeforeSnapshot?.CloneSnapshot()
                                         : item.Snapshot?.CloneSnapshot();

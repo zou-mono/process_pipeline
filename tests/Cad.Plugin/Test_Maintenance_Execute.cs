@@ -593,16 +593,16 @@ namespace Cad.Plugin
                                 noSurvPrevInUi &&
                                 curOption != null &&
                                 curOption.CommandName == "CHKCUR" &&
-                                curOption.DisplayName == "新版数据核查 (CHKCUR)" &&
+                                curOption.DisplayName == "1. 新版数据核查 (CHKCUR)" &&
                                 maintOption != null &&
                                 maintOption.CommandName == "CHKRULE" &&
-                                maintOption.DisplayName == "业务规则核查 (CHKRULE)" &&
+                                maintOption.DisplayName == "4. 业务规则核查 (CHKRULE)" &&
                                 !maintOption.IncludeInFullCheck &&
                                 qualOption != null &&
                                 qualOption.CommandName == "CHKQUAL" &&
-                                qualOption.DisplayName == "成果质量核验 (CHKQUAL)" &&
+                                qualOption.DisplayName == "5. 成果质量核验 (CHKQUAL)" &&
                                 !qualOption.IncludeInFullCheck,
-                                "[规则注册与UI精简] 工具栏下拉框包含 5 项 (CHKCUR/CHKATTR/CHKFLOW/CHKRULE/CHKQUAL)，移出 CHKSURV/CHKPREV 并与 CHKBASE 解耦");
+                                "[规则注册与UI精简] 工具栏下拉框包含 5 项带阶段序号 (1.CHKCUR ~ 5.CHKQUAL)，移出 CHKSURV/CHKPREV 并与 CHKBASE 解耦");
 
                             mainVm.SelectedSingleRule = maintOption;
                             var checkItems = mainVm.ExecuteRunSingleCheck(vmDbA, null, showPalette: false);
@@ -1988,8 +1988,10 @@ namespace Cad.Plugin
                                                         string.Equals(r.SourceIssue?.RuleId, process_pipeline.Commands.MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase));
 
                                                     bool beforeE001 = maintRow105 != null &&
+                                                                      maintRow105.SourceIssue?.RulePayload is MaintenanceIssuePayload mp13 &&
+                                                                      string.Equals(mp13.Evaluation?.ErrorCode, "E001", StringComparison.OrdinalIgnoreCase) &&
                                                                       maintRow105.SourceIssue?.Description != null &&
-                                                                      maintRow105.SourceIssue.Description.Contains("E001");
+                                                                      maintRow105.SourceIssue.Description.Contains("前置-图属标注核查");
 
                                                     bool instantSyncOk = false;
                                                     bool undoSyncOk = false;
@@ -2006,13 +2008,13 @@ namespace Cad.Plugin
                                                                 attrRow105.SourceIssue.Status == IssueReviewStatus.Resolved &&
                                                                 maintRow105.SourceIssue.Description != null &&
                                                                 maintRow105.SourceIssue.Description.Contains("DN800") &&
-                                                                !maintRow105.SourceIssue.Description.Contains("E001");
+                                                                !maintRow105.SourceIssue.Description.Contains("前置-图属标注核查");
 
                                                             sess13.UndoRedoManager.Undo();
                                                             undoSyncOk =
                                                                 attrRow105.SourceIssue.Status == IssueReviewStatus.Pending &&
                                                                 maintRow105.SourceIssue.Description != null &&
-                                                                maintRow105.SourceIssue.Description.Contains("E001");
+                                                                maintRow105.SourceIssue.Description.Contains("前置-图属标注核查");
 
                                                             sess13.UndoRedoManager.Redo();
                                                             redoSyncOk =
@@ -2027,6 +2029,90 @@ namespace Cad.Plugin
                                                     AssertTrue(
                                                         beforeE001 && instantSyncOk && undoSyncOk && redoSyncOk,
                                                         $"[BUG-13 回归-CHKATTR关联标注实时联动重评CHKRULE] beforeE001={beforeE001}, instantSync={instantSyncOk}, undoSync={undoSyncOk}, redoSync={redoSyncOk}");
+                                                }
+
+                                                // 57. [阶段序号与CHKRULE单管线前置短路就地修复闭环] 未跑 CHKATTR 直接跑 CHKRULE：
+                                                //     105 自动透传前置 [162]/[102] 诊断且右键直接显示关联 [162]，点击关联后原地重算为 DN800，正常行则隐藏前置菜单
+                                                using (var planDb14 = new Database(false, true))
+                                                {
+                                                    planDb14.ReadDwgFile(realPlanPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                                                    planDb14.CloseInput(true);
+
+                                                    var sess14 = DocumentSessionManager.GetOrCreateSession(planDb14);
+                                                    sess14.DatasetContext.PreviousDataSource = new process_pipeline.Core.DataSource.DataSourceDescriptor
+                                                    {
+                                                        Kind = process_pipeline.Core.DataSource.DataSourceKind.ExternalDwgFile,
+                                                        FilePath = realPrevPath13,
+                                                        PipeLayers = new List<string>(CadConfig.PreviousData.PipeLayers),
+                                                        AttachmentLayers = new List<string>(CadConfig.PreviousData.AttributeLayers)
+                                                    };
+                                                    sess14.DatasetContext.SurveyDataSource = new process_pipeline.Core.DataSource.DataSourceDescriptor
+                                                    {
+                                                        Kind = process_pipeline.Core.DataSource.DataSourceKind.ExternalDwgFile,
+                                                        FilePath = realSurveyPath13,
+                                                        PipeLayers = new List<string>(CadConfig.SurveyData.PipeLayers),
+                                                        AttachmentLayers = new List<string>(CadConfig.SurveyData.AttributeLayers)
+                                                    };
+
+                                                    var vm14 = new process_pipeline.Forms.MainCheckWindowViewModel();
+                                                    vm14.SwitchActiveDatabase(planDb14);
+
+                                                    // 直接执行 CHKRULE（不先执行 CHKATTR）
+                                                    CheckPipelineCoordinator.ExecuteSingleRule(planDb14, null, process_pipeline.Commands.MaintainPipeService.DefaultRuleId, out _, out _, false, false);
+                                                    vm14.UpdateFromIssueItems(sess14.GetAllIssueItems(), isIncremental: false);
+                                                    vm14.ActivateRuleInView(process_pipeline.Commands.MaintainPipeService.DefaultRuleId);
+
+                                                    var direct105 = vm14.Rows.FirstOrDefault(r => string.Equals(r.Id, "105", StringComparison.OrdinalIgnoreCase));
+                                                    var normalRow = vm14.Rows.FirstOrDefault(r =>
+                                                        r.SourceIssue?.Status == IssueReviewStatus.ToRecheck &&
+                                                        !string.Equals(r.Id, "105", StringComparison.OrdinalIgnoreCase));
+
+                                                    bool preDiagOk = direct105 != null &&
+                                                                     direct105.SourceIssue?.Description != null &&
+                                                                     direct105.SourceIssue.Description.Contains("前置-图属标注核查") &&
+                                                                     direct105.SourceIssue.Description.Contains("[162]") &&
+                                                                     direct105.SourceIssue.Description.Contains("[102]");
+
+                                                    bool normalMenuHidden = false;
+                                                    if (normalRow != null)
+                                                    {
+                                                        vm14.SetSelectedRows(new[] { normalRow }, syncCadSelection: false);
+                                                        normalMenuHidden = vm14.PickTextLinkMenuVisibility == System.Windows.Visibility.Collapsed;
+                                                    }
+
+                                                    bool directMenuAndFixOk = false;
+                                                    bool directUndoOk = false;
+                                                    if (direct105 != null)
+                                                    {
+                                                        vm14.SetSelectedRows(new[] { direct105 }, syncCadSelection: false);
+                                                        var cands14 = vm14.GetSingleRowTextAnnotationCandidates();
+                                                        bool menuShown =
+                                                            cands14.Count == 1 &&
+                                                            string.Equals(cands14[0].Handle, "162", StringComparison.OrdinalIgnoreCase) &&
+                                                            vm14.SingleDirectTextLinkVisibility == System.Windows.Visibility.Visible &&
+                                                            vm14.PickTextLinkMenuVisibility == System.Windows.Visibility.Visible;
+
+                                                        if (menuShown)
+                                                        {
+                                                            vm14.LinkSelectedPipesToTextAnnotation(cands14[0].AttachmentId, planDb14);
+                                                            directMenuAndFixOk =
+                                                                direct105.SourceIssue.Description != null &&
+                                                                direct105.SourceIssue.Description.Contains("DN800") &&
+                                                                !direct105.SourceIssue.Description.Contains("前置-图属标注核查") &&
+                                                                vm14.PickTextLinkMenuVisibility == System.Windows.Visibility.Collapsed;
+
+                                                            sess14.UndoRedoManager.Undo();
+                                                            directUndoOk =
+                                                                direct105.SourceIssue.Description != null &&
+                                                                direct105.SourceIssue.Description.Contains("前置-图属标注核查");
+                                                        }
+                                                    }
+
+                                                    DocumentSessionManager.RemoveSession(planDb14);
+
+                                                    AssertTrue(
+                                                        preDiagOk && normalMenuHidden && directMenuAndFixOk && directUndoOk,
+                                                        $"[CHKRULE单管线前置短路与右键就地修复闭环] preDiag={preDiagOk}, normalHidden={normalMenuHidden}, inPlaceFix={directMenuAndFixOk}, undo={directUndoOk}");
                                                 }
                                             }
                                         }

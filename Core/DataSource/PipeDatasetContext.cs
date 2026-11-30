@@ -392,6 +392,16 @@ namespace process_pipeline.Core.DataSource
             new Dictionary<string, EnrichedPlanPipeInfo>(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
+        /// 最近一次新版数据扫描报告快照（供 CHKCUR / CHKRULE 共享消费，避免重复全图扫描）。
+        /// </summary>
+        public Core.PreCheck.PlanDataCheckReport LastPlanDataCheckReport { get; set; }
+
+        /// <summary>
+        /// 最近一次新版数据规划文字标注空间匹配快照（供 CHKATTR / CHKRULE 共享消费，保留多段共标候选与占用关系，零额外扫描）。
+        /// </summary>
+        public Geometry.PipeSpatialMatchSummary LastPlanTextMatchSummary { get; set; }
+
+        /// <summary>
         /// 注册或更新一条规划管线的富化属性记录。
         /// </summary>
         public EnrichedPlanPipeInfo GetOrCreatePlanPipeInfo(ObjectId pipeId, string handle = null)
@@ -713,6 +723,8 @@ namespace process_pipeline.Core.DataSource
         {
             PlanPipesById.Clear();
             PlanPipesByHandle.Clear();
+            LastPlanDataCheckReport = null;
+            LastPlanTextMatchSummary = null;
             PreviousPolylines.Clear();
             PreviousPolylinesByHandle.Clear();
             PreviousPolylineIndex = new STRtree<CadPolyline>();

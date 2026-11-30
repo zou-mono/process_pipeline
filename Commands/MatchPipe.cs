@@ -465,32 +465,44 @@ namespace process_pipeline.Commands
             PipeDatasetContext datasetContext = null,
             AcadDb.Database explicitSurveyDb = null,
             Dictionary<string, CheckIssueItem> existingIssuesById = null,
-            ProgressContext progress = null)
+            ProgressContext progress = null,
+            bool reusePreparedPlanContext = false)
         {
             var ctx = datasetContext ?? DocumentSessionManager.GetOrCreateSession(_db)?.DatasetContext ?? new PipeDatasetContext();
             var report = new MatchPipeCheckReport();
 
-            // 1. 组装规划管线（颜色优先分类 + 文字标注管径提取）
-            var planCheckSvc = new PlanDataCheckService(_db, _ed) { SuppressBlockingDialog = true };
-            planCheckSvc.InspectPlanningData(CadConfig.PlanningData, ctx, null, progress);
-
-            // Stage 6 Commit 6.6：若当前主图没有任何有效规划管线，直接返回空报告，不加载勘测缓存或执行跨图比对
-            if (ctx.PlanPipesById == null || ctx.PlanPipesById.Count == 0)
+            // 1. 组装规划管线（颜色优先分类 + 文字标注管径提取）；
+            // 当上游（如 RouteCandidateMatcher 已先跑完 CompareSegment）刚完成本次全图提取时，直接复用共享准备层零重复扫描。
+            if (reusePreparedPlanContext &&
+                ctx.PlanPipesById != null &&
+                ctx.PlanPipesById.Count > 0 &&
+                ctx.LastPlanTextMatchSummary != null)
             {
-                return report;
+                RebuildTextToPlanPipeMap(ctx.LastPlanTextMatchSummary);
             }
-
-            PipeSpatialMatchSummary textMatchSummary = _spatialMatcher.MatchAndEnrichPlanTextLabels(
-                _db,
-                ctx,
-                CadConfig.PlanningData,
-                progress: progress);
-
-            RebuildTextToPlanPipeMap(textMatchSummary);
-
-            if (ctx.PreviousDataSource != null && ctx.PreviousDataSource.IsValid)
+            else
             {
-                HomologousPipeBinder.EnsureHomologousPreviousEnriched(_db, ctx);
+                var planCheckSvc = new PlanDataCheckService(_db, _ed) { SuppressBlockingDialog = true };
+                planCheckSvc.InspectPlanningData(CadConfig.PlanningData, ctx, null, progress);
+
+                // Stage 6 Commit 6.6：若当前主图没有任何有效规划管线，直接返回空报告，不加载勘测缓存或执行跨图比对
+                if (ctx.PlanPipesById == null || ctx.PlanPipesById.Count == 0)
+                {
+                    return report;
+                }
+
+                PipeSpatialMatchSummary textMatchSummary = _spatialMatcher.MatchAndEnrichPlanTextLabels(
+                    _db,
+                    ctx,
+                    CadConfig.PlanningData,
+                    progress: progress);
+
+                RebuildTextToPlanPipeMap(textMatchSummary);
+
+                if (ctx.PreviousDataSource != null && ctx.PreviousDataSource.IsValid)
+                {
+                    HomologousPipeBinder.EnsureHomologousPreviousEnriched(_db, ctx);
+                }
             }
 
             // 2. 获取或构建只读勘测数据静态缓存（RawPolylines + 按 WIDTH 合并后的 MergedPolylines + MergedPolylineIndex）

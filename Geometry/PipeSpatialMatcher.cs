@@ -1148,6 +1148,8 @@ namespace process_pipeline.Geometry
                     enriched.MatchedTextHandle = item.MatchedAttachment.Handle ?? string.Empty;
                     enriched.SyncToPolylineAttributes();
                 }
+
+                datasetContext.LastPlanTextMatchSummary = summary;
             }
 
             return summary;

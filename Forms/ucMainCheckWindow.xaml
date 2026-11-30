@@ -983,12 +983,12 @@
       </Grid>
       <Button Style="{StaticResource CadToolbarIconButtonStyle}"
               Command="{Binding RunFullCheckCommand}"
-              ToolTip="一键基础核查 (CHKBASE)&#x0a;按顺序执行三项基础核查（新版数据、图属标注、流向箭头），自动挂载关联参考底图辅助修补图面错漏。">
+              ToolTip="一键基础核查 (CHKBASE)&#x0a;推荐作业顺序：基础核查 (1~3) → 业务规则核查 (4) → 成果质量核验 (5)&#x0a;自动顺序执行新版数据、图属标注、流向箭头三项基础核查并挂载参考底图。">
         <ContentControl Template="{StaticResource IconTemplate.FullCheck}" Width="20" Height="20" Focusable="False"/>
       </Button>
       <Border Style="{StaticResource CadToolbarSeparatorStyle}"/>
       <ComboBox x:Name="cmbSingleRule"
-                Width="162"
+                Width="178"
                 Height="20"
                 FontSize="11.5"
                 Style="{StaticResource CadComboBoxStyle}"

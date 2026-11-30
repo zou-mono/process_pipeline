@@ -483,6 +483,10 @@ namespace process_pipeline.Core.PreCheck
             }
 
             LastReport = report;
+            if (datasetContext != null)
+            {
+                datasetContext.LastPlanDataCheckReport = report;
+            }
             return report;
         }
 
