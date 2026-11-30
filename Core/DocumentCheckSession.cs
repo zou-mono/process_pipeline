@@ -284,7 +284,9 @@ namespace process_pipeline.Core
                     CurrentIssues.Remove(oid);
                 }
 
-                // 2. 写入当前规则的新问题并继承人工忽略状态
+                // 2. 写入当前规则的新问题并继承人工忽略状态；若旧 Resolved 项在新一轮复查中再次检出，则直接以新问题覆盖打回待核查
+                var incomingIssueIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var incomingActiveTargetIds = new HashSet<ObjectId>();
                 int seq = 0;
                 foreach (CheckIssueItem item in incomingList)
                 {
@@ -294,6 +296,12 @@ namespace process_pipeline.Core
                     }
 
                     string issueId = EnsureIssueId(item, ruleId, seq++);
+                    incomingIssueIds.Add(issueId);
+                    if (!item.TargetObjectId.IsNull && item.Status != IssueReviewStatus.Resolved)
+                    {
+                        incomingActiveTargetIds.Add(item.TargetObjectId);
+                    }
+
                     if (existingSameRuleById.TryGetValue(issueId, out var oldItem) &&
                         oldItem != null &&
                         oldItem.Status == IssueReviewStatus.Ignored &&
@@ -304,6 +312,23 @@ namespace process_pipeline.Core
                     }
 
                     UpsertIssueInternal(item);
+                }
+
+                // 3. 统一会话内“已修复”台账语义：本会话已修复且本次全量复查已通过（未再检出）的记录继续保留在【已修复】节点下；
+                //    仅当复查再次检出同 IssueId 或同实体活动问题时，才不保留旧 Resolved（由上方新问题覆盖打回待核查）。
+                foreach (var kvp in existingSameRuleById)
+                {
+                    CheckIssueItem oldItem = kvp.Value;
+                    if (oldItem == null || oldItem.Status != IssueReviewStatus.Resolved)
+                        continue;
+
+                    if (incomingIssueIds.Contains(kvp.Key))
+                        continue;
+
+                    if (!oldItem.TargetObjectId.IsNull && incomingActiveTargetIds.Contains(oldItem.TargetObjectId))
+                        continue;
+
+                    UpsertIssueInternal(oldItem);
                 }
             }
             else

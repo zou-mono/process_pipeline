@@ -1391,12 +1391,16 @@ namespace Cad.Plugin
                                         .All(i => i.Status == IssueReviewStatus.Resolved);
 
                                     qualVm.ExecuteRunSingleCheck(reopenedDb, null, showPalette: false);
+                                    bool qualNoActiveIssuesAndPreservedResolved =
+                                        qualVm.Rows.Count == 3 &&
+                                        qualVm.Rows.All(r => r.SourceIssue?.Status == IssueReviewStatus.Resolved) &&
+                                        qualVm.GetVisibleRows().Count == 0;
                                     AssertTrue(
                                         all3ResolvedOnInc &&
-                                        qualVm.Rows.Count == 0 &&
+                                        qualNoActiveIssuesAndPreservedResolved &&
                                         reopenSession.LastMaintenanceQualityReport.IsAllPassed &&
                                         qualVm.StatusText.Contains("成果质量核验全部通过"),
-                                        "[CHKQUAL 修复增量归档与全绿通过] 修复 3 项异常后增量归档为 Resolved，复检 0 问题并更新状态栏全绿通过摘要");
+                                        "[CHKQUAL 修复增量归档与全绿通过] 修复 3 项异常后增量归档为 Resolved，复检 0 活动问题且 3 条保留在已修复节点，状态栏显示全绿通过摘要");
 
                                     // =========================================================================
                                     // Stage 11 Commit 11.3 专项验证：参考底图分项管理（左勾加载/卸载 + 右灯显隐 + 底部全部卸载）与行右键瘦身
@@ -2021,6 +2025,32 @@ namespace Cad.Plugin
                                                                 attrRow105.SourceIssue.Status == IssueReviewStatus.Resolved &&
                                                                 maintRow105.SourceIssue.Description != null &&
                                                                 maintRow105.SourceIssue.Description.Contains("DN800");
+
+                                                            // 全量刷新后：105 已修复且复查通过，应继续保留在 CHKATTR【已修复】节点下不消失
+                                                            vm13.RefreshByRule(planDb13);
+                                                            var attr105AfterRefresh = vm13.Rows.FirstOrDefault(r =>
+                                                                string.Equals(r.Id, "105", StringComparison.OrdinalIgnoreCase) &&
+                                                                string.Equals(r.SourceIssue?.RuleId, process_pipeline.Commands.MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase));
+                                                            bool preservedResolvedOnRefresh =
+                                                                attr105AfterRefresh != null &&
+                                                                attr105AfterRefresh.SourceIssue.Status == IssueReviewStatus.Resolved;
+
+                                                            // 若外部清除 105 的 XData 导致复查再次检出问题，全量刷新应打回 Pending（待核查）
+                                                            using (Transaction trBreak = planDb13.TransactionManager.StartTransaction())
+                                                            {
+                                                                var ent105Break = trBreak.GetObject(attr105AfterRefresh.TargetObjectId, OpenMode.ForWrite);
+                                                                process_pipeline.Geometry.PipeSpatialMatcher.ClearLinkedHandleFromXData(ent105Break);
+                                                                trBreak.Commit();
+                                                            }
+                                                            vm13.RefreshByRule(planDb13);
+                                                            var attr105AfterRegress = vm13.Rows.FirstOrDefault(r =>
+                                                                string.Equals(r.Id, "105", StringComparison.OrdinalIgnoreCase) &&
+                                                                string.Equals(r.SourceIssue?.RuleId, process_pipeline.Commands.MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase));
+                                                            bool regressedBackToPending =
+                                                                attr105AfterRegress != null &&
+                                                                attr105AfterRegress.SourceIssue.Status == IssueReviewStatus.Pending;
+
+                                                            redoSyncOk = redoSyncOk && preservedResolvedOnRefresh && regressedBackToPending;
                                                         }
                                                     }
 

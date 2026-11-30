@@ -2174,7 +2174,9 @@ namespace process_pipeline.Forms
                 int seq = 0;
                 foreach (CheckIssueItem issue in incomingList)
                 {
-                    if (!issue.TargetObjectId.IsNull && issue.TargetObjectId.IsErased)
+                    if (!issue.TargetObjectId.IsNull &&
+                        issue.TargetObjectId.IsErased &&
+                        issue.Status != IssueReviewStatus.Resolved)
                         continue;
 
                     string issueId = DocumentCheckSession.EnsureIssueId(issue, issue.RuleId, seq++);
@@ -6270,10 +6272,14 @@ namespace process_pipeline.Forms
                 int ruleIssueCount = Rows.Count(r =>
                     r?.SourceIssue != null &&
                     string.Equals(r.SourceIssue.RuleId, ruleOption.RuleId, StringComparison.OrdinalIgnoreCase));
+                int activeRuleIssueCount = Rows.Count(r =>
+                    r?.SourceIssue != null &&
+                    string.Equals(r.SourceIssue.RuleId, ruleOption.RuleId, StringComparison.OrdinalIgnoreCase) &&
+                    r.SourceIssue.Status != IssueReviewStatus.Resolved);
 
                 if (string.Equals(ruleOption.RuleId, QualityCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
                     sessionAfterRun?.LastMaintenanceQualityReport != null &&
-                    ruleIssueCount == 0 &&
+                    activeRuleIssueCount == 0 &&
                     sessionAfterRun.LastMaintenanceQualityReport.IsAllPassed)
                 {
                     StatusText = sessionAfterRun.LastMaintenanceQualityReport.SummaryMessage;
