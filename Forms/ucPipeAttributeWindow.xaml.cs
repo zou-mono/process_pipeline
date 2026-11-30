@@ -265,6 +265,9 @@ namespace process_pipeline.Forms
         private bool _isSyncingTreeToCad;
         private bool _isSyncingCadToTree;
         private bool _isHandlingMultiSelectClick;
+        private bool _isInternalSessionMutation;
+
+        public bool IsInternalSessionMutation => _isInternalSessionMutation;
         private string _pipeListHeaderText = "管线列表 (0)";
         private string _statusSummaryText = "暂未加载管线数据";
         private string _emptyDetailHintText = "请点击左侧管线编号查看属性";
@@ -517,6 +520,21 @@ namespace process_pipeline.Forms
             }
 
             LoadFromDatabase(targetDb, _explicitTemplateDb, _explicitTemplateDwgPath);
+        }
+
+        /// <summary>
+        /// 响应主核查窗口会话级变更事件（核查刷新、右键就地修复或 Undo/Redo）：
+        /// 重新按最新共享准备层汇总全部管线属性，同时保留用户当前已手工修改的字段值不被覆盖。
+        /// </summary>
+        public void HandleExternalSessionDataChanged(Database changedDb, string reason = null)
+        {
+            if (changedDb == null || changedDb.IsDisposed || _isInternalSessionMutation)
+                return;
+
+            if (_activeDatabase != null && !WorkbenchXrefManager.IsSameDatabase(_activeDatabase, changedDb))
+                return;
+
+            LoadFromDatabase(changedDb, _explicitTemplateDb, _explicitTemplateDwgPath);
         }
 
         public void LoadSnapshot(PipeAttributeSnapshot snapshot)
@@ -794,6 +812,7 @@ namespace process_pipeline.Forms
                 {
                     try
                     {
+                        _isInternalSessionMutation = true;
                         var session = DocumentSessionManager.GetOrCreateSession(targetDb);
                         var op = new UpsertPipeAttributeBlockOperation(
                             targetDb,
@@ -809,6 +828,10 @@ namespace process_pipeline.Forms
                     catch (Exception ex)
                     {
                         StatusSummaryText = $"同步更新 ws 块失败：{ex.Message}";
+                    }
+                    finally
+                    {
+                        _isInternalSessionMutation = false;
                     }
                 }
 
@@ -1007,6 +1030,7 @@ namespace process_pipeline.Forms
 
             try
             {
+                _isInternalSessionMutation = true;
                 var session = DocumentSessionManager.GetOrCreateSession(targetDb);
                 var op = new UpsertPipeAttributeBlockOperation(
                     targetDb,
@@ -1034,6 +1058,10 @@ namespace process_pipeline.Forms
             {
                 StatusSummaryText = $"生成/更新 ws 块失败：{ex.Message}";
                 return false;
+            }
+            finally
+            {
+                _isInternalSessionMutation = false;
             }
         }
 

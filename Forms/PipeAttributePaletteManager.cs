@@ -3,7 +3,9 @@ using System.Drawing;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Windows;
+using process_pipeline.Core;
 using process_pipeline.Core.AttributeEditor;
+using process_pipeline.Core.Maintenance;
 using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace process_pipeline.Forms
@@ -24,12 +26,14 @@ namespace process_pipeline.Forms
         private PaletteSet _paletteSet;
         private ucPipeAttributeWindow _control;
         private Document _listeningDoc;
+        private bool _pendingSessionRefreshQueued;
         private bool _disposed;
 
         private PipeAttributePaletteManager()
         {
             try
             {
+                DocumentSessionManager.SessionDataChanged += OnSessionDataChanged;
                 if (AcadApp.DocumentManager != null)
                 {
                     AcadApp.DocumentManager.DocumentActivated += OnDocumentActivated;
@@ -76,6 +80,44 @@ namespace process_pipeline.Forms
             if (targetDb != null)
             {
                 LoadForDatabase(targetDb);
+            }
+        }
+
+        /// <summary>
+        /// 切换侧边管线属性编辑面板的显示/隐藏状态（供主核查窗口工具栏快捷开关调用）。
+        /// </summary>
+        public void ToggleForActiveDocument()
+        {
+            if (IsVisible)
+            {
+                Hide();
+            }
+            else
+            {
+                ShowForActiveDocument();
+            }
+        }
+
+        /// <summary>
+        /// 打开/激活侧边属性面板并直接定位选中指定句柄管线（供主核查窗口行右键直达调用）。
+        /// </summary>
+        public void ShowAndSelectPipe(string pipeHandle)
+        {
+            ShowForActiveDocument();
+            if (_control == null || string.IsNullOrWhiteSpace(pipeHandle))
+                return;
+
+            string handle = pipeHandle.Trim();
+            if (!_control.Dispatcher.CheckAccess())
+            {
+                _control.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _control?.ViewModel?.SelectPipeByHandle(handle, fromCadSelection: true);
+                }));
+            }
+            else
+            {
+                _control.ViewModel?.SelectPipeByHandle(handle, fromCadSelection: true);
             }
         }
 
@@ -141,6 +183,46 @@ namespace process_pipeline.Forms
             }
         }
 
+        private void OnSessionDataChanged(Database changedDb, string reason)
+        {
+            try
+            {
+                if (changedDb == null || changedDb.IsDisposed || !IsVisible || _control == null)
+                    return;
+
+                if (_control.ViewModel != null && _control.ViewModel.IsInternalSessionMutation)
+                    return;
+
+                Document activeDoc = AcadApp.DocumentManager?.MdiActiveDocument;
+                if (activeDoc?.Database == null || !WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, changedDb))
+                    return;
+
+                if (_pendingSessionRefreshQueued)
+                    return;
+
+                _pendingSessionRefreshQueued = true;
+                _control.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _pendingSessionRefreshQueued = false;
+                    try
+                    {
+                        if (IsVisible && _control != null && !changedDb.IsDisposed)
+                        {
+                            _control.ViewModel?.HandleExternalSessionDataChanged(changedDb, reason);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        NLog.LogManager.GetCurrentClassLogger().Warn(ex, "侧边属性面板响应会话联动刷新异常");
+                    }
+                }), System.Windows.Threading.DispatcherPriority.Background);
+            }
+            catch
+            {
+                // 严防异常影响上游核查或撤销流程
+            }
+        }
+
         private void OnDocumentActivated(object sender, DocumentCollectionEventArgs e)
         {
             try
@@ -191,6 +273,7 @@ namespace process_pipeline.Forms
             _disposed = true;
             try
             {
+                DocumentSessionManager.SessionDataChanged -= OnSessionDataChanged;
                 if (AcadApp.DocumentManager != null)
                 {
                     AcadApp.DocumentManager.DocumentActivated -= OnDocumentActivated;

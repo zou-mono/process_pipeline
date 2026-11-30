@@ -209,6 +209,15 @@ namespace process_pipeline.Core
         public DocumentCheckSession(AcadDb.Database db)
         {
             Db = db ?? throw new ArgumentNullException(nameof(db));
+            UndoRedoManager.StateChanged += (s, e) => NotifyDataChanged("UndoRedoOrFix");
+        }
+
+        /// <summary>
+        /// 通知所有订阅了当前文档会话的面板（如侧边管线属性编辑面板）数据已发生核查刷新、修复或撤销重做。
+        /// </summary>
+        public void NotifyDataChanged(string reason = null)
+        {
+            DocumentSessionManager.RaiseSessionDataChanged(Db, reason);
         }
 
         /// <summary>
@@ -346,7 +355,9 @@ namespace process_pipeline.Core
                 }
             }
 
-            return GetAllIssueItems();
+            var mergedAll = GetAllIssueItems();
+            NotifyDataChanged($"RuleMerged:{ruleId}");
+            return mergedAll;
         }
 
         /// <summary>
@@ -641,6 +652,27 @@ namespace process_pipeline.Core
             var activeDoc = AcadApp.DocumentManager?.MdiActiveDocument;
             if (activeDoc?.Database == null) return null;
             return GetOrCreateSession(activeDoc.Database);
+        }
+
+        /// <summary>
+        /// 会话级跨窗口数据变更通知事件（Stage 12 里程碑 12.8）：
+        /// 当核查执行/刷新、右键就地修复或 Undo/Redo 完成时触发，驱动已打开的侧边属性面板实时同步刷新。
+        /// </summary>
+        public static event Action<AcadDb.Database, string> SessionDataChanged;
+
+        internal static void RaiseSessionDataChanged(AcadDb.Database db, string reason)
+        {
+            if (db == null)
+                return;
+
+            try
+            {
+                SessionDataChanged?.Invoke(db, reason ?? string.Empty);
+            }
+            catch (Exception ex)
+            {
+                NLog.LogManager.GetCurrentClassLogger().Warn(ex, "DocumentSessionManager.SessionDataChanged 广播回调异常");
+            }
         }
 
         /// <summary>

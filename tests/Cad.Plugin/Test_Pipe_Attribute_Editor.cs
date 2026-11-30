@@ -65,6 +65,8 @@ namespace Cad.Plugin
             RunCase("12.6-01 交付前一键恢复 ws 块标准随层色（ByLayer）及 Undo/Redo 恢复高亮色校验", TestResetBlockColorsToByLayerAndUndoRedo);
             RunCase("12.7-01 前置核查全量汇总引擎（1:1自动匹配+上版继承+缺项待核查）真实样图校验", TestFullCheckDrivenAggregationOnRealDrawings);
             RunCase("12.7-02 刷新保护用户手填字段不被覆盖及恢复自动匹配值校验", TestManualEditPreservationAndResetToAuto);
+            RunCase("12.8-01 核查窗口修复标注后跨窗口会话事件实时联动及手填保护校验", TestCrossWindowRealTimeSyncOnAnnotationLink);
+            RunCase("12.8-02 主核查窗口与侧边属性面板双控件 WPF STA 实例化冒烟校验", TestDualWindowWpfStaSmoke);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -915,6 +917,93 @@ namespace Cad.Plugin
                 AssertTrue(typeRowAfterReset.RawValue == autoTypeBefore && !typeRowAfterReset.CanResetToAuto,
                     $"恢复自动匹配值后 TYPE 应还原为 '{autoTypeBefore}'，实际为 '{typeRowAfterReset.RawValue}'");
             }
+        }
+
+        private static void TestCrossWindowRealTimeSyncOnAnnotationLink()
+        {
+            string planDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+
+            using (var planDb = new Database(false, true))
+            {
+                planDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                planDb.CloseInput(true);
+
+                var session = process_pipeline.Core.DocumentSessionManager.GetOrCreateSession(planDb);
+                var vm = new PipeAttributeWindowViewModel();
+                vm.LoadFromDatabase(planDb, null, prevDwgPath);
+
+                // 订阅会话变更事件模拟已打开的侧边属性面板
+                Action<Database, string> handler = (db, reason) => vm.HandleExternalSessionDataChanged(db, reason);
+                process_pipeline.Core.DocumentSessionManager.SessionDataChanged += handler;
+                try
+                {
+                    // 定位 105（初始缺少文字标注关联 -> 处于【待核查】）
+                    AssertTrue(vm.SelectPipeByHandle("105", fromCadSelection: true), "应找到 105 号管线");
+                    var node105Before = vm.SelectedTreeNode;
+                    AssertTrue(node105Before.Record.GroupState == PipeAttributeGroupState.PendingCheck,
+                        "初始状态 105 应在【待核查】节点下");
+
+                    // 先在属性面板手工填写 TYPE="HDPE" 验证跨窗口联动不会覆盖手填值
+                    var typeRow = vm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "TYPE", StringComparison.OrdinalIgnoreCase));
+                    typeRow.EditValue = "HDPE";
+
+                    // 模拟底部 CHKATTR 核查窗口为 105 关联 162 文字标注（更新共享准备层并广播会话变更）
+                    if (session.DatasetContext.PlanPipesByHandle.TryGetValue("105", out var info105))
+                    {
+                        info105.TextDiameter = 800;
+                        info105.RawLabelText = "d800";
+                        info105.MatchedTextHandle = "162";
+                        info105.SyncToPolylineAttributes();
+                    }
+                    session.NotifyDataChanged("CHKATTR:LinkText:105->162");
+
+                    // 验证属性面板已自动联动更新：105 填入 WIDTH=800、移入【待更新】、同时保留手填 TYPE="HDPE"
+                    AssertTrue(vm.SelectPipeByHandle("105", fromCadSelection: true), "联动刷新后应仍可定位 105");
+                    var rec105After = vm.SelectedTreeNode.Record;
+                    AssertTrue(rec105After.GroupState == PipeAttributeGroupState.PendingUpdate,
+                        $"关联 162 后 105 应自动流转至【待更新】，实际为 {rec105After.GroupState}");
+                    AssertTrue(rec105After.GetField("WIDTH").Value == "800",
+                        $"联动刷新后 105 的 WIDTH 应自动更新为 800，实际为 '{rec105After.GetField("WIDTH").Value}'");
+                    AssertTrue(rec105After.GetField("TYPE").Value == "HDPE" && rec105After.GetField("TYPE").IsManuallyEdited,
+                        "跨窗口联动刷新不应覆盖用户手工填写的 TYPE='HDPE'");
+                }
+                finally
+                {
+                    process_pipeline.Core.DocumentSessionManager.SessionDataChanged -= handler;
+                    process_pipeline.Core.DocumentSessionManager.RemoveSession(planDb);
+                }
+            }
+        }
+
+        private static void TestDualWindowWpfStaSmoke()
+        {
+            System.Exception threadException = null;
+            var staThread = new Thread(() =>
+            {
+                try
+                {
+                    var mainWin = new ucMainCheckWindow();
+                    var attrWin = new ucPipeAttributeWindow();
+                    AssertTrue(mainWin.DataContext is MainCheckWindowViewModel mainVm &&
+                               mainVm.TogglePipeAttributePaletteCommand != null &&
+                               mainVm.EditSelectedInAttributePaletteCommand != null,
+                        "ucMainCheckWindow 应正确暴露管线属性编辑工具栏与右键直达命令");
+                    AssertTrue(attrWin.ViewModel != null &&
+                               attrWin.ViewModel.UpsertSelectedBlocksCommand != null &&
+                               attrWin.ViewModel.ResetAllBlockColorsCommand != null &&
+                               attrWin.ViewModel.ResetSelectedPipeToAutoCommand != null,
+                        "ucPipeAttributeWindow 应正确暴露全套编辑、建块与还原命令");
+                }
+                catch (System.Exception ex)
+                {
+                    threadException = ex;
+                }
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.Start();
+            staThread.Join();
+            if (threadException != null) throw threadException;
         }
 
         private static string ResolveDataFilePath(string fileName)

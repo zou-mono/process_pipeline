@@ -778,6 +778,8 @@ namespace process_pipeline.Forms
         public ICommand RefreshCommand { get; }
         public ICommand ZoomToCommand { get; }
         public ICommand ExportCommand { get; }
+        public ICommand TogglePipeAttributePaletteCommand { get; }
+        public ICommand EditSelectedInAttributePaletteCommand { get; }
         public ICommand MarkPendingCommand { get; }
         public ICommand MarkModifiedCommand { get; }
         public ICommand MarkToRecheckCommand { get; }
@@ -989,6 +991,8 @@ namespace process_pipeline.Forms
             RefreshCommand = new RelayCommand(_ => RunInCadCommandContext(() => RefreshByRule()));
             ZoomToCommand = new RelayCommand(_ => ZoomToSelectedRow(isZoomTo: true));
             ExportCommand = new RelayCommand(_ => ExecuteExportReport());
+            TogglePipeAttributePaletteCommand = new RelayCommand(_ => ExecuteTogglePipeAttributePalette());
+            EditSelectedInAttributePaletteCommand = new RelayCommand(_ => ExecuteEditSelectedInAttributePalette(), _ => CanEditSelectedInAttributePalette());
             MarkPendingCommand = new RelayCommand(_ => ChangeSelectedRowStatus(IssueReviewStatus.Pending), _ => CanMarkStatus(IssueReviewStatus.Pending));
             MarkModifiedCommand = new RelayCommand(_ => ChangeSelectedRowStatus(IssueReviewStatus.Resolved), _ => CanMarkStatus(IssueReviewStatus.Resolved));
             MarkToRecheckCommand = new RelayCommand(_ => ChangeSelectedRowStatus(IssueReviewStatus.ToRecheck), _ => CanMarkStatus(IssueReviewStatus.ToRecheck));
@@ -1806,6 +1810,49 @@ namespace process_pipeline.Forms
                 return false;
 
             return targetRows.Any(r => (r?.SourceIssue?.Status ?? IssueReviewStatus.Pending) != targetStatus);
+        }
+
+        public System.Windows.Visibility EditInAttributePaletteVisibility =>
+            CanEditSelectedInAttributePalette() ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+
+        private bool CanEditSelectedInAttributePalette()
+        {
+            var rows = GetActionTargetRows();
+            if (rows.Count != 1)
+                return false;
+
+            var row = rows[0];
+            return row?.SourceIssue != null &&
+                   !string.IsNullOrWhiteSpace(row.SourceIssue.TargetHandle) &&
+                   string.Equals(row.DataSourceName, "新版数据", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private void ExecuteTogglePipeAttributePalette()
+        {
+            if (ConfigManager.IsHeadlessOrSuppressedUi)
+                return;
+
+            PipeAttributePaletteManager.Instance.ToggleForActiveDocument();
+            StatusText = PipeAttributePaletteManager.Instance.IsVisible
+                ? "已打开侧边管线属性编辑面板（PIPEATTR）"
+                : "已隐藏侧边管线属性编辑面板";
+        }
+
+        private void ExecuteEditSelectedInAttributePalette()
+        {
+            if (ConfigManager.IsHeadlessOrSuppressedUi)
+                return;
+
+            var rows = GetActionTargetRows();
+            if (rows.Count != 1)
+                return;
+
+            string handle = rows[0]?.SourceIssue?.TargetHandle;
+            if (string.IsNullOrWhiteSpace(handle))
+                return;
+
+            PipeAttributePaletteManager.Instance.ShowAndSelectPipe(handle);
+            StatusText = $"已在侧边属性面板定位管线 [{handle}]";
         }
 
         public System.Windows.Visibility MarkPendingMenuVisibility =>
@@ -5123,6 +5170,8 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(UndoToolTipText));
             OnPropertyChanged(nameof(RedoToolTipText));
             OnPropertyChanged(nameof(ReversePipeMenuVisibility));
+            OnPropertyChanged(nameof(EditInAttributePaletteVisibility));
+            (EditSelectedInAttributePaletteCommand as RelayCommand)?.RaiseCanExecuteChanged();
             OnPropertyChanged(nameof(ReversePipeMenuHeader));
             OnPropertyChanged(nameof(BindGroupMenuVisibility));
             OnPropertyChanged(nameof(BindGroupMenuHeader));
