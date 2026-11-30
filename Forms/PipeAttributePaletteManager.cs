@@ -1,0 +1,225 @@
+using System;
+using System.Drawing;
+using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Windows;
+using process_pipeline.Core.AttributeEditor;
+using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
+
+namespace process_pipeline.Forms
+{
+    /// <summary>
+    /// ArcGIS Identify 风格管线属性编辑侧边停靠面板管理器（Stage 12 里程碑 12.1）。
+    /// 默认以窄侧边栏尺寸（430×640）停靠于 AutoCAD 左侧或右侧，不与底部主核查面板冲突。
+    /// </summary>
+    public sealed class PipeAttributePaletteManager : IDisposable
+    {
+        private static readonly Lazy<PipeAttributePaletteManager> _instance =
+            new Lazy<PipeAttributePaletteManager>(() => new PipeAttributePaletteManager());
+
+        public static PipeAttributePaletteManager Instance => _instance.Value;
+
+        private static readonly Guid PaletteGuid = new Guid("d4c72e18-5a4b-4f93-9c12-8b3a6e7f1042");
+
+        private PaletteSet _paletteSet;
+        private ucPipeAttributeWindow _control;
+        private Document _listeningDoc;
+        private bool _disposed;
+
+        private PipeAttributePaletteManager()
+        {
+            try
+            {
+                if (AcadApp.DocumentManager != null)
+                {
+                    AcadApp.DocumentManager.DocumentActivated += OnDocumentActivated;
+                    AcadApp.DocumentManager.DocumentToBeDestroyed += OnDocumentToBeDestroyed;
+                }
+            }
+            catch
+            {
+                // 无界面命令行测试环境下忽略文档事件挂载异常
+            }
+        }
+
+        public bool IsVisible => _paletteSet != null && !_paletteSet.IsDisposed && _paletteSet.Visible;
+
+        public ucPipeAttributeWindow CurrentControl => _control;
+
+        /// <summary>
+        /// 显示并激活侧边管线属性编辑面板，加载当前活动文档的管线属性台账。
+        /// </summary>
+        public void ShowForActiveDocument()
+        {
+            Document doc = AcadApp.DocumentManager?.MdiActiveDocument;
+            if (doc == null)
+                return;
+
+            EnsurePaletteCreated();
+            _listeningDoc = doc;
+
+            LoadForDatabase(doc.Database);
+
+            _paletteSet.Visible = true;
+            _paletteSet.Activate(0);
+        }
+
+        /// <summary>
+        /// 若面板当前可见则刷新其内容（供外部命令或切图联动调用）。
+        /// </summary>
+        public void RefreshIfVisible(Database db = null)
+        {
+            if (!IsVisible)
+                return;
+
+            Database targetDb = db ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            if (targetDb != null)
+            {
+                LoadForDatabase(targetDb);
+            }
+        }
+
+        public void Hide()
+        {
+            if (_paletteSet != null && !_paletteSet.IsDisposed)
+            {
+                _paletteSet.Visible = false;
+            }
+        }
+
+        private void EnsurePaletteCreated()
+        {
+            if (_paletteSet != null && !_paletteSet.IsDisposed)
+                return;
+
+            _paletteSet = new PaletteSet("管线属性编辑", "PipeAttributePalette", PaletteGuid)
+            {
+                Style = PaletteSetStyles.ShowPropertiesMenu
+                      | PaletteSetStyles.ShowAutoHideButton
+                      | PaletteSetStyles.ShowCloseButton,
+                DockEnabled = DockSides.Left | DockSides.Right | DockSides.None,
+                MinimumSize = new Size(340, 360),
+                Size = new Size(430, 640),
+                KeepFocus = false
+            };
+
+            _control = new ucPipeAttributeWindow();
+            _paletteSet.AddVisual("管线属性", _control);
+
+            // 首次创建时默认停靠右侧，若 CAD 已记忆上次用户拖拽位置则尊重用户习惯
+            if (_paletteSet.Dock == DockSides.None)
+            {
+                try
+                {
+                    _paletteSet.Dock = DockSides.Right;
+                }
+                catch
+                {
+                    // 某些宿主状态不允许立即停靠时保持浮动
+                }
+            }
+        }
+
+        private void LoadForDatabase(Database db)
+        {
+            if (_control == null || db == null)
+                return;
+
+            if (!_control.Dispatcher.CheckAccess())
+            {
+                _control.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_control != null && !db.IsDisposed)
+                    {
+                        _control.LoadFromDatabase(db);
+                    }
+                }));
+            }
+            else if (!db.IsDisposed)
+            {
+                _control.LoadFromDatabase(db);
+            }
+        }
+
+        private void OnDocumentActivated(object sender, DocumentCollectionEventArgs e)
+        {
+            try
+            {
+                if (e?.Document == null || !IsVisible)
+                    return;
+
+                if (_listeningDoc == e.Document)
+                    return;
+
+                _listeningDoc = e.Document;
+                LoadForDatabase(e.Document.Database);
+            }
+            catch (Exception ex)
+            {
+                NLog.LogManager.GetCurrentClassLogger().Error(ex, "PipeAttributePaletteManager.OnDocumentActivated 处理异常");
+            }
+        }
+
+        private void OnDocumentToBeDestroyed(object sender, DocumentCollectionEventArgs e)
+        {
+            try
+            {
+                if (e?.Document == null)
+                    return;
+
+                if (_listeningDoc == e.Document)
+                {
+                    _listeningDoc = null;
+                }
+
+                if (AcadApp.DocumentManager != null && AcadApp.DocumentManager.Count <= 1)
+                {
+                    Dispose();
+                }
+            }
+            catch (Exception ex)
+            {
+                NLog.LogManager.GetCurrentClassLogger().Error(ex, "PipeAttributePaletteManager.OnDocumentToBeDestroyed 处理异常");
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+                return;
+
+            _disposed = true;
+            try
+            {
+                if (AcadApp.DocumentManager != null)
+                {
+                    AcadApp.DocumentManager.DocumentActivated -= OnDocumentActivated;
+                    AcadApp.DocumentManager.DocumentToBeDestroyed -= OnDocumentToBeDestroyed;
+                }
+            }
+            catch
+            {
+                // Ignore
+            }
+
+            try
+            {
+                if (_paletteSet != null && !_paletteSet.IsDisposed)
+                {
+                    _paletteSet.Visible = false;
+                    _paletteSet.Dispose();
+                }
+            }
+            catch
+            {
+                // Ignore
+            }
+            finally
+            {
+                _paletteSet = null;
+                _control = null;
+                _listeningDoc = null;
+            }
+        }
+    }
+}

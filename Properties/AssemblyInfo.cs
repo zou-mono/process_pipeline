@@ -48,3 +48,4 @@ using System.Runtime.InteropServices;
 [assembly: CommandClass(typeof(process_pipeline.Commands.MaintainPipe))]
 [assembly: CommandClass(typeof(process_pipeline.Commands.CheckQualityCommands))]
 [assembly: CommandClass(typeof(process_pipeline.Commands.UnifiedMenuCommands))]
+[assembly: CommandClass(typeof(process_pipeline.Commands.PipeAttributeEditorCommands))]
