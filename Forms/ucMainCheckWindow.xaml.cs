@@ -5225,13 +5225,12 @@ namespace process_pipeline.Forms
                 try
                 {
                     var xrefMgr = new WorkbenchXrefManager();
-                    var prevState = xrefMgr.GetSingleReferenceXrefState(planDb, WorkbenchXrefManager.DefaultPreviousXrefName);
-                    var survState = xrefMgr.GetSingleReferenceXrefState(planDb, WorkbenchXrefManager.DefaultSurveyXrefName);
+                    var pairState = xrefMgr.GetReferenceXrefPairState(planDb);
 
-                    prevAttached = prevState.IsAttached;
-                    prevVisible = prevState.IsVisible;
-                    survAttached = survState.IsAttached;
-                    survVisible = survState.IsVisible;
+                    prevAttached = pairState.Previous.IsAttached;
+                    prevVisible = pairState.Previous.IsVisible;
+                    survAttached = pairState.Survey.IsAttached;
+                    survVisible = pairState.Survey.IsVisible;
 
                     if (prevAttached) attachedNames.Add(WorkbenchXrefManager.DefaultPreviousXrefName);
                     if (survAttached) attachedNames.Add(WorkbenchXrefManager.DefaultSurveyXrefName);

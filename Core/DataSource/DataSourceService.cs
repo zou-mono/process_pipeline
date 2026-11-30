@@ -151,17 +151,30 @@ namespace process_pipeline.Core.DataSource
                 }
             }
 
-            // 优先级 3：检查 Config.json 中记忆的上次上版数据路径，或同目录/Data 目录下的候选文件
+            // 优先级 3A：优先检查当前激活主图 DWG 所在同目录的同名/关键词文件（新项目目录绝不串台挂旧项目底图，也避免触发失效旧路径磁盘/网盘阻塞）
+            string siblingPath = TryDiscoverActiveDwgDirectoryFile(
+                activePlanDb,
+                new[] { "上版数据.dwg" },
+                "上版");
+            if (!string.IsNullOrWhiteSpace(siblingPath) && File.Exists(siblingPath))
+            {
+                return CreateExternalFileDescriptor(siblingPath, pipeLayers, attrLayers);
+            }
+
+            // 优先级 3B：检查 Config.json 中记忆的上次上版数据历史路径
             string rememberedPath = CadConfig.DataSources.LastPreviousDataDwgPath;
             if (!string.IsNullOrWhiteSpace(rememberedPath) && File.Exists(rememberedPath))
             {
                 return CreateExternalFileDescriptor(rememberedPath, pipeLayers, attrLayers);
             }
 
-            string discoveredPath = TryDiscoverSiblingDwgFile(activePlanDb, "上版数据.dwg", "上版");
-            if (!string.IsNullOrWhiteSpace(discoveredPath) && File.Exists(discoveredPath))
+            // 优先级 3C：回退检查工作区 Data 目录下的默认示例/测试文件
+            string workspaceDataPath = TryDiscoverWorkspaceDataDwgFile(
+                new[] { "上版数据.dwg" },
+                "上版");
+            if (!string.IsNullOrWhiteSpace(workspaceDataPath) && File.Exists(workspaceDataPath))
             {
-                return CreateExternalFileDescriptor(discoveredPath, pipeLayers, attrLayers);
+                return CreateExternalFileDescriptor(workspaceDataPath, pipeLayers, attrLayers);
             }
 
             return new DataSourceDescriptor
@@ -225,17 +238,30 @@ namespace process_pipeline.Core.DataSource
                 }
             }
 
-            // 优先级 3：检查 Config.json 中记忆的上次勘测数据路径，或同目录/Data 目录下的候选文件
+            // 优先级 3A：优先检查当前激活主图 DWG 所在同目录的同名/关键词文件（新项目目录绝不串台挂旧项目底图，也避免触发失效旧路径磁盘/网盘阻塞）
+            string siblingPath = TryDiscoverActiveDwgDirectoryFile(
+                activePlanDb,
+                new[] { "勘测管.dwg", "勘测数据.dwg" },
+                "勘测");
+            if (!string.IsNullOrWhiteSpace(siblingPath) && File.Exists(siblingPath))
+            {
+                return CreateExternalFileDescriptor(siblingPath, pipeLayers, attrLayers);
+            }
+
+            // 优先级 3B：检查 Config.json 中记忆的上次勘测数据历史路径
             string rememberedPath = CadConfig.DataSources.LastSurveyDataDwgPath;
             if (!string.IsNullOrWhiteSpace(rememberedPath) && File.Exists(rememberedPath))
             {
                 return CreateExternalFileDescriptor(rememberedPath, pipeLayers, attrLayers);
             }
 
-            string discoveredPath = TryDiscoverSiblingDwgFile(activePlanDb, "勘测管.dwg", "勘测");
-            if (!string.IsNullOrWhiteSpace(discoveredPath) && File.Exists(discoveredPath))
+            // 优先级 3C：回退检查工作区 Data 目录下的默认示例/测试文件
+            string workspaceDataPath = TryDiscoverWorkspaceDataDwgFile(
+                new[] { "勘测管.dwg", "勘测数据.dwg" },
+                "勘测");
+            if (!string.IsNullOrWhiteSpace(workspaceDataPath) && File.Exists(workspaceDataPath))
             {
-                return CreateExternalFileDescriptor(discoveredPath, pipeLayers, attrLayers);
+                return CreateExternalFileDescriptor(workspaceDataPath, pipeLayers, attrLayers);
             }
 
             return new DataSourceDescriptor
@@ -548,31 +574,36 @@ namespace process_pipeline.Core.DataSource
             return null;
         }
 
-        private static string TryDiscoverSiblingDwgFile(
+        private static string TryDiscoverActiveDwgDirectoryFile(
             Database activePlanDb,
-            string preferredExactFileName,
+            IReadOnlyList<string> preferredExactFileNames,
+            string keyword)
+        {
+            string activeDwgPath = SafeGetDatabasePath(activePlanDb);
+            if (string.IsNullOrWhiteSpace(activeDwgPath))
+                return null;
+
+            try
+            {
+                string dir = Path.GetDirectoryName(activeDwgPath);
+                if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
+                {
+                    return FindMatchingDwgInDirectory(dir, preferredExactFileNames, keyword, excludeFullPath: activeDwgPath);
+                }
+            }
+            catch
+            {
+                // 忽略非法路径或目录访问异常
+            }
+
+            return null;
+        }
+
+        private static string TryDiscoverWorkspaceDataDwgFile(
+            IReadOnlyList<string> preferredExactFileNames,
             string keyword)
         {
             var candidateDirs = new List<string>();
-
-            string activeDwgPath = SafeGetDatabasePath(activePlanDb);
-            if (!string.IsNullOrWhiteSpace(activeDwgPath))
-            {
-                try
-                {
-                    string dir = Path.GetDirectoryName(activeDwgPath);
-                    if (!string.IsNullOrWhiteSpace(dir) && Directory.Exists(dir))
-                    {
-                        candidateDirs.Add(dir);
-                    }
-                }
-                catch
-                {
-                    // 忽略非法路径
-                }
-            }
-
-            // 补充工作区 Data 目录作为开发/测试默认回退目录
             try
             {
                 string assemblyDir = Path.GetDirectoryName(typeof(DataSourceService).Assembly.Location);
@@ -597,27 +628,54 @@ namespace process_pipeline.Core.DataSource
 
             foreach (string dir in candidateDirs)
             {
-                try
-                {
-                    if (!string.IsNullOrWhiteSpace(preferredExactFileName))
-                    {
-                        string exactPath = Path.Combine(dir, preferredExactFileName);
-                        if (File.Exists(exactPath))
-                            return exactPath;
-                    }
+                string matched = FindMatchingDwgInDirectory(dir, preferredExactFileNames, keyword, excludeFullPath: null);
+                if (!string.IsNullOrWhiteSpace(matched))
+                    return matched;
+            }
 
-                    if (!string.IsNullOrWhiteSpace(keyword))
+            return null;
+        }
+
+        private static string FindMatchingDwgInDirectory(
+            string dir,
+            IReadOnlyList<string> preferredExactFileNames,
+            string keyword,
+            string excludeFullPath)
+        {
+            if (string.IsNullOrWhiteSpace(dir))
+                return null;
+
+            try
+            {
+                if (preferredExactFileNames != null)
+                {
+                    foreach (string exactName in preferredExactFileNames)
                     {
-                        var matchedFile = Directory.GetFiles(dir, "*.dwg", SearchOption.TopDirectoryOnly)
-                            .FirstOrDefault(f => Path.GetFileName(f).IndexOf(keyword, StringComparison.OrdinalIgnoreCase) >= 0);
-                        if (!string.IsNullOrWhiteSpace(matchedFile))
-                            return matchedFile;
+                        if (string.IsNullOrWhiteSpace(exactName))
+                            continue;
+
+                        string exactPath = Path.Combine(dir, exactName);
+                        if (File.Exists(exactPath) &&
+                            !string.Equals(Path.GetFullPath(exactPath), excludeFullPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return exactPath;
+                        }
                     }
                 }
-                catch
+
+                if (!string.IsNullOrWhiteSpace(keyword))
                 {
-                    // 忽略目录访问异常
+                    var matchedFile = Directory.GetFiles(dir, "*.dwg", SearchOption.TopDirectoryOnly)
+                        .FirstOrDefault(f =>
+                            !string.Equals(Path.GetFullPath(f), excludeFullPath, StringComparison.OrdinalIgnoreCase) &&
+                            Path.GetFileName(f).IndexOf(keyword, StringComparison.OrdinalIgnoreCase) >= 0);
+                    if (!string.IsNullOrWhiteSpace(matchedFile))
+                        return matchedFile;
                 }
+            }
+            catch
+            {
+                // 忽略目录访问异常
             }
 
             return null;

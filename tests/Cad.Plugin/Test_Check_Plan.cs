@@ -1033,6 +1033,101 @@ namespace Cad.Plugin
                     "[数据源->图层两级树与筛选隔离] 点击数据源节点按数据文件筛选，点击子图层按(数据源+图层)精准隔离新版/上版同名图层");
             }
 
+            // =========================================================================
+            // 场景 10：验证智能嗅探“同目录优先于 Config.json 历史路径”与外部参照 O(1) 状态单事务查询
+            // =========================================================================
+            Logger.Info("--- 场景 10：验证智能嗅探同目录优先及 Xref O(1) 状态单事务查询 ---");
+            {
+                string tempRoot10 = Path.Combine(Path.GetTempPath(), "pipe_sniff_test_" + Guid.NewGuid().ToString("N"));
+                string dirOld = Path.Combine(tempRoot10, "OldProject");
+                string dirNew = Path.Combine(tempRoot10, "NewProject");
+                string dirNoSibling = Path.Combine(tempRoot10, "NoSiblingProject");
+
+                string savedPrevRemember = CadConfig.DataSources.LastPreviousDataDwgPath;
+                string savedSurvRemember = CadConfig.DataSources.LastSurveyDataDwgPath;
+                bool savedPreferSame = CadConfig.DataSources.PreferSameDrawingLayers;
+                bool savedPreferMdi = CadConfig.DataSources.PreferOpenMdiDocuments;
+
+                try
+                {
+                    Directory.CreateDirectory(dirOld);
+                    Directory.CreateDirectory(dirNew);
+                    Directory.CreateDirectory(dirNoSibling);
+
+                    string oldPrev = Path.Combine(dirOld, "上版数据.dwg");
+                    string oldSurv = Path.Combine(dirOld, "勘测管.dwg");
+                    string newPlan = Path.Combine(dirNew, "新版数据.dwg");
+                    string newPrev = Path.Combine(dirNew, "上版数据.dwg");
+                    string newSurv = Path.Combine(dirNew, "勘测数据.dwg");
+                    string soloPlan = Path.Combine(dirNoSibling, "新版数据.dwg");
+
+                    File.Copy(prevDwgPath, oldPrev, true);
+                    File.Copy(surveyDwgPath, oldSurv, true);
+                    File.Copy(planDwgPath, newPlan, true);
+                    File.Copy(prevDwgPath, newPrev, true);
+                    File.Copy(surveyDwgPath, newSurv, true);
+                    File.Copy(planDwgPath, soloPlan, true);
+
+                    CadConfig.DataSources.LastPreviousDataDwgPath = oldPrev;
+                    CadConfig.DataSources.LastSurveyDataDwgPath = oldSurv;
+                    CadConfig.DataSources.PreferSameDrawingLayers = false;
+                    CadConfig.DataSources.PreferOpenMdiDocuments = false;
+
+                    var dsSvc10 = new process_pipeline.Core.DataSource.DataSourceService();
+                    bool newDirPriorityOk = false;
+                    bool fallbackRememberedOk = false;
+                    bool xrefPairO1Ok = false;
+
+                    using (var newDb = new Database(false, true))
+                    {
+                        newDb.ReadDwgFile(newPlan, FileOpenMode.OpenForReadAndAllShare, true, "");
+                        var pDesc = dsSvc10.ResolvePreviousDataSource(newDb);
+                        var sDesc = dsSvc10.ResolveSurveyDataSource(newDb);
+                        newDirPriorityOk =
+                            pDesc != null && string.Equals(Path.GetFullPath(pDesc.FilePath), Path.GetFullPath(newPrev), StringComparison.OrdinalIgnoreCase) &&
+                            sDesc != null && string.Equals(Path.GetFullPath(sDesc.FilePath), Path.GetFullPath(newSurv), StringComparison.OrdinalIgnoreCase);
+
+                        // 验证 GetReferenceXrefPairState 对未挂载与已挂载+开关显隐的 O(1) 状态检测
+                        var xrefMgr10 = new process_pipeline.Core.Maintenance.WorkbenchXrefManager();
+                        var emptyPair = xrefMgr10.GetReferenceXrefPairState(newDb);
+                        xrefMgr10.AttachOrUpdateOverlayXref(newDb, newPrev, process_pipeline.Core.Maintenance.WorkbenchXrefManager.DefaultPreviousXrefName, forceVisible: true);
+                        var attachedPair = xrefMgr10.GetReferenceXrefPairState(newDb);
+                        xrefMgr10.SetSingleReferenceXrefVisibility(newDb, process_pipeline.Core.Maintenance.WorkbenchXrefManager.DefaultPreviousXrefName, visible: false);
+                        var hiddenPair = xrefMgr10.GetReferenceXrefPairState(newDb);
+                        xrefMgr10.SetSingleReferenceXrefVisibility(newDb, process_pipeline.Core.Maintenance.WorkbenchXrefManager.DefaultPreviousXrefName, visible: true);
+                        var restoredPair = xrefMgr10.GetReferenceXrefPairState(newDb);
+
+                        xrefPairO1Ok =
+                            !emptyPair.Previous.IsAttached && !emptyPair.Survey.IsAttached &&
+                            attachedPair.Previous.IsAttached && attachedPair.Previous.IsVisible && !attachedPair.Survey.IsAttached &&
+                            hiddenPair.Previous.IsAttached && !hiddenPair.Previous.IsVisible &&
+                            restoredPair.Previous.IsAttached && restoredPair.Previous.IsVisible;
+                    }
+
+                    using (var soloDb = new Database(false, true))
+                    {
+                        soloDb.ReadDwgFile(soloPlan, FileOpenMode.OpenForReadAndAllShare, true, "");
+                        var pDesc = dsSvc10.ResolvePreviousDataSource(soloDb);
+                        var sDesc = dsSvc10.ResolveSurveyDataSource(soloDb);
+                        fallbackRememberedOk =
+                            pDesc != null && string.Equals(Path.GetFullPath(pDesc.FilePath), Path.GetFullPath(oldPrev), StringComparison.OrdinalIgnoreCase) &&
+                            sDesc != null && string.Equals(Path.GetFullPath(sDesc.FilePath), Path.GetFullPath(oldSurv), StringComparison.OrdinalIgnoreCase);
+                    }
+
+                    AssertTrue(
+                        newDirPriorityOk && fallbackRememberedOk && xrefPairO1Ok,
+                        "[同目录优先嗅探 + Xref O(1) 查询] 新目录优先命中同级上版/勘测文件不串台、无同级文件时精准回退历史记忆路径，且 Xref O(1) 状态查询准确");
+                }
+                finally
+                {
+                    CadConfig.DataSources.LastPreviousDataDwgPath = savedPrevRemember;
+                    CadConfig.DataSources.LastSurveyDataDwgPath = savedSurvRemember;
+                    CadConfig.DataSources.PreferSameDrawingLayers = savedPreferSame;
+                    CadConfig.DataSources.PreferOpenMdiDocuments = savedPreferMdi;
+                    try { if (Directory.Exists(tempRoot10)) Directory.Delete(tempRoot10, true); } catch { }
+                }
+            }
+
             string finalSummary = $"[test_check_plan] 测试完成：通过 {passedChecks} 项，失败 {failedChecks} 项。";
             if (failedChecks == 0)
             {

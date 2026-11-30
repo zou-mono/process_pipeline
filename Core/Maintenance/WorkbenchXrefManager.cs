@@ -544,6 +544,129 @@ namespace process_pipeline.Core.Maintenance
         }
 
         /// <summary>
+        /// 单次事务同步查询上版数据与勘测管两套参考底图的挂载与可见状态（O(1) 块引用反查，严禁全量遍历 ModelSpace）。
+        /// </summary>
+        public (SingleReferenceXrefState Previous, SingleReferenceXrefState Survey) GetReferenceXrefPairState(Database hostDb)
+        {
+            var prev = new SingleReferenceXrefState { XrefBlockName = DefaultPreviousXrefName };
+            var surv = new SingleReferenceXrefState { XrefBlockName = DefaultSurveyXrefName };
+
+            if (hostDb == null)
+                return (prev, surv);
+
+            using (OpenCloseTransaction tr = hostDb.TransactionManager.StartOpenCloseTransaction())
+            {
+                BlockTable bt = tr.GetObject(hostDb.BlockTableId, OpenMode.ForRead) as BlockTable;
+                if (bt == null)
+                    return (prev, surv);
+
+                var stateByName = new Dictionary<string, SingleReferenceXrefState>(StringComparer.OrdinalIgnoreCase)
+                {
+                    [DefaultPreviousXrefName] = prev,
+                    [DefaultSurveyXrefName] = surv
+                };
+
+                var btrList = new List<(ObjectId BtrId, BlockTableRecord Btr, string Name, bool IsUnloaded)>(2);
+                var btrIdByXrefName = new Dictionary<string, ObjectId>(StringComparer.OrdinalIgnoreCase);
+
+                foreach (string name in new[] { DefaultPreviousXrefName, DefaultSurveyXrefName })
+                {
+                    if (!bt.Has(name))
+                        continue;
+
+                    ObjectId btrId = bt[name];
+                    if (tr.GetObject(btrId, OpenMode.ForRead) is BlockTableRecord btr &&
+                        (btr.IsFromExternalReference || btr.IsFromOverlayReference))
+                    {
+                        string resolvedName = btr.Name ?? name;
+                        btrList.Add((btrId, btr, resolvedName, btr.IsUnloaded));
+                        btrIdByXrefName[resolvedName] = btrId;
+                        stateByName[name].IsAttached = true;
+                    }
+                }
+
+                if (btrList.Count == 0)
+                    return (prev, surv);
+
+                ObjectId modelSpaceId = bt[BlockTableRecord.ModelSpace];
+                var visibleBtrSet = CollectVisibleModelSpaceXrefBtrIds(tr, modelSpaceId, btrList);
+
+                var totalDepLayersByBtr = new Dictionary<ObjectId, int>(btrList.Count);
+                var visibleDepLayersByBtr = new Dictionary<ObjectId, int>(btrList.Count);
+                if (tr.GetObject(hostDb.LayerTableId, OpenMode.ForRead) is LayerTable lt)
+                {
+                    foreach (ObjectId lid in lt)
+                    {
+                        if (lid.IsNull || lid.IsErased) continue;
+                        if (tr.GetObject(lid, OpenMode.ForRead) is LayerTableRecord ltr &&
+                            TryExtractXrefPrefix(ltr.Name, out string xrefPrefix) &&
+                            btrIdByXrefName.TryGetValue(xrefPrefix, out ObjectId ownerBtrId))
+                        {
+                            totalDepLayersByBtr[ownerBtrId] =
+                                (totalDepLayersByBtr.TryGetValue(ownerBtrId, out int tot) ? tot : 0) + 1;
+                            if (!ltr.IsOff && !ltr.IsFrozen)
+                            {
+                                visibleDepLayersByBtr[ownerBtrId] =
+                                    (visibleDepLayersByBtr.TryGetValue(ownerBtrId, out int vis) ? vis : 0) + 1;
+                            }
+                        }
+                    }
+                }
+
+                foreach (var entry in btrList)
+                {
+                    if (entry.IsUnloaded || !visibleBtrSet.Contains(entry.BtrId))
+                        continue;
+
+                    int totLayers = totalDepLayersByBtr.TryGetValue(entry.BtrId, out int t) ? t : 0;
+                    int visLayers = visibleDepLayersByBtr.TryGetValue(entry.BtrId, out int v) ? v : 0;
+                    if (totLayers == 0 || visLayers > 0)
+                    {
+                        if (stateByName.TryGetValue(entry.Name, out var st))
+                        {
+                            st.IsVisible = true;
+                        }
+                    }
+                }
+
+                return (prev, surv);
+            }
+        }
+
+        private static HashSet<ObjectId> CollectVisibleModelSpaceXrefBtrIds(
+            OpenCloseTransaction tr,
+            ObjectId modelSpaceId,
+            IEnumerable<(ObjectId BtrId, BlockTableRecord Btr, string Name, bool IsUnloaded)> targetBtrs)
+        {
+            var visibleBtrSet = new HashSet<ObjectId>();
+            foreach (var entry in targetBtrs)
+            {
+                if (entry.Btr == null || entry.IsUnloaded)
+                    continue;
+
+                ObjectIdCollection refIds = entry.Btr.GetBlockReferenceIds(directOnly: true, forceValidity: false);
+                if (refIds == null || refIds.Count == 0)
+                    continue;
+
+                foreach (ObjectId refId in refIds)
+                {
+                    if (refId.IsNull || refId.IsErased)
+                        continue;
+
+                    if (tr.GetObject(refId, OpenMode.ForRead, false) is BlockReference br &&
+                        !br.IsErased &&
+                        br.OwnerId == modelSpaceId &&
+                        br.Visible)
+                    {
+                        visibleBtrSet.Add(entry.BtrId);
+                        break;
+                    }
+                }
+            }
+            return visibleBtrSet;
+        }
+
+        /// <summary>
         /// 查询单套参考底图（REF_上版数据 或 REF_勘测数据）的独立挂载与图层可见状态（Stage 11 Commit 11.3）。
         /// </summary>
         public SingleReferenceXrefState GetSingleReferenceXrefState(Database hostDb, string xrefBlockName)
@@ -621,6 +744,7 @@ namespace process_pipeline.Core.Maintenance
                     return (0, 0, attachedNames);
 
                 var targetBtrMap = new Dictionary<ObjectId, (string Name, bool IsUnloaded)>();
+                var targetBtrList = new List<(ObjectId BtrId, BlockTableRecord Btr, string Name, bool IsUnloaded)>();
                 var btrIdByXrefName = new Dictionary<string, ObjectId>(StringComparer.OrdinalIgnoreCase);
                 foreach (string name in nameSet)
                 {
@@ -633,6 +757,7 @@ namespace process_pipeline.Core.Maintenance
                     {
                         string resolvedName = btr.Name ?? name.Trim();
                         targetBtrMap[btrId] = (resolvedName, btr.IsUnloaded);
+                        targetBtrList.Add((btrId, btr, resolvedName, btr.IsUnloaded));
                         btrIdByXrefName[resolvedName] = btrId;
                         attachedNames.Add(resolvedName);
                     }
@@ -641,21 +766,9 @@ namespace process_pipeline.Core.Maintenance
                 if (targetBtrMap.Count == 0)
                     return (0, 0, attachedNames);
 
-                var visibleBtrSet = new HashSet<ObjectId>();
-                BlockTableRecord ms = tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead) as BlockTableRecord;
-                if (ms != null)
-                {
-                    foreach (ObjectId entId in ms)
-                    {
-                        if (entId.IsNull || entId.IsErased) continue;
-                        if (tr.GetObject(entId, OpenMode.ForRead, false) is BlockReference br &&
-                            br.Visible &&
-                            targetBtrMap.ContainsKey(br.BlockTableRecord))
-                        {
-                            visibleBtrSet.Add(br.BlockTableRecord);
-                        }
-                    }
-                }
+                // O(1) 块引用反查，替代全图 ModelSpace 遍历，消除打开/切换大图时的多余扫描耗时
+                ObjectId modelSpaceId = bt[BlockTableRecord.ModelSpace];
+                var visibleBtrSet = CollectVisibleModelSpaceXrefBtrIds(tr, modelSpaceId, targetBtrList);
 
                 var totalDepLayersByBtr = new Dictionary<ObjectId, int>();
                 var visibleDepLayersByBtr = new Dictionary<ObjectId, int>();
