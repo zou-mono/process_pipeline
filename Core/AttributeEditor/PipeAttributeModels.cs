@@ -89,6 +89,9 @@ namespace process_pipeline.Core.AttributeEditor
         public string SourceSummary { get; set; } = string.Empty;
         public bool IsRequired { get; set; }
         public int OrderIndex { get; set; }
+        public bool IsManuallyEdited { get; set; }
+        public string OriginalAutoValue { get; set; } = string.Empty;
+        public PipeAttributeFieldState OriginalAutoState { get; set; } = PipeAttributeFieldState.DefaultPending;
     }
 
     /// <summary>
@@ -188,6 +191,29 @@ namespace process_pipeline.Core.AttributeEditor
             {
                 "WIDTH", "LEN", "GHZT", "SJLY", "LX"
             };
+
+        /// <summary>
+        /// 规范枚举型字段的下拉候选值列表（支持下拉选择同时允许用户自由录入）。
+        /// </summary>
+        private static readonly Dictionary<string, IReadOnlyList<string>> FieldEnumSuggestions =
+            new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["GHZT"] = new[] { "规划新建", "规划改建", "待补测现状管" },
+                ["SJLY"] = new[] { "1", "2", "3" },
+                ["LX"] = new[] { "0", "1" },
+                ["TYPE"] = new[] { "HDPE", "钢筋混凝土", "混凝土", "球墨铸铁", "PE", "UPVC", "钢管" },
+                ["SHAPE_TYPE"] = new[] { "LINE" }
+            };
+
+        public static IReadOnlyList<string> GetFieldSuggestions(string tag)
+        {
+            if (!string.IsNullOrWhiteSpace(tag) &&
+                FieldEnumSuggestions.TryGetValue(tag.Trim(), out var list))
+            {
+                return list;
+            }
+            return null;
+        }
 
         public static string FormatDisplayLabel(string tag, string prompt = null)
         {
@@ -594,7 +620,9 @@ namespace process_pipeline.Core.AttributeEditor
                     SourceHandle = hasBlock ? blockHandle : string.Empty,
                     SourceSummary = sourceSummary,
                     IsRequired = isRequired,
-                    OrderIndex = schema.OrderIndex
+                    OrderIndex = schema.OrderIndex,
+                    OriginalAutoValue = value,
+                    OriginalAutoState = state
                 });
             }
 

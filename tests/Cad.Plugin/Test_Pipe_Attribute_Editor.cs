@@ -55,6 +55,9 @@ namespace Cad.Plugin
             RunCase("12.1-04 新版数据基础台账加载、图层筛选与关键字搜索校验", TestBasicLoaderOnRealPlanDrawing);
             RunCase("12.2-01 左侧树点击管线编号自动定位与开关控制校验", TestTreeClickAutoZoomAndToggle);
             RunCase("12.2-02 CAD 图面点选管线及绑定块双向同步与自动放宽筛选校验", TestCadSelectionBidirectionalSync);
+            RunCase("12.3-01 左侧树 Ctrl/Shift 多选与 CAD 框选多管联动校验", TestTreeCtrlShiftMultiSelect);
+            RunCase("12.3-02 右侧属性表 <多种> 合并展示、枚举候选与批量赋值校验", TestMultiSelectBatchEditAndEnumSuggestions);
+            RunCase("12.3-03 右侧属性表双模式复制（仅属性值 / 属性名+属性值）校验", TestDualModeCopyFormatting);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -368,6 +371,119 @@ namespace Cad.Plugin
                         "图面点击已绑定 ws 属性块时应同步定位至对应管线");
                 }
             }
+        }
+
+        private static PipeAttributeSnapshot CreateThreePipeTestSnapshot()
+        {
+            var schemas = PipeAttributeSchemaReader.CreateDefaultSchemas();
+            PipeAttributeRecord MakeRec(string handle, string width, string typeVal, PipeAttributeGroupState state)
+            {
+                return new PipeAttributeRecord
+                {
+                    PipeHandle = handle,
+                    LayerName = "3-污水管-现状",
+                    GeometryLengthMeters = 50.0,
+                    GroupState = state,
+                    Fields = schemas.Select(s => new PipeAttributeFieldEntry
+                    {
+                        Tag = s.Tag,
+                        DisplayName = s.DisplayLabel,
+                        Value = string.Equals(s.Tag, "WIDTH", StringComparison.OrdinalIgnoreCase) ? width
+                              : string.Equals(s.Tag, "TYPE", StringComparison.OrdinalIgnoreCase) ? typeVal
+                              : string.Equals(s.Tag, "LEN", StringComparison.OrdinalIgnoreCase) ? "50.00"
+                              : string.Empty,
+                        State = string.IsNullOrEmpty(width) && string.Equals(s.Tag, "WIDTH", StringComparison.OrdinalIgnoreCase)
+                            ? PipeAttributeFieldState.MissingOrConflict
+                            : PipeAttributeFieldState.Inherited,
+                        IsRequired = PipeAttributeSchemaReader.DefaultRequiredFieldTags.Contains(s.Tag),
+                        OrderIndex = s.OrderIndex
+                    }).ToList()
+                };
+            }
+
+            return new PipeAttributeSnapshot
+            {
+                BlockName = "ws",
+                FieldSchemas = schemas,
+                AvailableLayers = new List<string> { "3-污水管-现状" },
+                Records = new List<PipeAttributeRecord>
+                {
+                    MakeRec("101", "400", "HDPE", PipeAttributeGroupState.PendingUpdate),
+                    MakeRec("102", "600", "HDPE", PipeAttributeGroupState.PendingUpdate),
+                    MakeRec("103", "800", "混凝土", PipeAttributeGroupState.PendingUpdate)
+                }
+            };
+        }
+
+        private static void TestTreeCtrlShiftMultiSelect()
+        {
+            var vm = new PipeAttributeWindowViewModel();
+            vm.LoadSnapshot(CreateThreePipeTestSnapshot());
+
+            var leaves = vm.TreeNodes[1].Children;
+            AssertTrue(leaves.Count == 3, "待更新组应包含 3 条管线");
+
+            // 单选 101
+            vm.HandleTreeNodeClick(leaves[0], ctrlPressed: false, shiftPressed: false, userInitiated: false);
+            AssertTrue(vm.SelectedPipeNodes.Count == 1 && vm.SelectedPipeNodes[0].Record.PipeHandle == "101", "单选应仅选中 101");
+
+            // Ctrl 加选 103
+            vm.HandleTreeNodeClick(leaves[2], ctrlPressed: true, shiftPressed: false, userInitiated: false);
+            AssertTrue(vm.SelectedPipeNodes.Count == 2 && leaves[0].IsMultiSelected && leaves[2].IsMultiSelected && !leaves[1].IsMultiSelected,
+                "Ctrl 加选后应同时选中 101 与 103");
+
+            // Shift 从 101 到 103 范围全选
+            vm.HandleTreeNodeClick(leaves[0], ctrlPressed: false, shiftPressed: false, userInitiated: false);
+            vm.HandleTreeNodeClick(leaves[2], ctrlPressed: false, shiftPressed: true, userInitiated: false);
+            AssertTrue(vm.SelectedPipeNodes.Count == 3 && leaves.All(l => l.IsMultiSelected),
+                "Shift 范围选应选中全部 3 条管线");
+        }
+
+        private static void TestMultiSelectBatchEditAndEnumSuggestions()
+        {
+            var vm = new PipeAttributeWindowViewModel();
+            vm.LoadSnapshot(CreateThreePipeTestSnapshot());
+
+            var leaves = vm.TreeNodes[1].Children;
+            // 多选 101 (WIDTH=400, TYPE=HDPE) 和 102 (WIDTH=600, TYPE=HDPE)
+            vm.HandleTreeNodeClick(leaves[0], ctrlPressed: false, shiftPressed: false, userInitiated: false);
+            vm.HandleTreeNodeClick(leaves[1], ctrlPressed: true, shiftPressed: false, userInitiated: false);
+
+            var widthRow = vm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "WIDTH", StringComparison.OrdinalIgnoreCase));
+            var typeRow = vm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "TYPE", StringComparison.OrdinalIgnoreCase));
+            var ghztRow = vm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "GHZT", StringComparison.OrdinalIgnoreCase));
+
+            AssertTrue(widthRow.IsMultipleValues && widthRow.DisplayValue == PipeAttrFieldRowVm.MultipleValuesPlaceholder,
+                "不同管径多选时应显示 <多种>");
+            AssertTrue(!typeRow.IsMultipleValues && typeRow.DisplayValue == "HDPE",
+                "相同管材多选时应直接显示公共值 HDPE");
+            AssertTrue(ghztRow.HasEnumSuggestions && ghztRow.EnumSuggestions.Contains("规划新建"),
+                "GHZT 应提供标准枚举下拉候选");
+
+            // 批量赋值 WIDTH=500 -> 101 与 102 同步更新为 500，且标记为手工修改
+            widthRow.EditValue = "500";
+            AssertTrue(leaves[0].Record.GetField("WIDTH").Value == "500" && leaves[1].Record.GetField("WIDTH").Value == "500",
+                "批量赋值后 101 与 102 的 WIDTH 均应更新为 500");
+            AssertTrue(leaves[0].Record.GetField("WIDTH").IsManuallyEdited && leaves[1].Record.GetField("WIDTH").IsManuallyEdited,
+                "批量赋值后应标记 IsManuallyEdited=true");
+            AssertTrue(leaves[2].Record.GetField("WIDTH").Value == "800",
+                "未选中的 103 不应被批量修改影响");
+        }
+
+        private static void TestDualModeCopyFormatting()
+        {
+            var vm = new PipeAttributeWindowViewModel();
+            vm.LoadSnapshot(CreateThreePipeTestSnapshot());
+
+            var widthRow = vm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "WIDTH", StringComparison.OrdinalIgnoreCase));
+            var typeRow = vm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "TYPE", StringComparison.OrdinalIgnoreCase));
+
+            string valsText = PipeAttributeCopyHelper.FormatValues(new[] { widthRow, typeRow });
+            AssertTrue(valsText == $"400{Environment.NewLine}HDPE", $"仅复制属性值格式异常: '{valsText}'");
+
+            string rowsText = PipeAttributeCopyHelper.FormatRows(new[] { widthRow, typeRow });
+            AssertTrue(rowsText == $"管径 (WIDTH)\t400{Environment.NewLine}管材 (TYPE)\tHDPE",
+                $"复制整行格式异常: '{rowsText}'");
         }
 
         private static string ResolveDataFilePath(string fileName)

@@ -54,7 +54,34 @@ namespace process_pipeline.Forms
 
         private void TreeView_SelectedItemChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
         {
+            if (_vm.IsHandlingMultiSelectClick)
+                return;
+
             _vm.OnTreeSelectionChanged(e.NewValue as PipeAttrTreeNodeVm, userInitiated: true);
+        }
+
+        private void TreeView_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            // 若点击在展开三角 ToggleButton 上则放行原生展开/收起逻辑
+            var checkDep = e.OriginalSource as DependencyObject;
+            while (checkDep != null && !(checkDep is TreeViewItem))
+            {
+                if (checkDep is System.Windows.Controls.Primitives.ToggleButton)
+                    return;
+                checkDep = VisualTreeHelper.GetParent(checkDep);
+            }
+
+            if (checkDep is TreeViewItem item && item.DataContext is PipeAttrTreeNodeVm node)
+            {
+                bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control;
+                bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
+                if (ctrl || shift || _vm.SelectedPipeNodes.Count > 1)
+                {
+                    item.Focus();
+                    _vm.HandleTreeNodeClick(node, ctrl, shift, userInitiated: true);
+                    e.Handled = true;
+                }
+            }
         }
 
         private void TreeView_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
@@ -65,10 +92,13 @@ namespace process_pipeline.Forms
                 dep = VisualTreeHelper.GetParent(dep);
             }
 
-            if (dep is TreeViewItem item)
+            if (dep is TreeViewItem item && item.DataContext is PipeAttrTreeNodeVm node)
             {
                 item.Focus();
-                item.IsSelected = true;
+                if (!node.IsMultiSelected)
+                {
+                    _vm.HandleTreeNodeClick(node, ctrlPressed: false, shiftPressed: false, userInitiated: false);
+                }
             }
         }
 
@@ -79,6 +109,76 @@ namespace process_pipeline.Forms
                 _vm.LocateSelectedPipe(forceZoom: true);
                 e.Handled = true;
             }
+        }
+
+        private void DataGrid_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            var dep = e.OriginalSource as DependencyObject;
+            while (dep != null && !(dep is DataGridRow))
+            {
+                dep = VisualTreeHelper.GetParent(dep);
+            }
+
+            if (dep is DataGridRow row && !row.IsSelected)
+            {
+                dgAttributes.SelectedItems.Clear();
+                row.IsSelected = true;
+                row.Focus();
+            }
+        }
+
+        private void DataGrid_BeginningEdit(object sender, DataGridBeginningEditEventArgs e)
+        {
+            if (e.Column != null && e.Column.IsReadOnly)
+            {
+                e.Cancel = true;
+            }
+        }
+
+        private void InlineEditor_Loaded(object sender, RoutedEventArgs e)
+        {
+            if (sender is TextBox tb && tb.Visibility == Visibility.Visible)
+            {
+                tb.Focus();
+                tb.SelectAll();
+            }
+            else if (sender is ComboBox cb && cb.Visibility == Visibility.Visible)
+            {
+                cb.Focus();
+            }
+        }
+
+        private List<PipeAttrFieldRowVm> GetSelectedAttributeRows()
+        {
+            var selected = new List<PipeAttrFieldRowVm>();
+            if (dgAttributes?.SelectedItems != null)
+            {
+                foreach (object obj in dgAttributes.SelectedItems)
+                {
+                    if (obj is PipeAttrFieldRowVm row)
+                        selected.Add(row);
+                }
+            }
+            return selected.OrderBy(r => r.OrderIndex).ToList();
+        }
+
+        private void CtxCopyValues_Click(object sender, RoutedEventArgs e)
+        {
+            string text = PipeAttributeCopyHelper.FormatValues(GetSelectedAttributeRows());
+            PipeAttributeCopyHelper.TryCopyToClipboard(text);
+        }
+
+        private void CtxCopyRows_Click(object sender, RoutedEventArgs e)
+        {
+            string text = PipeAttributeCopyHelper.FormatRows(GetSelectedAttributeRows());
+            PipeAttributeCopyHelper.TryCopyToClipboard(text);
+        }
+
+        private void DataGrid_ExecuteCopy(object sender, ExecutedRoutedEventArgs e)
+        {
+            string text = PipeAttributeCopyHelper.FormatRows(GetSelectedAttributeRows());
+            PipeAttributeCopyHelper.TryCopyToClipboard(text);
+            e.Handled = true;
         }
 
         private void OnRequestBringNodeIntoView(PipeAttrTreeNodeVm targetNode)
@@ -135,15 +235,27 @@ namespace process_pipeline.Forms
         private string _selectedLayerFilter = AllLayersOption;
         private string _searchKeyword = string.Empty;
         private PipeAttrTreeNodeVm _selectedTreeNode;
+        private PipeAttrTreeNodeVm _selectionAnchorNode;
+        private readonly List<PipeAttrTreeNodeVm> _selectedPipeNodes = new List<PipeAttrTreeNodeVm>();
         private bool _autoZoomOnSelect = true;
         private bool _isSyncingTreeToCad;
         private bool _isSyncingCadToTree;
+        private bool _isHandlingMultiSelectClick;
         private string _pipeListHeaderText = "管线列表 (0)";
         private string _statusSummaryText = "暂未加载管线数据";
         private string _emptyDetailHintText = "请点击左侧管线编号查看属性";
         private Visibility _emptyDetailHintVisibility = Visibility.Visible;
 
         public event Action<PipeAttrTreeNodeVm> RequestBringNodeIntoView;
+
+        /// <summary>
+        /// 当用户在右侧属性表提交字段修改后触发（供里程碑 12.4 策略 A 接入已有 ws 块即时写回）。
+        /// </summary>
+        public event Action<IReadOnlyList<PipeAttributeRecord>, string, string> FieldValueCommitted;
+
+        public bool IsHandlingMultiSelectClick => _isHandlingMultiSelectClick;
+
+        public IReadOnlyList<PipeAttrTreeNodeVm> SelectedPipeNodes => _selectedPipeNodes;
 
         /// <summary>
         /// 测试可注入定位钩子（为 null 时调用真实 AutoCAD 定位与瞬态高亮）。
@@ -313,45 +425,254 @@ namespace process_pipeline.Forms
 
         public void OnTreeSelectionChanged(PipeAttrTreeNodeVm node, bool userInitiated = false)
         {
-            SelectedTreeNode = node;
+            HandleTreeNodeClick(node, ctrlPressed: false, shiftPressed: false, userInitiated: userInitiated);
+        }
+
+        /// <summary>
+        /// 处理左侧树点击与 Ctrl/Shift 多选逻辑，并联动刷新右侧两列属性表（单选显示完整 19 项，多选显示公共值或 &lt;多种&gt;）。
+        /// </summary>
+        public void HandleTreeNodeClick(PipeAttrTreeNodeVm node, bool ctrlPressed, bool shiftPressed, bool userInitiated = true)
+        {
+            _isHandlingMultiSelectClick = true;
+            try
+            {
+                if (node == null)
+                {
+                    ClearAllTreeSelectionFlags();
+                    _selectedPipeNodes.Clear();
+                    SelectedTreeNode = null;
+                    _selectionAnchorNode = null;
+                    RebuildAttributeRowsForSelection();
+                    return;
+                }
+
+                if (node.IsGroupHeader)
+                {
+                    ClearAllTreeSelectionFlags();
+                    _selectedPipeNodes.Clear();
+                    node.IsSelected = true;
+                    SelectedTreeNode = node;
+                    _selectionAnchorNode = null;
+                    RebuildAttributeRowsForSelection();
+                    return;
+                }
+
+                if (ctrlPressed)
+                {
+                    if (_selectedPipeNodes.Contains(node))
+                    {
+                        _selectedPipeNodes.Remove(node);
+                        node.IsMultiSelected = false;
+                        node.IsSelected = false;
+                    }
+                    else
+                    {
+                        _selectedPipeNodes.Add(node);
+                        node.IsMultiSelected = true;
+                        node.IsSelected = true;
+                    }
+                    _selectionAnchorNode = node;
+                    SelectedTreeNode = _selectedPipeNodes.LastOrDefault();
+                }
+                else if (shiftPressed && _selectionAnchorNode != null && !_selectionAnchorNode.IsGroupHeader)
+                {
+                    var flatLeaves = GetAllVisibleLeafNodes();
+                    int idxA = flatLeaves.IndexOf(_selectionAnchorNode);
+                    int idxB = flatLeaves.IndexOf(node);
+                    ClearAllTreeSelectionFlags();
+                    _selectedPipeNodes.Clear();
+
+                    if (idxA >= 0 && idxB >= 0)
+                    {
+                        int start = Math.Min(idxA, idxB);
+                        int end = Math.Max(idxA, idxB);
+                        for (int i = start; i <= end; i++)
+                        {
+                            flatLeaves[i].IsMultiSelected = true;
+                            _selectedPipeNodes.Add(flatLeaves[i]);
+                        }
+                        node.IsSelected = true;
+                        SelectedTreeNode = node;
+                    }
+                    else
+                    {
+                        node.IsMultiSelected = true;
+                        node.IsSelected = true;
+                        _selectedPipeNodes.Add(node);
+                        _selectionAnchorNode = node;
+                        SelectedTreeNode = node;
+                    }
+                }
+                else
+                {
+                    ClearAllTreeSelectionFlags();
+                    _selectedPipeNodes.Clear();
+                    node.IsMultiSelected = true;
+                    node.IsSelected = true;
+                    _selectedPipeNodes.Add(node);
+                    _selectionAnchorNode = node;
+                    SelectedTreeNode = node;
+                }
+
+                RebuildAttributeRowsForSelection();
+
+                // 单选具体管线编号时自动定位高亮；多选时不强制跳转缩放
+                if (userInitiated && !_isSyncingCadToTree && _selectedPipeNodes.Count == 1 && _selectedPipeNodes[0].Record != null)
+                {
+                    LocateRecordInCad(_selectedPipeNodes[0].Record, zoomToExtents: _autoZoomOnSelect);
+                }
+            }
+            finally
+            {
+                _isHandlingMultiSelectClick = false;
+            }
+        }
+
+        private List<PipeAttrTreeNodeVm> GetAllVisibleLeafNodes()
+        {
+            var list = new List<PipeAttrTreeNodeVm>();
+            foreach (var group in TreeNodes)
+            {
+                foreach (var child in group.Children)
+                {
+                    list.Add(child);
+                }
+            }
+            return list;
+        }
+
+        public void RebuildAttributeRowsForSelection()
+        {
             OnPropertyChanged(nameof(HasSinglePipeSelection));
             OnPropertyChanged(nameof(HasSinglePipeSelectionVisibility));
             (LocateSelectedPipeCommand as RelayCommand)?.RaiseCanExecuteChanged();
             CurrentAttributeRows.Clear();
 
-            if (node == null)
+            if (_selectedPipeNodes.Count == 0)
             {
-                EmptyDetailHintText = "请点击左侧管线编号查看属性";
+                if (_selectedTreeNode == null)
+                {
+                    EmptyDetailHintText = "请点击左侧管线编号查看属性";
+                }
+                else if (_selectedTreeNode.IsGroupHeader)
+                {
+                    EmptyDetailHintText = _selectedTreeNode.Children.Count == 0
+                        ? $"【{_selectedTreeNode.Title}】当前无管线记录"
+                        : $"【{_selectedTreeNode.Title}】共 {_selectedTreeNode.Children.Count} 条管线\n请展开并点击具体管线编号查看全部 19 项属性";
+                }
                 EmptyDetailHintVisibility = Visibility.Visible;
                 return;
             }
 
-            if (node.IsGroupHeader)
+            if (_selectedPipeNodes.Count == 1)
             {
-                EmptyDetailHintText = node.Children.Count == 0
-                    ? $"【{node.Title}】当前无管线记录"
-                    : $"【{node.Title}】共 {node.Children.Count} 条管线\n请展开并点击具体管线编号查看全部 19 项属性";
-                EmptyDetailHintVisibility = Visibility.Visible;
+                var rec = _selectedPipeNodes[0].Record;
+                if (rec?.Fields == null || rec.Fields.Count == 0)
+                {
+                    EmptyDetailHintText = $"管线 [{rec?.PipeHandle}] 暂无可展示字段";
+                    EmptyDetailHintVisibility = Visibility.Visible;
+                    return;
+                }
+
+                foreach (var field in rec.Fields.OrderBy(f => f.OrderIndex))
+                {
+                    CurrentAttributeRows.Add(PipeAttrFieldRowVm.ForSingle(field, ApplyFieldEdit));
+                }
+                EmptyDetailHintVisibility = Visibility.Collapsed;
+                UpdateStatusSummaryText();
                 return;
             }
 
-            if (node.Record?.Fields == null || node.Record.Fields.Count == 0)
+            // 多选模式：按 ws 原序合并展示各字段公共值或 <多种>，支持一次性批量赋值
+            var selectedRecords = _selectedPipeNodes
+                .Where(n => n.Record != null)
+                .Select(n => n.Record)
+                .ToList();
+
+            var schemas = _snapshot?.FieldSchemas ?? PipeAttributeSchemaReader.CreateDefaultSchemas();
+            foreach (var schema in schemas.OrderBy(s => s.OrderIndex))
             {
-                EmptyDetailHintText = $"管线 [{node.Record?.PipeHandle}] 暂无可展示字段";
-                EmptyDetailHintVisibility = Visibility.Visible;
+                var entries = selectedRecords
+                    .Select(r => r.GetField(schema.Tag))
+                    .Where(e => e != null)
+                    .ToList();
+                if (entries.Count == 0)
+                    continue;
+
+                CurrentAttributeRows.Add(PipeAttrFieldRowVm.ForMulti(schema, entries, ApplyFieldEdit));
+            }
+
+            EmptyDetailHintVisibility = CurrentAttributeRows.Count > 0 ? Visibility.Collapsed : Visibility.Visible;
+            UpdateStatusSummaryText();
+        }
+
+        /// <summary>
+        /// 将右侧属性表单元格修改同步写入当前选中的单条或多条管线记录（支持批量赋值）。
+        /// </summary>
+        public void ApplyFieldEdit(string tag, string newValue)
+        {
+            if (string.IsNullOrWhiteSpace(tag) || _selectedPipeNodes.Count == 0)
                 return;
+
+            string trimmedVal = (newValue ?? string.Empty).Trim();
+            if (string.Equals(trimmedVal, PipeAttrFieldRowVm.MultipleValuesPlaceholder, StringComparison.Ordinal))
+                return;
+
+            var affectedRecords = new List<PipeAttributeRecord>();
+            foreach (var node in _selectedPipeNodes)
+            {
+                var rec = node.Record;
+                var field = rec?.GetField(tag);
+                if (field == null)
+                    continue;
+
+                if (string.Equals(field.Value ?? string.Empty, trimmedVal, StringComparison.Ordinal))
+                    continue;
+
+                field.Value = trimmedVal;
+                field.IsManuallyEdited = true;
+                field.SourceSummary = string.IsNullOrEmpty(trimmedVal)
+                    ? "人工清空该字段"
+                    : $"人工编辑为 \"{trimmedVal}\"";
+
+                if (field.IsRequired && string.IsNullOrWhiteSpace(trimmedVal))
+                {
+                    field.State = PipeAttributeFieldState.MissingOrConflict;
+                }
+                else
+                {
+                    field.State = PipeAttributeFieldState.AutoMatched;
+                }
+
+                affectedRecords.Add(rec);
             }
 
-            foreach (var field in node.Record.Fields.OrderBy(f => f.OrderIndex))
+            if (affectedRecords.Count > 0)
             {
-                CurrentAttributeRows.Add(new PipeAttrFieldRowVm(field));
+                RebuildAttributeRowsForSelection();
+                FieldValueCommitted?.Invoke(affectedRecords, tag, trimmedVal);
             }
-            EmptyDetailHintVisibility = Visibility.Collapsed;
+        }
 
-            // 用户在左侧树点击具体管线编号时，立即高亮并按开关决定是否自动缩放跳转至管线空间范围
-            if (userInitiated && !_isSyncingCadToTree)
+        private void UpdateStatusSummaryText()
+        {
+            var allRecords = _snapshot?.Records ?? new List<PipeAttributeRecord>();
+            int pendingCheck = TreeNodes.Count > 0 ? TreeNodes[0].Children.Count : 0;
+            int pendingUpdate = TreeNodes.Count > 1 ? TreeNodes[1].Children.Count : 0;
+            int updated = TreeNodes.Count > 2 ? TreeNodes[2].Children.Count : 0;
+            int shown = pendingCheck + pendingUpdate + updated;
+
+            if (_selectedPipeNodes.Count > 1)
             {
-                LocateRecordInCad(node.Record, zoomToExtents: _autoZoomOnSelect);
+                StatusSummaryText = $"已多选 {_selectedPipeNodes.Count} 条管线（可批量修改或右键更新块）";
+            }
+            else if (shown == 0)
+            {
+                StatusSummaryText = allRecords.Count == 0 ? "当前图纸未检测到目标管线" : $"筛选结果 0 / 共 {allRecords.Count} 条";
+            }
+            else
+            {
+                StatusSummaryText = $"共{shown}条：待核查{pendingCheck} · 待更新{pendingUpdate} · 已更新{updated}";
             }
         }
 
@@ -469,15 +790,76 @@ namespace process_pipeline.Forms
             if (idSet.Count == 0)
                 return false;
 
-            PipeAttributeRecord matchedRecord = _snapshot.Records.FirstOrDefault(r =>
+            var matchedRecords = _snapshot.Records.Where(r =>
                 r != null &&
                 ((!r.PipeId.IsNull && idSet.Contains(r.PipeId)) ||
-                 (!r.BlockId.IsNull && idSet.Contains(r.BlockId))));
+                 (!r.BlockId.IsNull && idSet.Contains(r.BlockId)))).ToList();
 
-            if (matchedRecord == null)
+            if (matchedRecords.Count == 0)
                 return false;
 
-            return SelectPipeByHandle(matchedRecord.PipeHandle, fromCadSelection: true);
+            if (matchedRecords.Count == 1)
+            {
+                return SelectPipeByHandle(matchedRecords[0].PipeHandle, fromCadSelection: true);
+            }
+
+            // 图面框选多条管线：同步多选左侧树并展示 <多种> 公共属性表
+            var matchedHandles = new HashSet<string>(matchedRecords.Select(r => r.PipeHandle), StringComparer.OrdinalIgnoreCase);
+            var matchedNodes = GetAllVisibleLeafNodes()
+                .Where(n => n.Record != null && matchedHandles.Contains(n.Record.PipeHandle))
+                .ToList();
+
+            if (matchedNodes.Count < matchedRecords.Count)
+            {
+                _selectedLayerFilter = AllLayersOption;
+                _searchKeyword = string.Empty;
+                OnPropertyChanged(nameof(SelectedLayerFilter));
+                OnPropertyChanged(nameof(SearchKeyword));
+                OnPropertyChanged(nameof(SearchPlaceholderVisibility));
+                OnPropertyChanged(nameof(ClearSearchVisibility));
+                RebuildFilteredTree();
+
+                matchedNodes = GetAllVisibleLeafNodes()
+                    .Where(n => n.Record != null && matchedHandles.Contains(n.Record.PipeHandle))
+                    .ToList();
+            }
+
+            if (matchedNodes.Count == 0)
+                return false;
+
+            _isSyncingCadToTree = true;
+            _isHandlingMultiSelectClick = true;
+            try
+            {
+                ClearAllTreeSelectionFlags();
+                _selectedPipeNodes.Clear();
+
+                foreach (var leaf in matchedNodes)
+                {
+                    foreach (var group in TreeNodes)
+                    {
+                        if (group.Children.Contains(leaf))
+                        {
+                            group.IsExpanded = true;
+                            break;
+                        }
+                    }
+                    leaf.IsMultiSelected = true;
+                    _selectedPipeNodes.Add(leaf);
+                }
+
+                matchedNodes[0].IsSelected = true;
+                _selectionAnchorNode = matchedNodes[0];
+                SelectedTreeNode = matchedNodes[0];
+                RebuildAttributeRowsForSelection();
+                RequestBringNodeIntoView?.Invoke(matchedNodes[0]);
+                return true;
+            }
+            finally
+            {
+                _isHandlingMultiSelectClick = false;
+                _isSyncingCadToTree = false;
+            }
         }
 
         /// <summary>
@@ -557,9 +939,11 @@ namespace process_pipeline.Forms
             foreach (var group in TreeNodes)
             {
                 group.IsSelected = false;
+                group.IsMultiSelected = false;
                 foreach (var child in group.Children)
                 {
                     child.IsSelected = false;
+                    child.IsMultiSelected = false;
                 }
             }
         }
@@ -720,6 +1104,7 @@ namespace process_pipeline.Forms
     {
         private bool _isExpanded;
         private bool _isSelected;
+        private bool _isMultiSelected;
         private string _countText = string.Empty;
 
         public bool IsGroupHeader { get; private set; }
@@ -765,6 +1150,19 @@ namespace process_pipeline.Forms
                 if (_isSelected != value)
                 {
                     _isSelected = value;
+                    OnPropertyChanged();
+                }
+            }
+        }
+
+        public bool IsMultiSelected
+        {
+            get => _isMultiSelected;
+            set
+            {
+                if (_isMultiSelected != value)
+                {
+                    _isMultiSelected = value;
                     OnPropertyChanged();
                 }
             }
@@ -833,26 +1231,62 @@ namespace process_pipeline.Forms
     }
 
     /// <summary>
-    /// 右侧两列属性表行视图模型（属性名 | 属性值 + 四色来源视觉样式）。
+    /// 右侧两列属性表行视图模型（支持单条与多选 &lt;多种&gt; 批量编辑 + 规范枚举下拉 + 四色视觉样式）。
     /// </summary>
-    public sealed class PipeAttrFieldRowVm
+    public sealed class PipeAttrFieldRowVm : INotifyPropertyChanged
     {
-        public PipeAttributeFieldEntry Entry { get; }
-        public string Tag => Entry.Tag;
-        public string DisplayName => Entry.DisplayName;
-        public string RawValue => Entry.Value ?? string.Empty;
-        public PipeAttributeFieldState State => Entry.State;
+        public const string MultipleValuesPlaceholder = "<多种>";
 
-        public string DisplayValue =>
-            string.IsNullOrEmpty(RawValue) && State == PipeAttributeFieldState.MissingOrConflict
-                ? "[待填写]"
-                : RawValue;
+        private readonly Action<string, string> _commitCallback;
+        private string _editValue;
+
+        public PipeAttributeFieldEntry Entry { get; private set; }
+        public string Tag { get; private set; }
+        public string DisplayName { get; private set; }
+        public int OrderIndex { get; private set; }
+        public string RawValue { get; private set; }
+        public bool IsMultipleValues { get; private set; }
+        public PipeAttributeFieldState State { get; private set; }
+        public string SourceSummary { get; private set; }
+        public IReadOnlyList<string> EnumSuggestions { get; private set; }
+
+        public bool HasEnumSuggestions => EnumSuggestions != null && EnumSuggestions.Count > 0;
+        public Visibility ComboEditorVisibility => HasEnumSuggestions ? Visibility.Visible : Visibility.Collapsed;
+        public Visibility TextEditorVisibility => HasEnumSuggestions ? Visibility.Collapsed : Visibility.Visible;
+
+        public string DisplayValue
+        {
+            get
+            {
+                if (IsMultipleValues)
+                    return MultipleValuesPlaceholder;
+                if (string.IsNullOrEmpty(RawValue) && State == PipeAttributeFieldState.MissingOrConflict)
+                    return "[待填写]";
+                return RawValue;
+            }
+        }
+
+        public string EditValue
+        {
+            get => _editValue;
+            set
+            {
+                string next = value ?? string.Empty;
+                if (string.Equals(_editValue, next, StringComparison.Ordinal))
+                    return;
+
+                _editValue = next;
+                OnPropertyChanged();
+                _commitCallback?.Invoke(Tag, next);
+            }
+        }
 
         public Brush AccentBrush => PipeAttributeVisualPalette.GetAccentBrush(State);
         public Brush CellBackgroundBrush => PipeAttributeVisualPalette.GetCellBackgroundBrush(State);
         public Brush ValueForegroundBrush => PipeAttributeVisualPalette.GetValueForegroundBrush(State);
+
         public FontStyle ValueFontStyle =>
-            string.IsNullOrEmpty(RawValue) && State == PipeAttributeFieldState.MissingOrConflict
+            IsMultipleValues || (string.IsNullOrEmpty(RawValue) && State == PipeAttributeFieldState.MissingOrConflict)
                 ? FontStyles.Italic
                 : FontStyles.Normal;
 
@@ -861,15 +1295,123 @@ namespace process_pipeline.Forms
             get
             {
                 string stateLabel = PipeAttributeVisualPalette.GetStateDisplayName(State);
-                string valueText = string.IsNullOrEmpty(RawValue) ? "(空)" : RawValue;
-                string summary = !string.IsNullOrWhiteSpace(Entry.SourceSummary) ? Entry.SourceSummary : "无额外说明";
+                string valueText = IsMultipleValues ? MultipleValuesPlaceholder : (string.IsNullOrEmpty(RawValue) ? "(空)" : RawValue);
+                string summary = !string.IsNullOrWhiteSpace(SourceSummary) ? SourceSummary : "无额外说明";
                 return $"{DisplayName} · {stateLabel}\n当前值：{valueText}\n【来源说明】{summary}";
             }
         }
 
-        public PipeAttrFieldRowVm(PipeAttributeFieldEntry entry)
+        public static PipeAttrFieldRowVm ForSingle(PipeAttributeFieldEntry entry, Action<string, string> commitCallback)
         {
-            Entry = entry ?? throw new ArgumentNullException(nameof(entry));
+            if (entry == null) throw new ArgumentNullException(nameof(entry));
+            string raw = entry.Value ?? string.Empty;
+            return new PipeAttrFieldRowVm(commitCallback)
+            {
+                Entry = entry,
+                Tag = entry.Tag,
+                DisplayName = entry.DisplayName,
+                OrderIndex = entry.OrderIndex,
+                RawValue = raw,
+                _editValue = raw,
+                IsMultipleValues = false,
+                State = entry.State,
+                SourceSummary = entry.SourceSummary,
+                EnumSuggestions = PipeAttributeSchemaReader.GetFieldSuggestions(entry.Tag)
+            };
+        }
+
+        public static PipeAttrFieldRowVm ForMulti(
+            PipeAttributeFieldSchema schema,
+            IReadOnlyList<PipeAttributeFieldEntry> entries,
+            Action<string, string> commitCallback)
+        {
+            var distinctVals = entries
+                .Select(e => e.Value ?? string.Empty)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            bool isMultiple = distinctVals.Count > 1;
+            string commonVal = isMultiple ? string.Empty : (distinctVals.FirstOrDefault() ?? string.Empty);
+
+            // 聚合最高优先级状态：缺项 > 默认待补 > 自动匹配 > 继承
+            PipeAttributeFieldState aggState = PipeAttributeFieldState.Inherited;
+            foreach (var e in entries)
+            {
+                if ((int)e.State > (int)aggState)
+                    aggState = e.State;
+            }
+
+            string summary = isMultiple
+                ? $"已选中 {entries.Count} 条管线，该字段存在 {distinctVals.Count} 个不同值；直接输入新值可一次性批量赋值"
+                : $"已选中 {entries.Count} 条管线，该字段当前值一致；修改后将同步批量赋值";
+
+            return new PipeAttrFieldRowVm(commitCallback)
+            {
+                Entry = entries[0],
+                Tag = schema.Tag,
+                DisplayName = schema.DisplayLabel,
+                OrderIndex = schema.OrderIndex,
+                RawValue = commonVal,
+                _editValue = isMultiple ? MultipleValuesPlaceholder : commonVal,
+                IsMultipleValues = isMultiple,
+                State = aggState,
+                SourceSummary = summary,
+                EnumSuggestions = PipeAttributeSchemaReader.GetFieldSuggestions(schema.Tag)
+            };
+        }
+
+        private PipeAttrFieldRowVm(Action<string, string> commitCallback)
+        {
+            _commitCallback = commitCallback;
+        }
+
+        public event PropertyChangedEventHandler PropertyChanged;
+
+        private void OnPropertyChanged([CallerMemberName] string propertyName = null)
+        {
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+        }
+    }
+
+    /// <summary>
+    /// 右侧属性表双模式复制工具（支持仅复制属性值与制表符分隔整行复制）。
+    /// </summary>
+    public static class PipeAttributeCopyHelper
+    {
+        public static string FormatValues(IEnumerable<PipeAttrFieldRowVm> rows)
+        {
+            if (rows == null)
+                return string.Empty;
+
+            return string.Join(Environment.NewLine, rows.Where(r => r != null).Select(r =>
+                r.IsMultipleValues ? PipeAttrFieldRowVm.MultipleValuesPlaceholder : (r.RawValue ?? string.Empty)));
+        }
+
+        public static string FormatRows(IEnumerable<PipeAttrFieldRowVm> rows)
+        {
+            if (rows == null)
+                return string.Empty;
+
+            return string.Join(Environment.NewLine, rows.Where(r => r != null).Select(r =>
+            {
+                string val = r.IsMultipleValues ? PipeAttrFieldRowVm.MultipleValuesPlaceholder : (r.RawValue ?? string.Empty);
+                return $"{r.DisplayName}\t{val}";
+            }));
+        }
+
+        public static void TryCopyToClipboard(string text)
+        {
+            if (text == null)
+                return;
+
+            try
+            {
+                Clipboard.SetText(text);
+            }
+            catch
+            {
+                // 剪贴板被其他进程短暂占用时静默忽略，防止 UI 崩溃
+            }
         }
     }
 

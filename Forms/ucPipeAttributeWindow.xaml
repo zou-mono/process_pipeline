@@ -125,6 +125,11 @@
                         <Setter TargetName="HeaderBorder" Property="BorderBrush" Value="{DynamicResource Brush.TreeView.Item.SelectedBorder}"/>
                         <Setter Property="Foreground" Value="{DynamicResource Brush.DataGrid.SelectedText.Foreground}"/>
                       </Trigger>
+                      <DataTrigger Binding="{Binding IsMultiSelected}" Value="True">
+                        <Setter TargetName="HeaderBorder" Property="Background" Value="{DynamicResource Brush.TreeView.Item.SelectedBackground}"/>
+                        <Setter TargetName="HeaderBorder" Property="BorderBrush" Value="{DynamicResource Brush.TreeView.Item.SelectedBorder}"/>
+                        <Setter Property="Foreground" Value="{DynamicResource Brush.DataGrid.SelectedText.Foreground}"/>
+                      </DataTrigger>
                     </ControlTemplate.Triggers>
                   </ControlTemplate>
                 </Setter.Value>
@@ -153,7 +158,8 @@
         <Setter Property="CanUserDeleteRows" Value="False"/>
         <Setter Property="CanUserReorderColumns" Value="False"/>
         <Setter Property="CanUserSortColumns" Value="False"/>
-        <Setter Property="IsReadOnly" Value="True"/>
+        <Setter Property="IsReadOnly" Value="False"/>
+        <Setter Property="ClipboardCopyMode" Value="None"/>
         <Setter Property="HeadersVisibility" Value="Column"/>
         <Setter Property="SelectionMode" Value="Extended"/>
         <Setter Property="SelectionUnit" Value="FullRow"/>
@@ -394,6 +400,7 @@
                     Grid.Row="1"
                     ItemsSource="{Binding TreeNodes}"
                     SelectedItemChanged="TreeView_SelectedItemChanged"
+                    PreviewMouseLeftButtonDown="TreeView_PreviewMouseLeftButtonDown"
                     PreviewMouseRightButtonDown="TreeView_PreviewMouseRightButtonDown"
                     MouseDoubleClick="TreeView_MouseDoubleClick"
                     Style="{StaticResource AttrTreeViewStyle}">
@@ -473,9 +480,31 @@
                     Style="{StaticResource AttrDataGridStyle}"
                     ColumnHeaderStyle="{StaticResource AttrColumnHeaderStyle}"
                     RowStyle="{StaticResource AttrDataGridRowStyle}"
-                    CellStyle="{StaticResource AttrDataGridCellStyle}">
+                    CellStyle="{StaticResource AttrDataGridCellStyle}"
+                    PreviewMouseRightButtonDown="DataGrid_PreviewMouseRightButtonDown"
+                    BeginningEdit="DataGrid_BeginningEdit">
+            <DataGrid.CommandBindings>
+              <CommandBinding Command="Copy" Executed="DataGrid_ExecuteCopy"/>
+            </DataGrid.CommandBindings>
+            <DataGrid.ContextMenu>
+              <ContextMenu Style="{StaticResource CadContextMenuStyle}">
+                <ContextMenu.Resources>
+                  <ResourceDictionary>
+                    <ResourceDictionary.MergedDictionaries>
+                      <ResourceDictionary Source="/process_pipeline;component/Themes/App.xaml"/>
+                    </ResourceDictionary.MergedDictionaries>
+                  </ResourceDictionary>
+                </ContextMenu.Resources>
+                <MenuItem Header="复制属性值" Click="CtxCopyValues_Click"/>
+                <MenuItem Header="复制行（属性名与属性值）" Click="CtxCopyRows_Click" InputGestureText="Ctrl+C">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.CopyClipboard}" Width="16" Height="16" Focusable="False"/>
+                  </MenuItem.Icon>
+                </MenuItem>
+              </ContextMenu>
+            </DataGrid.ContextMenu>
             <DataGrid.Columns>
-              <DataGridTemplateColumn Header="属性名" Width="126" MinWidth="88">
+              <DataGridTemplateColumn Header="属性名" Width="126" MinWidth="88" IsReadOnly="True">
                 <DataGridTemplateColumn.CellTemplate>
                   <DataTemplate>
                     <TextBlock Text="{Binding DisplayName}"
@@ -485,7 +514,7 @@
                   </DataTemplate>
                 </DataGridTemplateColumn.CellTemplate>
               </DataGridTemplateColumn>
-              <DataGridTemplateColumn Header="属性值" Width="*" MinWidth="80">
+              <DataGridTemplateColumn Header="属性值" Width="*" MinWidth="80" IsReadOnly="False">
                 <DataGridTemplateColumn.CellTemplate>
                   <DataTemplate>
                     <Border Background="{Binding CellBackgroundBrush}"
@@ -501,6 +530,31 @@
                     </Border>
                   </DataTemplate>
                 </DataGridTemplateColumn.CellTemplate>
+                <DataGridTemplateColumn.CellEditingTemplate>
+                  <DataTemplate>
+                    <Grid Height="22">
+                      <TextBox Text="{Binding EditValue, Mode=TwoWay, UpdateSourceTrigger=LostFocus}"
+                               Visibility="{Binding TextEditorVisibility}"
+                               FontSize="12"
+                               Padding="4,0,4,0"
+                               BorderThickness="1"
+                               BorderBrush="{DynamicResource Brush.TextBox.FocusBorder}"
+                               Background="{DynamicResource Brush.TextBox.Background}"
+                               Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}"
+                               CaretBrush="{DynamicResource Brush.DataGrid.Text.Foreground}"
+                               VerticalContentAlignment="Center"
+                               Loaded="InlineEditor_Loaded"/>
+                      <ComboBox Text="{Binding EditValue, Mode=TwoWay, UpdateSourceTrigger=LostFocus}"
+                                ItemsSource="{Binding EnumSuggestions}"
+                                Visibility="{Binding ComboEditorVisibility}"
+                                IsEditable="True"
+                                FontSize="12"
+                                Height="22"
+                                VerticalContentAlignment="Center"
+                                Loaded="InlineEditor_Loaded"/>
+                    </Grid>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellEditingTemplate>
               </DataGridTemplateColumn>
             </DataGrid.Columns>
           </DataGrid>
