@@ -285,14 +285,16 @@ namespace process_pipeline.Core.Maintenance
                 ObjectId sourceBlockDefId = GetBlockDefinitionId(templateSourceDb, blockName);
                 if (!sourceBlockDefId.IsNull && sourceBlockDefId.IsValid)
                 {
-                    var idsToClone = new ObjectIdCollection { sourceBlockDefId };
-                    var idMapping = new IdMapping();
-                    targetWorkDb.WblockCloneObjects(
-                        idsToClone,
-                        targetWorkDb.BlockTableId,
-                        idMapping,
-                        DuplicateRecordCloning.Ignore,
-                        deferTranslation: false);
+                    using (var idsToClone = new ObjectIdCollection { sourceBlockDefId })
+                    using (var idMapping = new IdMapping())
+                    {
+                        targetWorkDb.WblockCloneObjects(
+                            idsToClone,
+                            targetWorkDb.BlockTableId,
+                            idMapping,
+                            DuplicateRecordCloning.Ignore,
+                            deferTranslation: false);
+                    }
                 }
             }
 
@@ -466,8 +468,10 @@ namespace process_pipeline.Core.Maintenance
                     createdGroupId = groupDict.SetAt(groupName, grp);
                     trGrp.AddNewlyCreatedDBObject(grp, true);
 
-                    var memberIds = new ObjectIdCollection { pipeId, blockRefId };
-                    grp.Append(memberIds);
+                    using (var memberIds = new ObjectIdCollection { pipeId, blockRefId })
+                    {
+                        grp.Append(memberIds);
+                    }
 
                     trGrp.Commit();
                 }

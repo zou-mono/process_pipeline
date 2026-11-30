@@ -364,9 +364,12 @@ namespace process_pipeline.Commands
             try
             {
                 PromptSelectionResult res = ed.SelectImplied();
-                if (res.Status == PromptStatus.OK && res.Value != null && res.Value.Count > 0)
+                using (SelectionSet ss = res.Value)
                 {
-                    return res.Value.GetObjectIds();
+                    if (res.Status == PromptStatus.OK && ss != null && ss.Count > 0)
+                    {
+                        return ss.GetObjectIds();
+                    }
                 }
             }
             catch

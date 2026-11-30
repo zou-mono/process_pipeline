@@ -625,11 +625,24 @@ namespace process_pipeline.Core.Maintenance
                             sideDb.ReadDwgFile(fullTargetPath, FileOpenMode.OpenForReadAndAllShare, true, "");
                             sideDb.CloseInput(true);
 
-                            HostApplicationServices.WorkingDatabase = sideDb;
-                            writeAction(sideDb);
+                            Database beforeSideWorking = HostApplicationServices.WorkingDatabase;
+                            try
+                            {
+                                HostApplicationServices.WorkingDatabase = sideDb;
+                                writeAction(sideDb);
 
-                            DwgVersion targetVersion = ResolveSafeSaveVersion(sideDb);
-                            sideDb.SaveAs(tempSavePath, targetVersion);
+                                DwgVersion targetVersion = ResolveSafeSaveVersion(sideDb);
+                                sideDb.SaveAs(tempSavePath, targetVersion);
+                            }
+                            finally
+                            {
+                                // 铁律：必须在 sideDb.Dispose() 之前先把 WorkingDatabase 切回有效主库
+                                Database safeRestore = beforeSideWorking ?? hostDb ?? prevHostWorking;
+                                if (safeRestore != null && !IsSameDatabase(safeRestore, sideDb))
+                                {
+                                    try { HostApplicationServices.WorkingDatabase = safeRestore; } catch { }
+                                }
+                            }
                         }
 
                         File.Copy(tempSavePath, fullTargetPath, overwrite: true);
@@ -871,22 +884,24 @@ namespace process_pipeline.Core.Maintenance
                 if (entry.Btr == null || entry.IsUnloaded)
                     continue;
 
-                ObjectIdCollection refIds = entry.Btr.GetBlockReferenceIds(directOnly: true, forceValidity: false);
-                if (refIds == null || refIds.Count == 0)
-                    continue;
-
-                foreach (ObjectId refId in refIds)
+                using (ObjectIdCollection refIds = entry.Btr.GetBlockReferenceIds(directOnly: true, forceValidity: false))
                 {
-                    if (refId.IsNull || refId.IsErased)
+                    if (refIds == null || refIds.Count == 0)
                         continue;
 
-                    if (tr.GetObject(refId, OpenMode.ForRead, false) is BlockReference br &&
-                        !br.IsErased &&
-                        br.OwnerId == modelSpaceId &&
-                        br.Visible)
+                    foreach (ObjectId refId in refIds)
                     {
-                        visibleBtrSet.Add(entry.BtrId);
-                        break;
+                        if (refId.IsNull || refId.IsErased)
+                            continue;
+
+                        if (tr.GetObject(refId, OpenMode.ForRead, false) is BlockReference br &&
+                            !br.IsErased &&
+                            br.OwnerId == modelSpaceId &&
+                            br.Visible)
+                        {
+                            visibleBtrSet.Add(entry.BtrId);
+                            break;
+                        }
                     }
                 }
             }

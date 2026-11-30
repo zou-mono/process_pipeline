@@ -66,12 +66,16 @@ namespace process_pipeline.Commands
 
                     DbgLog.Write(Ed, $"[Inside using] SELECTIONEFFECT={selEff}, PRESELECTIONEFFECT={preSelEff}");
 
-                    if (impliedRes.Status == PromptStatus.OK && impliedRes.Value.Count > 0)
+                    using (SelectionSet impliedSs = impliedRes.Value)
                     {
-                        targetIds = impliedRes.Value.GetObjectIds();
-                        Ed.WriteMessage($"\n检测到 {targetIds.Length} 个已选中对象，将直接反转...");
+                        if (impliedRes.Status == PromptStatus.OK && impliedSs != null && impliedSs.Count > 0)
+                        {
+                            targetIds = impliedSs.GetObjectIds();
+                            Ed.WriteMessage($"\n检测到 {targetIds.Length} 个已选中对象，将直接反转...");
+                        }
                     }
-                    else
+
+                    if (targetIds == null || targetIds.Length == 0)
                     {
                         // 没有预选，让用户选择
                         PromptSelectionOptions opts = new PromptSelectionOptions
@@ -83,13 +87,16 @@ namespace process_pipeline.Commands
                         };
 
                         PromptSelectionResult res = Ed.GetSelection(opts, GetReverseFilter());
-                        if (res.Status != PromptStatus.OK)
+                        using (SelectionSet pickedSs = res.Value)
                         {
-                            Ed.WriteMessage("\n*取消* 或未选中对象");
-                            return;
-                        }
+                            if (res.Status != PromptStatus.OK || pickedSs == null)
+                            {
+                                Ed.WriteMessage("\n*取消* 或未选中对象");
+                                return;
+                            }
 
-                        targetIds = res.Value.GetObjectIds();
+                            targetIds = pickedSs.GetObjectIds();
+                        }
                     }
                 }
 

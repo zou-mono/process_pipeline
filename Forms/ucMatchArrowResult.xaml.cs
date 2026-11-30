@@ -346,10 +346,13 @@ namespace process_pipeline.Forms
                     var psr = ed.SelectImplied();
 
                     var selectedIds = new HashSet<ObjectId>();
-                    if (psr.Status == PromptStatus.OK)
+                    using (SelectionSet ss = psr.Value)
                     {
-                        foreach (var id in psr.Value.GetObjectIds())
-                            selectedIds.Add(id);
+                        if (psr.Status == PromptStatus.OK && ss != null)
+                        {
+                            foreach (var id in ss.GetObjectIds())
+                                selectedIds.Add(id);
+                        }
                     }
 
                     _grid.SelectedItems.Clear();

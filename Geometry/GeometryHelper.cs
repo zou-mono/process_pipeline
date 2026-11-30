@@ -170,18 +170,43 @@ namespace process_pipeline.Geometry
 
         public static void ZoomToExtents(this Editor ed, Extents3d ext, double margin = 1.15)
         {
-            bool isValidExtents = !(ext.MinPoint == ext.MaxPoint);
+            if (ed == null) return;
 
-            if (!isValidExtents) return;
-            var view = ed.GetCurrentView();
-            view.CenterPoint = new Point2d(
-                (ext.MinPoint.X + ext.MaxPoint.X) / 2,
-                (ext.MinPoint.Y + ext.MaxPoint.Y) / 2);
-            view.Width = (ext.MaxPoint.X - ext.MinPoint.X) * margin;
-            view.Height = (ext.MaxPoint.Y - ext.MinPoint.Y) * margin;
-            if (view.Width < 1e-6) view.Width = 1;
-            if (view.Height < 1e-6) view.Height = 1;
-            ed.SetCurrentView(view);
+            double minX = ext.MinPoint.X;
+            double minY = ext.MinPoint.Y;
+            double maxX = ext.MaxPoint.X;
+            double maxY = ext.MaxPoint.Y;
+
+            // 严格拦截未初始化的空 Extents3d（默认 Min=+1e20, Max=-1e20）或非有限坐标，防止传入负视口宽度引发崩溃
+            if (double.IsNaN(minX) || double.IsInfinity(minX) ||
+                double.IsNaN(minY) || double.IsInfinity(minY) ||
+                double.IsNaN(maxX) || double.IsInfinity(maxX) ||
+                double.IsNaN(maxY) || double.IsInfinity(maxY) ||
+                maxX < minX || maxY < minY ||
+                ext.MinPoint == ext.MaxPoint)
+            {
+                return;
+            }
+
+            if (double.IsNaN(margin) || double.IsInfinity(margin) || margin <= 0.0)
+            {
+                margin = 1.15;
+            }
+
+            // ViewTableRecord 继承自未入库 DBObject（DisposableWrapper），必须在主线程 using 确定性释放
+            using (ViewTableRecord view = ed.GetCurrentView())
+            {
+                if (view == null) return;
+
+                view.CenterPoint = new Point2d(
+                    (minX + maxX) * 0.5,
+                    (minY + maxY) * 0.5);
+                double width = (maxX - minX) * margin;
+                double height = (maxY - minY) * margin;
+                view.Width = width < 1e-6 ? 1.0 : width;
+                view.Height = height < 1e-6 ? 1.0 : height;
+                ed.SetCurrentView(view);
+            }
         }
 
         public static Point3d RepresentativePoint(Entity entity)

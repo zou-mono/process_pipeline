@@ -6288,9 +6288,13 @@ namespace process_pipeline.Forms
                 try
                 {
                     var psr = activeDoc.Editor.SelectImplied();
-                    IEnumerable<ObjectId> selectedIds = (psr.Status == PromptStatus.OK && psr.Value != null)
-                        ? psr.Value.GetObjectIds()
-                        : Array.Empty<ObjectId>();
+                    IEnumerable<ObjectId> selectedIds;
+                    using (SelectionSet ss = psr.Value)
+                    {
+                        selectedIds = (psr.Status == PromptStatus.OK && ss != null)
+                            ? ss.GetObjectIds()
+                            : Array.Empty<ObjectId>();
+                    }
 
                     ApplyCadObjectIdSelection(selectedIds, activeDoc.Database, activeDoc.Editor);
                 }

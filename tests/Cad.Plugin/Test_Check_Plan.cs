@@ -1183,6 +1183,53 @@ namespace Cad.Plugin
                         AssertTrue(
                             unchangedBeforeOk && cacheAutoInvalidated && xrefAutoReloaded && noDuplicateReload,
                             $"[跨进程/跨标签页自动联动] unchanged={unchangedBeforeOk}, cacheInv={cacheAutoInvalidated}, xrefReload={xrefAutoReloaded}(cnt={reloadedList.Count}), noDup={noDuplicateReload}, warn={string.Join(";", xrefMgr11.LastWarnings)}");
+
+                        // 4) [BUG-11 步骤2回归] 校验空 Extents3d 缩放安全防护 & ExecuteWithUnloadedXref 异常退出时 WorkingDatabase 必须在 sideDb 释放前安全恢复
+                        bool zoomEmptySafe = false;
+                        string zoomErr = "";
+                        try
+                        {
+                            var activeEd = Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager.MdiActiveDocument?.Editor;
+                            if (activeEd != null)
+                            {
+                                process_pipeline.Geometry.GeometryHelper.ZoomToExtents(activeEd, new Extents3d());
+                                process_pipeline.Geometry.GeometryHelper.ZoomToExtents(activeEd, new Extents3d(
+                                    new Autodesk.AutoCAD.Geometry.Point3d(5, 5, 0),
+                                    new Autodesk.AutoCAD.Geometry.Point3d(5, 5, 0)));
+                            }
+                            zoomEmptySafe = true;
+                        }
+                        catch (System.Exception zex)
+                        {
+                            zoomErr = zex.GetType().Name + ":" + zex.Message;
+                            zoomEmptySafe = false;
+                        }
+
+                        Database dbBeforeSide = HostApplicationServices.WorkingDatabase;
+                        bool sideDbUsedInside = false;
+                        bool exceptionCaught = false;
+                        try
+                        {
+                            xrefMgr11.ExecuteWithUnloadedXref(syncHostDb, newPrev, sideDb =>
+                            {
+                                sideDbUsedInside = process_pipeline.Core.Maintenance.WorkbenchXrefManager.IsSameDatabase(
+                                    HostApplicationServices.WorkingDatabase, sideDb);
+                                throw new InvalidOperationException("模拟后台库写入异常以验证 WorkingDatabase 恢复顺序");
+                            });
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            exceptionCaught = true;
+                        }
+
+                        Database dbAfterSide = HostApplicationServices.WorkingDatabase;
+                        bool workingDbValidAfter = dbAfterSide != null &&
+                                                   !dbAfterSide.IsDisposed &&
+                                                   process_pipeline.Core.Maintenance.WorkbenchXrefManager.IsSameDatabase(dbAfterSide, dbBeforeSide);
+
+                        AssertTrue(
+                            zoomEmptySafe && sideDbUsedInside && exceptionCaught && workingDbValidAfter,
+                            $"[BUG-11 步骤2回归] zoomEmptySafe={zoomEmptySafe}({zoomErr}), sideDbUsed={sideDbUsedInside}, exCaught={exceptionCaught}, workingDbRestored={workingDbValidAfter}");
                     }
                 }
                 finally

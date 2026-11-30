@@ -756,12 +756,14 @@ namespace process_pipeline.Core
                                 ObjectId grpId = groupDict.SetAt(groupName, newGrp);
                                 trGroup.AddNewlyCreatedDBObject(newGrp, true);
 
-                                var memberIds = new ObjectIdCollection
+                                using (var memberIds = new ObjectIdCollection
                                 {
                                     rec.PipeId,
                                     rec.AttachmentId
-                                };
-                                newGrp.Append(memberIds);
+                                })
+                                {
+                                    newGrp.Append(memberIds);
+                                }
 
                                 rec.CreatedGroupId = grpId;
                                 rec.CreatedGroupName = groupName;
@@ -903,17 +905,19 @@ namespace process_pipeline.Core
                                 origGrp.Clear();
                                 if (mod.OriginalMemberIds != null && mod.OriginalMemberIds.Length > 0)
                                 {
-                                    var memberCol = new ObjectIdCollection();
-                                    foreach (ObjectId memberId in mod.OriginalMemberIds)
+                                    using (var memberCol = new ObjectIdCollection())
                                     {
-                                        if (!memberId.IsNull && memberId.IsValid && !memberId.IsErased)
+                                        foreach (ObjectId memberId in mod.OriginalMemberIds)
                                         {
-                                            memberCol.Add(memberId);
+                                            if (!memberId.IsNull && memberId.IsValid && !memberId.IsErased)
+                                            {
+                                                memberCol.Add(memberId);
+                                            }
                                         }
-                                    }
-                                    if (memberCol.Count > 0)
-                                    {
-                                        origGrp.Append(memberCol);
+                                        if (memberCol.Count > 0)
+                                        {
+                                            origGrp.Append(memberCol);
+                                        }
                                     }
                                 }
                             }
