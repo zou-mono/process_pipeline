@@ -274,6 +274,8 @@ namespace process_pipeline.Forms
         public ICommand ToggleAutoZoomCommand { get; }
         public ICommand CadSelectionChangedCommand { get; }
         public ICommand UpsertSelectedBlocksCommand { get; }
+        public ICommand ResetSelectedBlockColorsCommand { get; }
+        public ICommand ResetAllBlockColorsCommand { get; }
         public ICommand UndoCommand { get; }
         public ICommand RedoCommand { get; }
 
@@ -285,6 +287,8 @@ namespace process_pipeline.Forms
             ToggleAutoZoomCommand = new RelayCommand(_ => AutoZoomOnSelect = !AutoZoomOnSelect);
             CadSelectionChangedCommand = new RelayCommand(_ => OnCadImpliedSelectionChanged());
             UpsertSelectedBlocksCommand = new RelayCommand(_ => ExecuteUpsertSelectedBlocks(), _ => GetTargetRecordsForUpsert().Count > 0);
+            ResetSelectedBlockColorsCommand = new RelayCommand(_ => ExecuteResetSelectedBlockColors(), _ => GetSelectedBoundBlockIds().Count > 0);
+            ResetAllBlockColorsCommand = new RelayCommand(_ => ExecuteResetAllBlockColors(), _ => GetAllBoundBlockIds().Count > 0);
             UndoCommand = new RelayCommand(_ => ExecuteUndo(), _ => CanExecuteUndo());
             RedoCommand = new RelayCommand(_ => ExecuteRedo(), _ => CanExecuteRedo());
             RebuildEmptyPlaceholderTree();
@@ -313,6 +317,23 @@ namespace process_pipeline.Forms
 
         public Visibility UpsertBlocksMenuVisibility =>
             GetTargetRecordsForUpsert().Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        public Visibility ResetSelectedColorsMenuVisibility =>
+            GetSelectedBoundBlockIds().Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        public Visibility ResetAllColorsMenuVisibility =>
+            GetAllBoundBlockIds().Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        public string ResetSelectedColorsMenuHeader
+        {
+            get
+            {
+                int count = GetSelectedBoundBlockIds().Count;
+                return count <= 1
+                    ? "恢复标准随层色 (ByLayer)"
+                    : $"批量恢复标准随层色 ({count} 个块)";
+            }
+        }
 
         public string UpsertBlocksMenuHeader
         {
@@ -592,8 +613,13 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(HasSinglePipeSelectionVisibility));
             OnPropertyChanged(nameof(UpsertBlocksMenuVisibility));
             OnPropertyChanged(nameof(UpsertBlocksMenuHeader));
+            OnPropertyChanged(nameof(ResetSelectedColorsMenuVisibility));
+            OnPropertyChanged(nameof(ResetSelectedColorsMenuHeader));
+            OnPropertyChanged(nameof(ResetAllColorsMenuVisibility));
             (LocateSelectedPipeCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (UpsertSelectedBlocksCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (ResetSelectedBlockColorsCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (ResetAllBlockColorsCommand as RelayCommand)?.RaiseCanExecuteChanged();
             CurrentAttributeRows.Clear();
 
             if (_selectedPipeNodes.Count == 0)
@@ -783,6 +809,58 @@ namespace process_pipeline.Forms
             catch (Exception ex)
             {
                 StatusSummaryText = $"生成/更新 ws 块失败：{ex.Message}";
+                return false;
+            }
+        }
+
+        private List<ObjectId> GetSelectedBoundBlockIds()
+        {
+            return GetTargetRecordsForUpsert()
+                .Where(r => r.HasBoundBlock && !r.BlockId.IsNull && !r.BlockId.IsErased)
+                .Select(r => r.BlockId)
+                .Distinct()
+                .ToList();
+        }
+
+        private List<ObjectId> GetAllBoundBlockIds()
+        {
+            if (_snapshot?.Records == null)
+                return new List<ObjectId>();
+
+            return _snapshot.Records
+                .Where(r => r != null && r.HasBoundBlock && !r.BlockId.IsNull && !r.BlockId.IsErased)
+                .Select(r => r.BlockId)
+                .Distinct()
+                .ToList();
+        }
+
+        public bool ExecuteResetSelectedBlockColors()
+        {
+            return ExecuteResetBlockColorsInternal(GetSelectedBoundBlockIds(), "恢复选中 ws 属性块为标准随层色 (ByLayer)");
+        }
+
+        public bool ExecuteResetAllBlockColors()
+        {
+            return ExecuteResetBlockColorsInternal(GetAllBoundBlockIds(), "恢复全图全部 ws 属性块为标准随层色 (ByLayer)");
+        }
+
+        private bool ExecuteResetBlockColorsInternal(List<ObjectId> blockIds, string description)
+        {
+            Database targetDb = _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            if (targetDb == null || targetDb.IsDisposed || blockIds == null || blockIds.Count == 0)
+                return false;
+
+            try
+            {
+                var session = DocumentSessionManager.GetOrCreateSession(targetDb);
+                var op = new ResetAttributeBlockColorsOperation(targetDb, blockIds, description);
+                session.UndoRedoManager.ExecuteOperation(op);
+                StatusSummaryText = $"已将 {blockIds.Count} 个 ws 属性块恢复为标准随层色 (ByLayer)（支持 Ctrl+Z 撤销）";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                StatusSummaryText = $"恢复标准随层色失败：{ex.Message}";
                 return false;
             }
         }

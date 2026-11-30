@@ -62,6 +62,7 @@ namespace Cad.Plugin
             RunCase("12.4-02 策略 A 已有 ws 块改值即时同步写回图纸及 Undo/Redo 校验", TestStrategyAImmediateSyncOnBoundBlock);
             RunCase("12.5-01 CAD 图纸 ws 块双层四色 ACI 着色（块级聚合+19字段级）及 ByBlock 适配校验", TestDualLayerFourColorCadBlockColoring);
             RunCase("12.5-02 扩展数据 PIPE_ATTR_STATE 持久化与关图重开四色状态还原校验", TestXDataStatePersistenceAcrossSaveReopen);
+            RunCase("12.6-01 交付前一键恢复 ws 块标准随层色（ByLayer）及 Undo/Redo 恢复高亮色校验", TestResetBlockColorsToByLayerAndUndoRedo);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -762,6 +763,69 @@ namespace Cad.Plugin
             finally
             {
                 try { if (File.Exists(tempDwgPath)) File.Delete(tempDwgPath); } catch { }
+            }
+        }
+
+        private static void TestResetBlockColorsToByLayerAndUndoRedo()
+        {
+            string planDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                workDb.CloseInput(true);
+
+                var vm = new PipeAttributeWindowViewModel();
+                vm.LoadFromDatabase(workDb, null, prevDwgPath);
+
+                // 为首条管线强制生成带 4 色高亮的 ws 块
+                var node = vm.TreeNodes[0].Children[0];
+                var rec = node.Record;
+                vm.HandleTreeNodeClick(node, ctrlPressed: false, shiftPressed: false, userInitiated: false);
+                AssertTrue(vm.ExecuteUpsertSelectedBlocks(), "前置建块应成功");
+                ObjectId blkId = rec.BlockId;
+
+                short blockAciBefore;
+                using (var tr = workDb.TransactionManager.StartOpenCloseTransaction())
+                {
+                    var br = (BlockReference)tr.GetObject(blkId, OpenMode.ForRead);
+                    blockAciBefore = (short)br.ColorIndex;
+                    AssertTrue(!br.Color.IsByLayer, $"还原前 ws 块应处于作业状态高亮色，当前为 {br.Color}");
+                }
+
+                // 一键恢复全图全部 ws 块为标准随层色 (ByLayer)
+                AssertTrue(vm.ExecuteResetAllBlockColors(), "一键恢复标准随层色应成功执行");
+                using (var tr = workDb.TransactionManager.StartOpenCloseTransaction())
+                {
+                    var br = (BlockReference)tr.GetObject(blkId, OpenMode.ForRead);
+                    AssertTrue(br.Color.IsByLayer, $"还原后 BlockReference 应为 ByLayer，实际 {br.Color}");
+                    foreach (ObjectId attId in br.AttributeCollection)
+                    {
+                        if (tr.GetObject(attId, OpenMode.ForRead) is AttributeReference att)
+                        {
+                            AssertTrue(att.Color.IsByLayer, $"还原后属性 [{att.Tag}] 应为 ByLayer，实际 {att.Color}");
+                        }
+                    }
+                }
+
+                // Undo 应精准恢复原来的作业高亮色
+                var session = process_pipeline.Core.DocumentSessionManager.GetOrCreateSession(workDb);
+                session.UndoRedoManager.Undo();
+                using (var tr = workDb.TransactionManager.StartOpenCloseTransaction())
+                {
+                    var br = (BlockReference)tr.GetObject(blkId, OpenMode.ForRead);
+                    AssertTrue(!br.Color.IsByLayer && br.ColorIndex == blockAciBefore,
+                        $"Undo 后应恢复原状态色 ACI {blockAciBefore}，实际 {br.Color}");
+                }
+
+                // Redo 应再次还原为 ByLayer
+                session.UndoRedoManager.Redo();
+                using (var tr = workDb.TransactionManager.StartOpenCloseTransaction())
+                {
+                    var br = (BlockReference)tr.GetObject(blkId, OpenMode.ForRead);
+                    AssertTrue(br.Color.IsByLayer, "Redo 后应再次恢复为 ByLayer");
+                }
             }
         }
 

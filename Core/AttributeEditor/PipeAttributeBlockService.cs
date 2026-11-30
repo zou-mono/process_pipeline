@@ -683,6 +683,195 @@ namespace process_pipeline.Core.AttributeEditor
                 tr.Commit();
             }
         }
+
+        /// <summary>
+        /// 将指定 ws 属性块及其内部全部 AttributeReference 的颜色统一还原为 ByLayer（随层），并返回还原前快照供 Undo 恢复。
+        /// </summary>
+        public static List<BlockColorResetReceipt> ResetBlockColorsToByLayer(Database targetDb, IEnumerable<ObjectId> blockIds)
+        {
+            var receipts = new List<BlockColorResetReceipt>();
+            if (targetDb == null || targetDb.IsDisposed || blockIds == null)
+                return receipts;
+
+            var validIds = blockIds
+                .Where(id => !id.IsNull && id.IsValid && !id.IsErased && WorkbenchXrefManager.IsSameDatabase(id.Database, targetDb))
+                .Distinct()
+                .ToList();
+            if (validIds.Count == 0)
+                return receipts;
+
+            Database prevWorking = HostApplicationServices.WorkingDatabase;
+            try
+            {
+                using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(targetDb))
+                {
+                    HostApplicationServices.WorkingDatabase = targetDb;
+                    Color byLayer = Color.FromColorIndex(ColorMethod.ByLayer, 256);
+
+                    using (Transaction tr = targetDb.TransactionManager.StartTransaction())
+                    {
+                        foreach (ObjectId blockId in validIds)
+                        {
+                            if (tr.GetObject(blockId, OpenMode.ForWrite, false) is BlockReference br && !br.IsErased)
+                            {
+                                var rec = new BlockColorResetReceipt
+                                {
+                                    BlockId = blockId,
+                                    BlockColorBefore = br.Color
+                                };
+
+                                br.Color = byLayer;
+                                foreach (ObjectId attId in br.AttributeCollection)
+                                {
+                                    if (attId.IsNull || attId.IsErased)
+                                        continue;
+
+                                    if (tr.GetObject(attId, OpenMode.ForWrite, false) is AttributeReference attRef && !attRef.IsErased)
+                                    {
+                                        string tag = attRef.Tag?.Trim() ?? string.Empty;
+                                        if (!string.IsNullOrEmpty(tag))
+                                        {
+                                            rec.AttributeColorsBefore[tag] = attRef.Color;
+                                        }
+                                        attRef.Color = byLayer;
+                                    }
+                                }
+
+                                receipts.Add(rec);
+                            }
+                        }
+
+                        tr.Commit();
+                    }
+                }
+            }
+            finally
+            {
+                if (prevWorking != null)
+                {
+                    HostApplicationServices.WorkingDatabase = prevWorking;
+                }
+            }
+
+            return receipts;
+        }
+
+        /// <summary>
+        /// 按颜色还原回执精确恢复各 ws 属性块及 19 个属性文字原本的作业高亮色（供 Undo 调用）。
+        /// </summary>
+        public static void RestoreBlockColorsFromReceipts(Database targetDb, IEnumerable<BlockColorResetReceipt> receipts)
+        {
+            if (targetDb == null || targetDb.IsDisposed || receipts == null)
+                return;
+
+            var list = receipts.Where(r => r != null && !r.BlockId.IsNull && r.BlockId.IsValid && !r.BlockId.IsErased).ToList();
+            if (list.Count == 0)
+                return;
+
+            Database prevWorking = HostApplicationServices.WorkingDatabase;
+            try
+            {
+                using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(targetDb))
+                {
+                    HostApplicationServices.WorkingDatabase = targetDb;
+
+                    using (Transaction tr = targetDb.TransactionManager.StartTransaction())
+                    {
+                        foreach (var rec in list)
+                        {
+                            if (tr.GetObject(rec.BlockId, OpenMode.ForWrite, false) is BlockReference br && !br.IsErased)
+                            {
+                                if (rec.BlockColorBefore != null)
+                                {
+                                    br.Color = rec.BlockColorBefore;
+                                }
+
+                                foreach (ObjectId attId in br.AttributeCollection)
+                                {
+                                    if (attId.IsNull || attId.IsErased)
+                                        continue;
+
+                                    if (tr.GetObject(attId, OpenMode.ForWrite, false) is AttributeReference attRef && !attRef.IsErased)
+                                    {
+                                        string tag = attRef.Tag?.Trim() ?? string.Empty;
+                                        if (!string.IsNullOrEmpty(tag) &&
+                                            rec.AttributeColorsBefore.TryGetValue(tag, out Color oldColor) &&
+                                            oldColor != null)
+                                        {
+                                            attRef.Color = oldColor;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        tr.Commit();
+                    }
+                }
+            }
+            finally
+            {
+                if (prevWorking != null)
+                {
+                    HostApplicationServices.WorkingDatabase = prevWorking;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 单个 ws 属性块颜色还原为 ByLayer 的事务回执（Stage 12 里程碑 12.6）。
+    /// </summary>
+    public sealed class BlockColorResetReceipt
+    {
+        public ObjectId BlockId { get; set; } = ObjectId.Null;
+        public Color BlockColorBefore { get; set; }
+        public Dictionary<string, Color> AttributeColorsBefore { get; set; } =
+            new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 一键恢复 ws 属性块为标准随层色（ByLayer）的可逆操作（接入 HybridUndoRedoManager 支持 Ctrl+Z / Ctrl+Y）。
+    /// </summary>
+    public sealed class ResetAttributeBlockColorsOperation : IUserOperation
+    {
+        private readonly Database _db;
+        private readonly List<ObjectId> _blockIds;
+        private readonly Action _afterChangedCallback;
+        private List<BlockColorResetReceipt> _receipts = new List<BlockColorResetReceipt>();
+
+        public string Description { get; }
+        public bool TouchesCadDatabase => true;
+        public ObjectId TargetObjectId => _blockIds.FirstOrDefault();
+
+        public ResetAttributeBlockColorsOperation(
+            Database db,
+            IEnumerable<ObjectId> blockIds,
+            string description = null,
+            Action afterChangedCallback = null)
+        {
+            _db = db ?? throw new ArgumentNullException(nameof(db));
+            _blockIds = (blockIds ?? Enumerable.Empty<ObjectId>())
+                .Where(id => !id.IsNull && id.IsValid && !id.IsErased)
+                .Distinct()
+                .ToList();
+            _afterChangedCallback = afterChangedCallback;
+            Description = !string.IsNullOrWhiteSpace(description)
+                ? description
+                : $"恢复 {_blockIds.Count} 个 ws 属性块为标准随层色 (ByLayer)";
+        }
+
+        public void Execute()
+        {
+            _receipts = PipeAttributeBlockService.ResetBlockColorsToByLayer(_db, _blockIds);
+            _afterChangedCallback?.Invoke();
+        }
+
+        public void Undo()
+        {
+            PipeAttributeBlockService.RestoreBlockColorsFromReceipts(_db, _receipts);
+            _afterChangedCallback?.Invoke();
+        }
     }
 
     /// <summary>

@@ -421,6 +421,9 @@
                 <MenuItem Header="{Binding UpsertBlocksMenuHeader}"
                           Command="{Binding UpsertSelectedBlocksCommand}"
                           Visibility="{Binding UpsertBlocksMenuVisibility}"/>
+                <MenuItem Header="{Binding ResetSelectedColorsMenuHeader}"
+                          Command="{Binding ResetSelectedBlockColorsCommand}"
+                          Visibility="{Binding ResetSelectedColorsMenuVisibility}"/>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}"
                            Visibility="{Binding UpsertBlocksMenuVisibility}"/>
                 <MenuItem Header="定位至管线范围"
@@ -442,6 +445,9 @@
                   </MenuItem.Icon>
                 </MenuItem>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}"/>
+                <MenuItem Header="恢复全图全部 ws 块为标准随层色 (ByLayer)"
+                          Command="{Binding ResetAllBlockColorsCommand}"
+                          Visibility="{Binding ResetAllColorsMenuVisibility}"/>
                 <MenuItem Header="刷新属性台账" Command="{Binding RefreshCommand}">
                   <MenuItem.Icon>
                     <ContentControl Template="{StaticResource IconTemplate.Refresh}" Width="16" Height="16" Focusable="False"/>
