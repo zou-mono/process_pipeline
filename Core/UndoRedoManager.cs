@@ -2,6 +2,7 @@ using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.Colors;
 using Autodesk.AutoCAD.DatabaseServices;
 using process_pipeline.Core.Config;
+using process_pipeline.Core.Maintenance;
 using process_pipeline.Core.PreCheck;
 using process_pipeline.Geometry;
 using process_pipeline.Models;
@@ -399,16 +400,16 @@ namespace process_pipeline.Core
             if (targetDb == null)
                 return reversed;
 
-            bool needDocLock = activeDoc != null && activeDoc.Database == targetDb;
-            DocumentLock docLock = needDocLock ? activeDoc.LockDocument() : null;
+            bool isActiveDoc = activeDoc != null && !activeDoc.IsDisposed && WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, targetDb);
+            DocumentLock docLock = WorkbenchXrefManager.AcquireDocumentLockIfNeeded(targetDb);
 
             try
             {
-                if (needDocLock)
+                if (isActiveDoc)
                 {
                     try
                     {
-                        process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphics();
+                        process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphics(activeDoc);
                         activeDoc.Editor?.SetImpliedSelection(Array.Empty<ObjectId>());
                     }
                     catch
@@ -457,7 +458,7 @@ namespace process_pipeline.Core
                     }
                 }
 
-                if (reversed.Count > 0 && needDocLock)
+                if (reversed.Count > 0 && isActiveDoc)
                 {
                     try { targetDb.TransactionManager?.QueueForGraphicsFlush(); } catch { }
                     try { activeDoc.TransactionManager?.FlushGraphics(); } catch { }
@@ -605,12 +606,12 @@ namespace process_pipeline.Core
                 activeDoc = null;
             }
 
-            bool needDocLock = activeDoc != null && activeDoc.Database == db;
-            DocumentLock docLock = needDocLock ? activeDoc.LockDocument() : null;
+            bool isActiveDoc = activeDoc != null && !activeDoc.IsDisposed && WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, db);
+            DocumentLock docLock = WorkbenchXrefManager.AcquireDocumentLockIfNeeded(db);
 
             try
             {
-                if (needDocLock)
+                if (isActiveDoc)
                 {
                     try
                     {
@@ -849,12 +850,12 @@ namespace process_pipeline.Core
                 activeDoc = null;
             }
 
-            bool needDocLock = activeDoc != null && activeDoc.Database == db;
-            DocumentLock docLock = needDocLock ? activeDoc.LockDocument() : null;
+            bool isActiveDoc = activeDoc != null && !activeDoc.IsDisposed && WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, db);
+            DocumentLock docLock = WorkbenchXrefManager.AcquireDocumentLockIfNeeded(db);
 
             try
             {
-                if (needDocLock)
+                if (isActiveDoc)
                 {
                     try
                     {
@@ -1108,7 +1109,7 @@ namespace process_pipeline.Core
                 throw new InvalidOperationException("无法解析目标 CAD 数据库，文字标注关联失败");
 
             Document doc = FindMatchingOpenDocument(db);
-            DocumentLock docLock = doc != null ? doc.LockDocument() : null;
+            DocumentLock docLock = WorkbenchXrefManager.AcquireDocumentLockIfNeeded(db);
             Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
             var afterList = new List<(ObjectId PipeId, CheckIssueItem Snapshot)>(_records.Count);
 
@@ -1223,7 +1224,7 @@ namespace process_pipeline.Core
                 return;
 
             Document doc = FindMatchingOpenDocument(db);
-            DocumentLock docLock = doc != null ? doc.LockDocument() : null;
+            DocumentLock docLock = WorkbenchXrefManager.AcquireDocumentLockIfNeeded(db);
             Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
             var beforeList = new List<(ObjectId PipeId, CheckIssueItem Snapshot)>(_records.Count);
 
@@ -1408,7 +1409,7 @@ namespace process_pipeline.Core
                 return;
 
             Document matchingDoc = FindMatchingOpenDocument(db);
-            DocumentLock docLock = matchingDoc?.LockDocument();
+            DocumentLock docLock = WorkbenchXrefManager.AcquireDocumentLockIfNeeded(db);
             Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
 
             try
@@ -1487,7 +1488,7 @@ namespace process_pipeline.Core
                 return;
 
             Document matchingDoc = FindMatchingOpenDocument(db);
-            DocumentLock docLock = matchingDoc?.LockDocument();
+            DocumentLock docLock = WorkbenchXrefManager.AcquireDocumentLockIfNeeded(db);
             Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
 
             try
@@ -1692,7 +1693,7 @@ namespace process_pipeline.Core
                 return;
 
             Document matchingDoc = FindMatchingOpenDocument(db);
-            DocumentLock docLock = matchingDoc?.LockDocument();
+            DocumentLock docLock = WorkbenchXrefManager.AcquireDocumentLockIfNeeded(db);
             Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
 
             try
@@ -1762,7 +1763,7 @@ namespace process_pipeline.Core
                 return;
 
             Document matchingDoc = FindMatchingOpenDocument(db);
-            DocumentLock docLock = matchingDoc?.LockDocument();
+            DocumentLock docLock = WorkbenchXrefManager.AcquireDocumentLockIfNeeded(db);
             Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
 
             try

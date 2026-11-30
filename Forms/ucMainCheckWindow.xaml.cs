@@ -361,9 +361,13 @@ namespace process_pipeline.Forms
                         dgIssues.ContextMenu.DataContext = _vm;
                     }
 
+                    AcadDb.Database expectedDb = _vm.ActiveDatabase;
                     Dispatcher.BeginInvoke(new Action(() =>
                     {
-                        _vm?.ZoomToSelectedRow(isZoomTo: false);
+                        if (_vm == null) return;
+                        if (expectedDb != null && !WorkbenchXrefManager.IsSameDatabase(_vm.ActiveDatabase, expectedDb))
+                            return;
+                        _vm.ZoomToSelectedRow(isZoomTo: false);
                     }), System.Windows.Threading.DispatcherPriority.Background);
                 }
             }
@@ -702,6 +706,9 @@ namespace process_pipeline.Forms
         public IReadOnlyDictionary<ObjectId, CheckIssueItem> CurrentIssues => _currentIssues;
 
         private AcadDb.Database _activeDatabase;
+        private AcadDb.Database _pendingPostSwitchDb;
+        private bool _isPostSwitchIdleHooked;
+        internal AcadDb.Database ActiveDatabase => _activeDatabase;
 
         //private double _leftPanelToggleX;  // GridSplitter距离左侧的偏移值
 
@@ -975,10 +982,10 @@ namespace process_pipeline.Forms
             EnsureUndoRedoManagerSubscribed(_fallbackUndoRedoManager);
 
             OpenDataSourceSettingsCommand = new RelayCommand(_ => ExecuteOpenDataSourceSettings());
-            RunFullCheckCommand = new RelayCommand(_ => ExecuteRunFullCheck());
-            RunSingleCheckCommand = new RelayCommand(_ => ExecuteRunSingleCheck(), _ => SelectedSingleRule != null);
+            RunFullCheckCommand = new RelayCommand(_ => RunInCadCommandContext(() => ExecuteRunFullCheck()));
+            RunSingleCheckCommand = new RelayCommand(_ => RunInCadCommandContext(() => ExecuteRunSingleCheck()), _ => SelectedSingleRule != null);
             ToggleTreeCommand = new RelayCommand(_ => ToggleTree());
-            RefreshCommand = new RelayCommand(_ => RefreshByRule());
+            RefreshCommand = new RelayCommand(_ => RunInCadCommandContext(() => RefreshByRule()));
             ZoomToCommand = new RelayCommand(_ => ZoomToSelectedRow(isZoomTo: true));
             ExportCommand = new RelayCommand(_ => ExecuteExportReport());
             MarkPendingCommand = new RelayCommand(_ => ChangeSelectedRowStatus(IssueReviewStatus.Pending), _ => CanMarkStatus(IssueReviewStatus.Pending));
@@ -988,7 +995,7 @@ namespace process_pipeline.Forms
             ReverseSelectedPipeCommand = new RelayCommand(_ => ReverseSelectedPipe(), _ => CanReverseSelectedPipe());
             BindSelectedGroupCommand = new RelayCommand(_ => BindSelectedPipeGroups(), _ => CanBindSelectedGroup());
             LinkSingleDirectTextCommand = new RelayCommand(_ => ExecuteLinkSingleDirectText(), _ => GetSingleRowTextAnnotationCandidates().Count == 1);
-            PickTextAnnotationToLinkCommand = new RelayCommand(_ => ExecutePickTextAnnotationToLink(), _ => GetLinkablePlanningTextPipeRows().Count > 0);
+            PickTextAnnotationToLinkCommand = new RelayCommand(_ => RunInCadCommandContext(() => ExecutePickTextAnnotationToLink()), _ => GetLinkablePlanningTextPipeRows().Count > 0);
             MoveToRecommendedPlanLayerCommand = new RelayCommand(_ => ExecuteMoveToRecommendedPlanLayer(), _ => CanMoveToRecommendedPlanLayer());
             EraseSelectedPlanEntitiesCommand = new RelayCommand(_ => ExecuteEraseSelectedPlanEntities(), _ => CanEraseSelectedPlanEntities());
             ExecuteSelectedMaintenanceCommand = new RelayCommand(_ => ExecuteSelectedMaintenanceCases(), _ => GetExecutableMaintenanceRows().Count > 0);
@@ -2356,14 +2363,226 @@ namespace process_pipeline.Forms
         }
 
         /// <summary>
-        /// 切换主核查窗口绑定的目标 CAD 数据库会话（供 MDI 文档切换及无头多文档测试调用）。
+        /// 遵循 AutoCAD 官方 .NET 开发规范：当从无模式面板（ApplicationContext）触发重型全量核查、
+        /// 刷新重算或交互式图面拾取操作时，通过 DocumentManager.ExecuteInCommandContextAsync 切入标准命令上下文执行；
+        /// 在自动化测试环境或已处于命令上下文中时直接同步执行。
+        /// </summary>
+        private static void RunInCadCommandContext(Action action)
+        {
+            if (action == null)
+                return;
+
+            if (ConfigManager.IsHeadlessOrSuppressedUi)
+            {
+                action();
+                return;
+            }
+
+            var dm = AcadApp.DocumentManager;
+            if (dm == null || !dm.IsApplicationContext)
+            {
+                action();
+                return;
+            }
+
+            var activeDoc = dm.MdiActiveDocument;
+            if (activeDoc == null || activeDoc.IsDisposed)
+                return;
+
+            dm.ExecuteInCommandContextAsync(_ =>
+            {
+                try
+                {
+                    action();
+                }
+                catch (Exception ex)
+                {
+                    NLog.LogManager.GetCurrentClassLogger().Error(ex, "ExecuteInCommandContextAsync 执行面板任务失败");
+                }
+                return Task.CompletedTask;
+            }, null);
+        }
+
+        private void SaveCurrentUiStateToSession(AcadDb.Database db)
+        {
+            if (db == null || db.IsDisposed)
+                return;
+
+            var session = DocumentSessionManager.TryGetSession(db);
+            if (session == null)
+                return;
+
+            session.HasSavedUiState = true;
+            session.LastShowSelectedOnly = _isShowSelectedOnly;
+
+            if (_selectedTreeNode != null)
+            {
+                session.LastSelectedTreeFilterKind = (int)_selectedTreeNode.FilterKind;
+                session.LastSelectedTreeRuleName = _selectedTreeNode.RuleNameFilter;
+                session.LastSelectedTreeStatus = _selectedTreeNode.StatusFilter;
+                session.LastSelectedTreeDataSource = _selectedTreeNode.DataSourceFilter;
+                session.LastSelectedTreeLayer = _selectedTreeNode.LayerFilter;
+            }
+            else
+            {
+                session.LastSelectedTreeFilterKind = null;
+                session.LastSelectedTreeRuleName = null;
+                session.LastSelectedTreeStatus = null;
+                session.LastSelectedTreeDataSource = null;
+                session.LastSelectedTreeLayer = null;
+            }
+
+            session.LastSelectedIssueIds.Clear();
+            var rowsToSave = _selectedRows.Count > 0
+                ? _selectedRows
+                : (_selectedRow != null ? new List<PipeRowVm> { _selectedRow } : new List<PipeRowVm>());
+            foreach (PipeRowVm row in rowsToSave)
+            {
+                string issueId = row?.SourceIssue?.IssueId;
+                if (!string.IsNullOrWhiteSpace(issueId) &&
+                    !session.LastSelectedIssueIds.Contains(issueId, StringComparer.OrdinalIgnoreCase))
+                {
+                    session.LastSelectedIssueIds.Add(issueId);
+                }
+            }
+
+            session.LastPrimarySelectedIssueId = _selectedRow?.SourceIssue?.IssueId;
+        }
+
+        private TreeNodeVm FindMatchingTreeNode(
+            IEnumerable<TreeNodeVm> nodes,
+            TreeFilterKind filterKind,
+            string ruleName,
+            IssueReviewStatus? status,
+            string dataSource,
+            string layer)
+        {
+            if (nodes == null) return null;
+
+            foreach (TreeNodeVm node in nodes)
+            {
+                if (node == null) continue;
+
+                bool match = node.FilterKind == filterKind &&
+                             string.Equals(node.RuleNameFilter ?? string.Empty, ruleName ?? string.Empty, StringComparison.OrdinalIgnoreCase) &&
+                             node.StatusFilter == status &&
+                             string.Equals(node.DataSourceFilter ?? string.Empty, dataSource ?? string.Empty, StringComparison.OrdinalIgnoreCase) &&
+                             string.Equals(node.LayerFilter ?? string.Empty, layer ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+                if (match)
+                    return node;
+
+                if (node.Children != null && node.Children.Count > 0)
+                {
+                    TreeNodeVm childMatch = FindMatchingTreeNode(node.Children, filterKind, ruleName, status, dataSource, layer);
+                    if (childMatch != null)
+                    {
+                        node.IsExpanded = true;
+                        return childMatch;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private void SchedulePostDocumentSwitchIdle(AcadDb.Database targetDb)
+        {
+            if (targetDb == null || targetDb.IsDisposed || ConfigManager.IsHeadlessOrSuppressedUi)
+                return;
+
+            _pendingPostSwitchDb = targetDb;
+            if (!_isPostSwitchIdleHooked)
+            {
+                _isPostSwitchIdleHooked = true;
+                try
+                {
+                    AcadApp.Idle += OnIdlePostDocumentSwitch;
+                }
+                catch
+                {
+                    _isPostSwitchIdleHooked = false;
+                }
+            }
+        }
+
+        private void OnIdlePostDocumentSwitch(object sender, EventArgs e)
+        {
+            if (_isPostSwitchIdleHooked)
+            {
+                _isPostSwitchIdleHooked = false;
+                try { AcadApp.Idle -= OnIdlePostDocumentSwitch; } catch { }
+            }
+
+            AcadDb.Database dbToSync = _pendingPostSwitchDb;
+            _pendingPostSwitchDb = null;
+
+            if (dbToSync == null || dbToSync.IsDisposed)
+                return;
+
+            try
+            {
+                var activeDoc = AcadApp.DocumentManager?.MdiActiveDocument;
+                if (activeDoc == null || activeDoc.IsDisposed || activeDoc.Database == null || activeDoc.Database.IsDisposed)
+                    return;
+
+                if (!WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, dbToSync) ||
+                    !WorkbenchXrefManager.IsSameDatabase(_activeDatabase, dbToSync))
+                    return;
+
+                if (!string.IsNullOrEmpty(activeDoc.CommandInProgress))
+                    return;
+
+                var session = DocumentSessionManager.TryGetSession(dbToSync);
+
+                List<string> autoReloadedXrefs = null;
+                try
+                {
+                    autoReloadedXrefs = new WorkbenchXrefManager().ReloadModifiedReferenceXrefsIfNeeded(dbToSync, session?.DatasetContext);
+                }
+                catch { }
+
+                if (autoReloadedXrefs != null && autoReloadedXrefs.Count > 0)
+                {
+                    RefreshDataSourceSummaryText(dbToSync);
+                    StatusText = $"检测到外部参照已更新并自动重载：{string.Join("、", autoReloadedXrefs)}";
+                }
+
+                // 方案 A：切回原文档且恢复了原选中行时，在 Idle 空闲阶段无感重绘瞬态高亮与铭牌（绝不缩放改变用户视口）
+                if (_selectedRows.Count > 0 || SelectedRow != null)
+                {
+                    ZoomToSelectedRow(isZoomTo: false);
+                }
+            }
+            catch (Exception ex)
+            {
+                NLog.LogManager.GetCurrentClassLogger().Error(ex, "OnIdlePostDocumentSwitch 切图空闲恢复失败");
+            }
+        }
+
+        /// <summary>
+        /// 切换主核查窗口绑定的目标 CAD 数据库会话（供 MDI 文档切换及自动化多文档测试调用）。
+        /// 遵循方案 A：切离前保存原文档面板选中树节点、选中行及筛选模式，切回时原样恢复并在 Application.Idle 空闲时无感重绘瞬态图形。
         /// </summary>
         public void SwitchActiveDatabase(AcadDb.Database targetDb)
         {
+            if (_activeDatabase != null &&
+                (targetDb == null || !WorkbenchXrefManager.IsSameDatabase(_activeDatabase, targetDb)))
+            {
+                SaveCurrentUiStateToSession(_activeDatabase);
+            }
+
             _selectedFilterSnapshot.Clear();
             _selectedRows.Clear();
             _selectedRow = null;
             ContextTargetRow = null;
+
+            if (_isShowSelectedOnly)
+            {
+                _isShowSelectedOnly = false;
+                OnPropertyChanged(nameof(IsShowSelectedOnly));
+                OnPropertyChanged(nameof(IsShowAllRows));
+            }
 
             if (targetDb == null)
                 return;
@@ -2391,17 +2610,76 @@ namespace process_pipeline.Forms
                 UpdateFromIssueItems(Array.Empty<CheckIssueItem>(), isIncremental: false);
             }
 
-            if (session?.ActiveRule != null)
+            bool restoredTreeNode = false;
+            if (session != null && session.HasSavedUiState)
+            {
+                if (session.LastSelectedTreeFilterKind.HasValue)
+                {
+                    TreeNodeVm matchedNode = FindMatchingTreeNode(
+                        TreeNodes,
+                        (TreeFilterKind)session.LastSelectedTreeFilterKind.Value,
+                        session.LastSelectedTreeRuleName,
+                        session.LastSelectedTreeStatus,
+                        session.LastSelectedTreeDataSource,
+                        session.LastSelectedTreeLayer);
+                    if (matchedNode != null)
+                    {
+                        SelectedTreeNode = matchedNode;
+                        restoredTreeNode = true;
+                    }
+                }
+
+                if (session.LastSelectedIssueIds.Count > 0)
+                {
+                    var restoredRows = new List<PipeRowVm>();
+                    foreach (string issueId in session.LastSelectedIssueIds)
+                    {
+                        if (!string.IsNullOrWhiteSpace(issueId) &&
+                            _issueIdToRowMap.TryGetValue(issueId, out PipeRowVm row) &&
+                            row != null)
+                        {
+                            restoredRows.Add(row);
+                        }
+                    }
+
+                    if (restoredRows.Count > 0)
+                    {
+                        SetSelectedRows(restoredRows, syncCadSelection: false);
+                        if (!string.IsNullOrWhiteSpace(session.LastPrimarySelectedIssueId) &&
+                            _issueIdToRowMap.TryGetValue(session.LastPrimarySelectedIssueId, out PipeRowVm primaryRow) &&
+                            primaryRow != null &&
+                            FilterRow(primaryRow))
+                        {
+                            SelectedRow = primaryRow;
+                        }
+                    }
+                }
+
+                if (session.LastShowSelectedOnly && _selectedRows.Count > 0)
+                {
+                    SetShowSelectedOnlyMode(true);
+                }
+            }
+
+            if (!restoredTreeNode && session?.ActiveRule != null)
             {
                 ActivateRuleInView(session.ActiveRule.RuleId);
             }
 
             List<string> autoReloadedXrefs = null;
-            try
+            if (ConfigManager.IsHeadlessOrSuppressedUi)
             {
-                autoReloadedXrefs = new WorkbenchXrefManager().ReloadModifiedReferenceXrefsIfNeeded(targetDb, session?.DatasetContext);
+                try
+                {
+                    autoReloadedXrefs = new WorkbenchXrefManager().ReloadModifiedReferenceXrefsIfNeeded(targetDb, session?.DatasetContext);
+                }
+                catch { }
             }
-            catch { }
+            else
+            {
+                // 真实 CAD 交互模式下，切图回调内仅做纯内存面板切换，将外部参照磁盘检查与瞬态重绘统一合并推迟至 Application.Idle
+                SchedulePostDocumentSwitchIdle(targetDb);
+            }
 
             RefreshDataSourceSummaryText(targetDb);
             NotifyUndoRedoStateChanged();
@@ -5479,6 +5757,16 @@ namespace process_pipeline.Forms
             return _isReferenceXrefVisible;
         }
 
+        private static bool IsEntityValidForDatabase(ObjectId id, AcadDb.Database targetDb)
+        {
+            return !id.IsNull &&
+                   id.IsValid &&
+                   !id.IsErased &&
+                   targetDb != null &&
+                   !targetDb.IsDisposed &&
+                   WorkbenchXrefManager.IsSameDatabase(id.Database, targetDb);
+        }
+
         /// <summary>
         /// 选中或缩放定位到当前选中行（单行或多行）对应的全部 CAD 实体，并按需绘制一对多瞬态辅助线（Commit 5.5 & Stage 2 Commit 2.3）。
         /// 当记录对应上版缺失管段（TargetObjectId == ObjectId.Null）但包含有效坐标时，支持直接按代表点坐标缩放 CAD 视口。
@@ -5490,12 +5778,23 @@ namespace process_pipeline.Forms
             var targetRows = GetActionTargetRows();
             if (targetRows.Count == 0) return;
 
-            var doc = AcadApp.DocumentManager.MdiActiveDocument;
-            if (doc == null) return;
+            var doc = AcadApp.DocumentManager?.MdiActiveDocument;
+            if (doc == null || doc.IsDisposed || doc.Database == null || doc.Database.IsDisposed)
+                return;
+
+            // 严防异步回调或切图临界期将旧文档的问题高亮/选集写入到当前新活动文档
+            if (_activeDatabase != null && !WorkbenchXrefManager.IsSameDatabase(doc.Database, _activeDatabase))
+                return;
+
+            // 真实交互模式下若当前命令行正在执行 CAD 命令（如 LINE/MOVE/ZOOM），禁止无模式面板抢占图面选集与视口
+            if (!ConfigManager.IsHeadlessOrSuppressedUi && !string.IsNullOrEmpty(doc.CommandInProgress))
+                return;
+
+            AcadDb.Database activeDb = doc.Database;
 
             var primaryPipeIds = targetRows
                 .Select(r => r.TargetObjectId)
-                .Where(id => !id.IsNull && id.IsValid && !id.IsErased)
+                .Where(id => IsEntityValidForDatabase(id, activeDb))
                 .Distinct()
                 .ToArray();
 
@@ -5511,7 +5810,7 @@ namespace process_pipeline.Forms
                         ids.AddRange(r.SourceIssue.PossibleMatches.Select(m => m.Id));
                     return ids;
                 })
-                .Where(id => !id.IsNull && id.IsValid && !id.IsErased)
+                .Where(id => IsEntityValidForDatabase(id, activeDb))
                 .Distinct()
                 .ToArray();
 
@@ -5521,55 +5820,61 @@ namespace process_pipeline.Forms
                     .Select(r => r?.SourceIssue)
                     .Where(i => i != null)
                     .ToList();
-                if (selectedIssuesFallback.Count > 0)
+                using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(activeDb))
                 {
-                    GraphicManager.DrawIssueHighlights(doc.Database, selectedIssuesFallback);
-                    try { doc.Editor.UpdateScreen(); } catch { }
-                }
-
-                var firstWithLoc = targetRows.FirstOrDefault(r =>
-                    r?.SourceIssue != null &&
-                    (Math.Abs(r.SourceIssue.Location.X) > 1e-3 || Math.Abs(r.SourceIssue.Location.Y) > 1e-3));
-
-                if (isZoomTo && firstWithLoc != null)
-                {
-                    try
+                    if (selectedIssuesFallback.Count > 0)
                     {
-                        var loc = firstWithLoc.SourceIssue.Location;
-                        double halfSpan = 25.0;
-                        var ext = new Extents3d(
-                            new Autodesk.AutoCAD.Geometry.Point3d(loc.X - halfSpan, loc.Y - halfSpan, 0),
-                            new Autodesk.AutoCAD.Geometry.Point3d(loc.X + halfSpan, loc.Y + halfSpan, 0));
-                        doc.Editor.ZoomToExtents(ext);
-                        StatusText = $"已按坐标定位到缺失/外部记录 [{firstWithLoc.Id}] ({firstWithLoc.LocationText})";
-                        return;
+                        GraphicManager.DrawIssueHighlights(activeDb, selectedIssuesFallback);
+                        try { doc.Editor.UpdateScreen(); } catch { }
                     }
-                    catch
-                    {
-                        // 忽略视口缩放异常
-                    }
-                }
 
-                StatusText = firstWithLoc != null
-                    ? $"已高亮缺失/外部记录 [{firstWithLoc.Id}] ({firstWithLoc.LocationText})"
-                    : $"管线 [{targetRows[0].Id}] 为示例数据或未关联当前图纸图元";
+                    var firstWithLoc = targetRows.FirstOrDefault(r =>
+                        r?.SourceIssue != null &&
+                        (Math.Abs(r.SourceIssue.Location.X) > 1e-3 || Math.Abs(r.SourceIssue.Location.Y) > 1e-3));
+
+                    if (isZoomTo && firstWithLoc != null)
+                    {
+                        try
+                        {
+                            var loc = firstWithLoc.SourceIssue.Location;
+                            double halfSpan = 25.0;
+                            var ext = new Extents3d(
+                                new Autodesk.AutoCAD.Geometry.Point3d(loc.X - halfSpan, loc.Y - halfSpan, 0),
+                                new Autodesk.AutoCAD.Geometry.Point3d(loc.X + halfSpan, loc.Y + halfSpan, 0));
+                            doc.Editor.ZoomToExtents(ext);
+                            StatusText = $"已按坐标定位到缺失/外部记录 [{firstWithLoc.Id}] ({firstWithLoc.LocationText})";
+                            return;
+                        }
+                        catch
+                        {
+                            // 忽略视口缩放异常
+                        }
+                    }
+
+                    StatusText = firstWithLoc != null
+                        ? $"已高亮缺失/外部记录 [{firstWithLoc.Id}] ({firstWithLoc.LocationText})"
+                        : $"管线 [{targetRows[0].Id}] 为示例数据或未关联当前图纸图元";
+                }
                 return;
             }
 
             _isSyncingSelection = true;
             try
             {
-                var selector = new SelectByHandleService(doc.Database, doc.Editor);
-                var impliedSelectIds = primaryPipeIds.Length > 0 ? primaryPipeIds : validIds;
-                selector.SelectByHandles(impliedSelectIds, isZoomTo, additionalZoomObjs: validIds);
+                using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(activeDb))
+                {
+                    var selector = new SelectByHandleService(activeDb, doc.Editor);
+                    var impliedSelectIds = primaryPipeIds.Length > 0 ? primaryPipeIds : validIds;
+                    selector.SelectByHandles(impliedSelectIds, isZoomTo, additionalZoomObjs: validIds);
 
-                var selectedIssues = targetRows
-                    .Select(r => r.SourceIssue)
-                    .Where(i => i != null)
-                    .ToList();
-                GraphicManager.DrawIssueHighlights(doc.Database, selectedIssues);
+                    var selectedIssues = targetRows
+                        .Select(r => r.SourceIssue)
+                        .Where(i => i != null)
+                        .ToList();
+                    GraphicManager.DrawIssueHighlights(activeDb, selectedIssues);
 
-                try { doc.Editor.UpdateScreen(); } catch { }
+                    try { doc.Editor.UpdateScreen(); } catch { }
+                }
 
                 if (targetRows.Count == 1)
                 {
@@ -5595,15 +5900,22 @@ namespace process_pipeline.Forms
         public void ClearCadSelection()
         {
             if (_isSyncingSelection) return;
-            var doc = AcadApp.DocumentManager.MdiActiveDocument;
-            if (doc == null) return;
+            var doc = AcadApp.DocumentManager?.MdiActiveDocument;
+            if (doc == null || doc.IsDisposed || doc.Database == null || doc.Database.IsDisposed)
+                return;
 
             _isSyncingSelection = true;
             try
             {
-                GraphicManager.ClearAuxiliaryGraphics();
-                doc.Editor.SetImpliedSelection(Array.Empty<ObjectId>());
-                try { doc.Editor.UpdateScreen(); } catch { }
+                GraphicManager.ClearAuxiliaryGraphics(doc);
+                if (ConfigManager.IsHeadlessOrSuppressedUi || string.IsNullOrEmpty(doc.CommandInProgress))
+                {
+                    using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(doc.Database))
+                    {
+                        doc.Editor.SetImpliedSelection(Array.Empty<ObjectId>());
+                        try { doc.Editor.UpdateScreen(); } catch { }
+                    }
+                }
                 StatusText = "已清空选择";
             }
             catch
@@ -6275,14 +6587,20 @@ namespace process_pipeline.Forms
         {
             if (_isSyncingSelection) return;
             if (_grid == null) return;
-            var doc = AcadApp.DocumentManager.MdiActiveDocument;
-            if (doc == null) return;
+            var doc = AcadApp.DocumentManager?.MdiActiveDocument;
+            if (doc == null || doc.IsDisposed || doc.Database == null || doc.Database.IsDisposed) return;
 
+            AcadDb.Database expectedDb = doc.Database;
             _grid.Dispatcher.BeginInvoke(new Action(() =>
             {
                 if (_isSyncingSelection) return;
-                var activeDoc = AcadApp.DocumentManager.MdiActiveDocument;
-                if (activeDoc == null) return;
+                var activeDoc = AcadApp.DocumentManager?.MdiActiveDocument;
+                if (activeDoc == null || activeDoc.IsDisposed || activeDoc.Database == null || activeDoc.Database.IsDisposed)
+                    return;
+
+                if (!WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, expectedDb) ||
+                    (_activeDatabase != null && !WorkbenchXrefManager.IsSameDatabase(_activeDatabase, expectedDb)))
+                    return;
 
                 _isSyncingSelection = true;
                 try

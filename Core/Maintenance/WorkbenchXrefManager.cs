@@ -574,21 +574,40 @@ namespace process_pipeline.Core.Maintenance
 
             // 分支 1：若目标文件已在 MDI 多文档中打开（且不是 hostDb 自身），直接在打开的 MDI Database 上执行修改
             Document openMdiDoc = TryFindOpenMdiDocumentByPath(fullTargetPath, excludeDb: hostDb);
-            if (openMdiDoc != null && openMdiDoc.Database != null)
+            if (openMdiDoc != null && !openMdiDoc.IsDisposed && openMdiDoc.Database != null && !openMdiDoc.Database.IsDisposed)
             {
                 Database prevWork = HostApplicationServices.WorkingDatabase;
                 try
                 {
                     using (AcquireDocumentLockIfNeeded(openMdiDoc.Database))
                     {
+                        try
+                        {
+                            process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphics(openMdiDoc);
+                            openMdiDoc.Editor?.SetImpliedSelection(Array.Empty<ObjectId>());
+                        }
+                        catch { }
+
                         HostApplicationServices.WorkingDatabase = openMdiDoc.Database;
                         writeAction(openMdiDoc.Database);
+
+                        try { openMdiDoc.Database.TransactionManager?.QueueForGraphicsFlush(); } catch { }
+                        try { openMdiDoc.TransactionManager?.FlushGraphics(); } catch { }
+                        try { openMdiDoc.Editor?.UpdateScreen(); } catch { }
+
+                        try
+                        {
+                            DocumentSessionManager.TryGetSession(openMdiDoc.Database)?.DatasetContext?.InvalidatePreviousData();
+                        }
+                        catch { }
                     }
                 }
                 finally
                 {
-                    if (prevWork != null)
-                        HostApplicationServices.WorkingDatabase = prevWork;
+                    if (prevWork != null && !prevWork.IsDisposed)
+                    {
+                        try { HostApplicationServices.WorkingDatabase = prevWork; } catch { }
+                    }
                 }
                 return;
             }
@@ -1399,16 +1418,27 @@ namespace process_pipeline.Core.Maintenance
 
         private static void TryApplyLayerTableChangesAndRefresh(Database hostDb)
         {
-            if (hostDb == null || ConfigManager.IsHeadlessOrSuppressedUi)
+            if (hostDb == null || hostDb.IsDisposed || ConfigManager.IsHeadlessOrSuppressedUi)
                 return;
 
             try
             {
-                var activeDoc = AcadApp.DocumentManager?.MdiActiveDocument;
-                if (activeDoc != null && IsSameDatabase(activeDoc.Database, hostDb))
+                var dm = AcadApp.DocumentManager;
+                var activeDoc = dm?.MdiActiveDocument;
+                if (activeDoc != null && !activeDoc.IsDisposed && IsSameDatabase(activeDoc.Database, hostDb))
                 {
+                    bool isAppContext = dm != null && dm.IsApplicationContext;
                     try { activeDoc.Editor?.ApplyCurDwgLayerTableChanges(); } catch { }
-                    try { activeDoc.Editor?.Regen(); } catch { }
+                    if (!isAppContext)
+                    {
+                        // 遵循 AutoCAD 官方限制：仅在标准命令上下文中允许调用 Editor.Regen()，无模式 ApplicationContext 严禁调用 Regen
+                        try { activeDoc.Editor?.Regen(); } catch { }
+                    }
+                    else
+                    {
+                        try { hostDb.TransactionManager?.QueueForGraphicsFlush(); } catch { }
+                        try { activeDoc.TransactionManager?.FlushGraphics(); } catch { }
+                    }
                     try { activeDoc.Editor?.UpdateScreen(); } catch { }
                 }
             }

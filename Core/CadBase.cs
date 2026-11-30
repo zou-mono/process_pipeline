@@ -2,7 +2,6 @@ using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.EditorInput;
 using AcadDb = Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Runtime;
-using System.Runtime.InteropServices;
 using System;
 using System.Threading;
 using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
@@ -84,7 +83,6 @@ namespace process_pipeline.Core
                         : $"{taskTitle}...";
                     pm.Start(label);
                     pm.SetLimit(MaxMeterTicks);
-                    System.Windows.Forms.Application.DoEvents();
                 }
                 catch
                 {
@@ -121,7 +119,6 @@ namespace process_pipeline.Core
                         : $"{stageTitle}...";
                     _pm.Start(label);
                     _pm.SetLimit(_meterLimit);
-                    System.Windows.Forms.Application.DoEvents();
                     _lastUiPumpMs = _throttleWatch.ElapsedMilliseconds;
                 }
                 catch
@@ -143,12 +140,7 @@ namespace process_pipeline.Core
                 try
                 {
                     _pm.SetLimit(_meterLimit);
-                    long nowMs = _throttleWatch.ElapsedMilliseconds;
-                    if (nowMs - _lastUiPumpMs >= UiPumpIntervalMs)
-                    {
-                        _lastUiPumpMs = nowMs;
-                        System.Windows.Forms.Application.DoEvents();
-                    }
+                    _lastUiPumpMs = _throttleWatch.ElapsedMilliseconds;
                 }
                 catch
                 {
@@ -171,20 +163,27 @@ namespace process_pipeline.Core
                 }
             }
 
-            // 按时间片（40ms = 25FPS）节流执行 ESC 按键检测与 UI 消息泵喘息，杜绝大图纸数千次高频 DoEvents 拖慢核查速度
-            if (!_isHeadless)
+            // 按时间片（40ms）节流调用 AutoCAD 原生 HostApplicationServices.Current.UserBreak()（底层 acedUsrBrk），
+            // 严格杜绝在活跃 Transaction 内部调用 WinForms DoEvents() 导致鼠标滚轮/切换文档消息重入崩溃。
+            if (!_isHeadless && _allowCancel)
             {
                 long nowMs = _throttleWatch.ElapsedMilliseconds;
                 if (nowMs - _lastUiPumpMs >= UiPumpIntervalMs)
                 {
                     _lastUiPumpMs = nowMs;
 
-                    if (_allowCancel && (WINAPI.GetAsyncKeyState(WINAPI.VK_ESCAPE) & 0x8000) != 0)
+                    try
                     {
-                        _cts?.Cancel();
+                        var hostServices = HostApplicationServices.Current;
+                        if (hostServices != null && hostServices.UserBreak())
+                        {
+                            _cts?.Cancel();
+                        }
                     }
-
-                    System.Windows.Forms.Application.DoEvents();
+                    catch
+                    {
+                        // 忽略宿主 UserBreak 检测异常
+                    }
                 }
             }
 
@@ -234,17 +233,6 @@ namespace process_pipeline.Core
         }
     }
 
-    // 提取一个静态 API 类专门放底层方法，避免泛型类里放 DllImport 引起警告
-    internal static class WINAPI
-    {
-        [DllImport("user32.dll")]
-        public static extern bool EnableWindow(IntPtr hWnd, bool bEnable);
-        [DllImport("user32.dll")]
-        public static extern short GetAsyncKeyState(int vKey);
-        public const int VK_ESCAPE = 0x1B;
-    }
-
-
     /// <summary>
     /// CAD基础类：封装通用的Document/Editor/Database，所有命令类继承
     /// </summary>
@@ -285,83 +273,43 @@ namespace process_pipeline.Core
         {
             this.taskName = taskName;
 
-            bool isHeadless = Core.Config.ConfigManager.IsHeadlessOrSuppressedUi;
-            IntPtr cadHandle = IntPtr.Zero;
-            if (!isHeadless && AcadApp.MainWindow != null)
+            using (ProgressContext context = ProgressContext.StartScope(taskName, allowCancel: true))
             {
                 try
                 {
-                    cadHandle = AcadApp.MainWindow.Handle;
-                    if (cadHandle != IntPtr.Zero)
-                        WINAPI.EnableWindow(cadHandle, false);
-                }
-                catch { }
-            }
-
-            ProgressMeter pm = null;
-            if (!isHeadless)
-            {
-                try
-                {
-                    pm = new ProgressMeter();
-                    pm.Start($"{taskName}，按 [ESC] 键可中途取消...");
-                    System.Windows.Forms.Application.DoEvents();
-                }
-                catch { }
-            }
-
-            CancellationTokenSource cts = new CancellationTokenSource();
-            ProgressContext context = new ProgressContext(pm, cts);
-
-            try
-            {                
-                TResult result;
-                // 1. 执行核心逻辑，拿到泛型结果
-                if (objectIds != null)
-                {
-                    result = Execute(context, objectIds);
-                }
-                else 
-                { 
-                    result = Execute(context);
-                }
-                
-                // 2. 统一处理取消
-                if (context.Token.IsCancellationRequested)
-                {
-                    Ed?.WriteMessage("\n*** 操作已由用户中途取消 ***\n");
-                }
-                else
-                {
-                    // 【修改这里】：使用 IsResultValid 而不是直接判断 null
-                    if (IsResultValid(result))
+                    TResult result;
+                    // 1. 执行核心逻辑，拿到泛型结果
+                    if (objectIds != null)
                     {
-                        OnSuccess(result, bOnlyUpdate);
+                        result = Execute(context, objectIds);
+                    }
+                    else
+                    {
+                        result = Execute(context);
+                    }
+
+                    // 2. 统一处理取消
+                    if (context.Token.IsCancellationRequested)
+                    {
+                        Ed?.WriteMessage("\n*** 操作已由用户中途取消 ***\n");
+                    }
+                    else
+                    {
+                        // 【修改这里】：使用 IsResultValid 而不是直接判断 null
+                        if (IsResultValid(result))
+                        {
+                            OnSuccess(result, bOnlyUpdate);
+                        }
                     }
                 }
-            }
-            catch (OperationCanceledException) 
-            {
-                // 【新增这个 catch】专门接住 Step() 抛出的取消异常
-                Ed?.WriteMessage("\n*** 操作已由用户中途取消 ***\n");
-            }
-            catch (System.Exception ex)
-            {
-                Ed?.WriteMessage($"\n执行 [{taskName}] 时发生错误: {ex.Message}");
-            }
-            finally
-            {
-                cts.Dispose();
-                try { pm?.Stop(); pm?.Dispose(); } catch { }
-
-                // 恢复 CAD 窗口
-                if (cadHandle != IntPtr.Zero)
+                catch (OperationCanceledException)
                 {
-                    try { WINAPI.EnableWindow(cadHandle, true); } catch { }
+                    // 【新增这个 catch】专门接住 Step() 抛出的取消异常
+                    Ed?.WriteMessage("\n*** 操作已由用户中途取消 ***\n");
                 }
-                if (!isHeadless && AcadApp.MainWindow != null)
+                catch (System.Exception ex)
                 {
-                    try { AcadApp.MainWindow.Focus(); } catch { }
+                    Ed?.WriteMessage($"\n执行 [{taskName}] 时发生错误: {ex.Message}");
                 }
             }
         }

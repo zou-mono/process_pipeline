@@ -139,6 +139,20 @@ namespace process_pipeline.Core
         public MaintenanceQualityReport LastMaintenanceQualityReport { get; set; }
 
         /// <summary>
+        /// 切图离开当前文档前保存的面板视图状态快照（方案 A：切回时恢复原树节点、选中行与“仅显示选中行”模式，
+        /// 并在 Application.Idle 空闲时无感重绘瞬态高亮与铭牌，绝不改动用户当前缩放视口）。
+        /// </summary>
+        public bool HasSavedUiState { get; set; }
+        public int? LastSelectedTreeFilterKind { get; set; }
+        public string LastSelectedTreeRuleName { get; set; }
+        public IssueReviewStatus? LastSelectedTreeStatus { get; set; }
+        public string LastSelectedTreeDataSource { get; set; }
+        public string LastSelectedTreeLayer { get; set; }
+        public bool LastShowSelectedOnly { get; set; }
+        public List<string> LastSelectedIssueIds { get; } = new List<string>();
+        public string LastPrimarySelectedIssueId { get; set; }
+
+        /// <summary>
         /// 登记单条已成功执行入库（移入 0{专业}-* 结果图层）的规划管线快照，锁定其入库基准长度与原坐标。
         /// </summary>
         public void RecordCommittedReceipt(MaintenanceExecutionReceipt receipt)
@@ -524,6 +538,15 @@ namespace process_pipeline.Core
             PipeToArrows.Clear();
             ActiveRules.Clear();
             _activeRule = null;
+            HasSavedUiState = false;
+            LastSelectedTreeFilterKind = null;
+            LastSelectedTreeRuleName = null;
+            LastSelectedTreeStatus = null;
+            LastSelectedTreeDataSource = null;
+            LastSelectedTreeLayer = null;
+            LastShowSelectedOnly = false;
+            LastSelectedIssueIds.Clear();
+            LastPrimarySelectedIssueId = null;
             UndoRedoManager.Clear();
         }
     }
@@ -559,6 +582,15 @@ namespace process_pipeline.Core
             {
                 RemoveSession(e.Document.Database);
             }
+        }
+
+        /// <summary>
+        /// 尝试获取指定数据库已存在的核查会话（若不存在则返回 null，避免在文档关闭瞬间误建新会话）。
+        /// </summary>
+        public static DocumentCheckSession TryGetSession(AcadDb.Database db)
+        {
+            if (db == null) return null;
+            return _sessions.TryGetValue(db, out DocumentCheckSession session) ? session : null;
         }
 
         /// <summary>

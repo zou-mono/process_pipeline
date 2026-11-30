@@ -1866,6 +1866,85 @@ namespace Cad.Plugin
                                             AssertTrue(
                                                 real105SharedOk && claimedLockBadgeOk && descFallbackOk && externalCOk && externalBOk,
                                                 "[描述提及与外部参考句柄全量高亮] 实图105亮青+162亮绿贴边+102亮橙不污染反查、CHKRULE占锁A1亮绿、CHKSURV外部C亮黄与CHKPREV外部B亮橙全部标出");
+
+                                            // 55. [BUG-11 步骤3回归] 多文档切换方案 A：切离文档 A 前自动保存树节点、选中行与“仅显示选中行”状态，切至文档 B 再切回文档 A 时原样恢复
+                                            using (var docDbA = new Database(true, true))
+                                            using (var docDbB = new Database(true, true))
+                                            {
+                                                var sessA = DocumentSessionManager.GetOrCreateSession(docDbA);
+                                                var sessB = DocumentSessionManager.GetOrCreateSession(docDbB);
+
+                                                var issueA1 = new CheckIssueItem
+                                                {
+                                                    IssueId = "RULE_PLAN:A1:0",
+                                                    RuleId = "RULE_PLAN",
+                                                    RuleName = "规划数据核查",
+                                                    TargetHandle = "A1",
+                                                    LayerName = "0污水-规划新建",
+                                                    Status = IssueReviewStatus.Pending,
+                                                    Description = "文档A问题1"
+                                                };
+                                                var issueA2 = new CheckIssueItem
+                                                {
+                                                    IssueId = "RULE_PLAN:A2:0",
+                                                    RuleId = "RULE_PLAN",
+                                                    RuleName = "规划数据核查",
+                                                    TargetHandle = "A2",
+                                                    LayerName = "0污水-规划新建",
+                                                    Status = IssueReviewStatus.ToRecheck,
+                                                    Description = "文档A问题2"
+                                                };
+                                                var issueB1 = new CheckIssueItem
+                                                {
+                                                    IssueId = "RULE_MATCH:B1:0",
+                                                    RuleId = "RULE_MATCH",
+                                                    RuleName = "管段匹配核查",
+                                                    TargetHandle = "B1",
+                                                    LayerName = "0雨水-规划新建",
+                                                    Status = IssueReviewStatus.Pending,
+                                                    Description = "文档B问题1"
+                                                };
+
+                                                sessA.MergeRuleIssueItems("RULE_PLAN", new[] { issueA1, issueA2 });
+                                                sessB.MergeRuleIssueItems("RULE_MATCH", new[] { issueB1 });
+
+                                                var multiVm = new process_pipeline.Forms.MainCheckWindowViewModel();
+                                                multiVm.SwitchActiveDatabase(docDbA);
+
+                                                var toRecheckNodeA = multiVm.TreeNodes
+                                                    .SelectMany(n => n.Children)
+                                                    .FirstOrDefault(c => c.FilterKind == process_pipeline.Forms.TreeFilterKind.RuleStatus &&
+                                                                         c.StatusFilter == IssueReviewStatus.ToRecheck);
+                                                if (toRecheckNodeA != null)
+                                                {
+                                                    multiVm.SelectedTreeNode = toRecheckNodeA;
+                                                }
+                                                var rowA2 = multiVm.Rows.FirstOrDefault(r => r.SourceIssue?.IssueId == "RULE_PLAN:A2:0");
+                                                multiVm.SetSelectedRows(new[] { rowA2 }, syncCadSelection: false);
+                                                multiVm.SetShowSelectedOnlyMode(true);
+
+                                                // 切往文档 B：面板应清空 A 的选中状态并展示 B 的行且退出“仅显示选中行”
+                                                multiVm.SwitchActiveDatabase(docDbB);
+                                                bool switchedToBOk = multiVm.Rows.Count == 1 &&
+                                                                     multiVm.Rows[0].SourceIssue?.IssueId == "RULE_MATCH:B1:0" &&
+                                                                     !multiVm.IsShowSelectedOnly;
+
+                                                // 再切回文档 A：应完整恢复 A 原先选中的“待复核”子节点、选中行 A2 以及“仅显示选中行”模式
+                                                multiVm.SwitchActiveDatabase(docDbA);
+                                                bool restoredTreeOk = multiVm.SelectedTreeNode != null &&
+                                                                      multiVm.SelectedTreeNode.FilterKind == process_pipeline.Forms.TreeFilterKind.RuleStatus &&
+                                                                      multiVm.SelectedTreeNode.StatusFilter == IssueReviewStatus.ToRecheck;
+                                                bool restoredRowOk = multiVm.SelectedRow != null &&
+                                                                     string.Equals(multiVm.SelectedRow.SourceIssue?.IssueId, "RULE_PLAN:A2:0", StringComparison.OrdinalIgnoreCase);
+                                                bool restoredModeOk = multiVm.IsShowSelectedOnly;
+
+                                                DocumentSessionManager.RemoveSession(docDbA);
+                                                DocumentSessionManager.RemoveSession(docDbB);
+
+                                                AssertTrue(
+                                                    switchedToBOk && restoredTreeOk && restoredRowOk && restoredModeOk,
+                                                    $"[BUG-11 步骤3回归-多文档切回状态原样恢复] switchedB={switchedToBOk}, tree={restoredTreeOk}, row={restoredRowOk}, selectedOnly={restoredModeOk}");
+                                            }
                                         }
                                     }
                                 }
