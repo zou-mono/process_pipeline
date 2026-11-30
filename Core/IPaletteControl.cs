@@ -49,43 +49,57 @@ namespace process_pipeline.Core
 
         private void OnDocumentToBeDestroyed(object sender, DocumentCollectionEventArgs e)
         {
-            if (e?.Document == null) return;
-
-            // 仅清理即将关闭文档归属的瞬态辅助图形，避免跨文档误删
-            GraphicManager.ClearAuxiliaryGraphics(e.Document);
-
-            if (_listeningDoc == e.Document)
+            try
             {
-                _refreshManager?.StopListening(e.Document);
-                _listeningDoc = null;
+                if (e?.Document == null) return;
+
+                // 仅清理即将关闭文档归属的瞬态辅助图形，避免跨文档误删
+                GraphicManager.ClearAuxiliaryGraphics(e.Document);
+
+                if (_listeningDoc == e.Document)
+                {
+                    _refreshManager?.StopListening(e.Document);
+                    _listeningDoc = null;
+                }
+
+                // 仅当最后一个文档也要关闭时才彻底销毁面板
+                if (AcadApp.DocumentManager.Count <= 1)
+                {
+                    Dispose();
+                }
             }
-
-            // 仅当最后一个文档也要关闭时才彻底销毁面板
-            if (AcadApp.DocumentManager.Count <= 1)
+            catch (Exception ex)
             {
-                Dispose();
+                NLog.LogManager.GetCurrentClassLogger().Error(ex, "PaletteSetBase.OnDocumentToBeDestroyed 处理异常");
             }
         }
 
         private void OnDocumentActivated(object sender, DocumentCollectionEventArgs e)
         {
-            if (e?.Document == null || _paletteSet == null || _paletteSet.IsDisposed) return;
-            if (_listeningDoc == e.Document) return;
-
-            // 旧文档的瞬态图形已在其 DocumentToBeDeactivated 阶段精准擦除；此处刷新目标文档的延迟擦除队列
-            GraphicManager.FlushDeferredErasures(e.Document);
-
-            if (_listeningDoc != null)
+            try
             {
-                _refreshManager?.StopListening(_listeningDoc);
-            }
+                if (e?.Document == null || _paletteSet == null || _paletteSet.IsDisposed) return;
+                if (_listeningDoc == e.Document) return;
 
-            _listeningDoc = e.Document;
-            if (IsVisible)
-            {
-                _refreshManager?.StartListening(_listeningDoc);
+                // 旧文档的瞬态图形已在其 DocumentToBeDeactivated 阶段精准擦除；此处刷新目标文档的延迟擦除队列
+                GraphicManager.FlushDeferredErasures(e.Document);
+
+                if (_listeningDoc != null)
+                {
+                    _refreshManager?.StopListening(_listeningDoc);
+                }
+
+                _listeningDoc = e.Document;
+                if (IsVisible)
+                {
+                    _refreshManager?.StartListening(_listeningDoc);
+                }
+                OnActiveDocumentChanged(e.Document);
             }
-            OnActiveDocumentChanged(e.Document);
+            catch (Exception ex)
+            {
+                NLog.LogManager.GetCurrentClassLogger().Error(ex, "PaletteSetBase.OnDocumentActivated 处理异常");
+            }
         }
 
         /// <summary>
@@ -148,10 +162,10 @@ namespace process_pipeline.Core
             _currentData = newData;
             if (_currentControl != null)
             {
-                // 跨线程安全更新
+                // 主线程快速路径直接同步执行；跨线程时统一走非阻塞 BeginInvoke 杜绝死锁
                 if (!_currentControl.Dispatcher.CheckAccess())
                 {
-                    _currentControl.Dispatcher.Invoke(() => UpdateControlData());
+                    _currentControl.Dispatcher.BeginInvoke(new Action(UpdateControlData));
                 }
                 else
                 {

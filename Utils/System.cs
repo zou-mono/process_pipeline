@@ -175,6 +175,9 @@ namespace process_pipeline.Utils
 
     public class PluginStartup : IExtensionApplication
     {
+        private static readonly Logger StartupLogger = LogManager.GetCurrentClassLogger();
+        private static bool _exceptionHooksRegistered;
+
         /// <summary>
         /// 插件加载时自动执行 (NETLOAD 或 CAD 启动时)
         /// </summary>
@@ -182,29 +185,14 @@ namespace process_pipeline.Utils
         {
             try
             {
-                //// 1. 确保 WPF Application 实例存在
-                //if (System.Windows.Application.Current == null) { 
-                //    var app = new System.Windows.Application();
-
-                //    // 【关键代码】：禁止 WPF 在窗口关闭时自动关闭 Application 实例
-                //    app.ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown;
-                //}
-                    
-                //// 2. 加载总入口字典
-                //var uri = new Uri("/process_pipeline;component/Forms/App.xaml", UriKind.Relative);
-    
-                //// 3. 注入到全局资源中
-                //var appResources = System.Windows.Application.Current.Resources;
-                //if (!appResources.MergedDictionaries.Any(d => d.Source == uri))
-                //{
-                //    appResources.MergedDictionaries.Add(new ResourceDictionary { Source = uri });
-                //}
-
                 // 强制唤醒配置类，立刻读取 Config.json 并检查错误
                 CadConfig.EnsureLoaded();
 
                 // ⭐ 1. 配置 NLog（仅执行一次，整个插件生命周期有效）
-                LoggerSetup.Configure(); 
+                LoggerSetup.Configure();
+
+                // ⭐ 2. 注册全局未处理异常与后台任务异常诊断钩子，确保致命异常发生时第一时间落盘上下文与完整堆栈
+                RegisterGlobalDiagnosticHooks();
             }
             catch
             {
@@ -212,16 +200,100 @@ namespace process_pipeline.Utils
             }
         }
 
+        private static void RegisterGlobalDiagnosticHooks()
+        {
+            if (_exceptionHooksRegistered)
+                return;
+
+            _exceptionHooksRegistered = true;
+            try { AppDomain.CurrentDomain.UnhandledException += OnAppDomainUnhandledException; } catch { }
+            try { TaskScheduler.UnobservedTaskException += OnUnobservedTaskException; } catch { }
+            try
+            {
+                if (System.Windows.Application.Current != null)
+                {
+                    System.Windows.Application.Current.DispatcherUnhandledException += OnDispatcherUnhandledException;
+                }
+            }
+            catch { }
+        }
+
+        private static void UnregisterGlobalDiagnosticHooks()
+        {
+            if (!_exceptionHooksRegistered)
+                return;
+
+            _exceptionHooksRegistered = false;
+            try { AppDomain.CurrentDomain.UnhandledException -= OnAppDomainUnhandledException; } catch { }
+            try { TaskScheduler.UnobservedTaskException -= OnUnobservedTaskException; } catch { }
+            try
+            {
+                if (System.Windows.Application.Current != null)
+                {
+                    System.Windows.Application.Current.DispatcherUnhandledException -= OnDispatcherUnhandledException;
+                }
+            }
+            catch { }
+        }
+
+        private static string CaptureCadContextSummary()
+        {
+            try
+            {
+                var dm = AcadApp.DocumentManager;
+                var activeDoc = dm?.MdiActiveDocument;
+                string docName = activeDoc != null && !activeDoc.IsDisposed ? activeDoc.Name : "<null>";
+                string cmd = activeDoc != null && !activeDoc.IsDisposed ? (activeDoc.CommandInProgress ?? string.Empty) : string.Empty;
+                int docCount = dm != null ? dm.Count : 0;
+                bool isAppCtx = dm != null && dm.IsApplicationContext;
+                return $"DocCount={docCount}, ActiveDoc={docName}, CommandInProgress='{cmd}', IsAppContext={isAppCtx}";
+            }
+            catch
+            {
+                return "CadContext=<unavailable>";
+            }
+        }
+
+        private static void OnAppDomainUnhandledException(object sender, UnhandledExceptionEventArgs e)
+        {
+            try
+            {
+                var ex = e?.ExceptionObject as System.Exception;
+                StartupLogger.Fatal(ex, $"[UnhandledException] IsTerminating={e?.IsTerminating}, {CaptureCadContextSummary()}, Raw={e?.ExceptionObject}");
+                LogManager.Flush();
+            }
+            catch { }
+        }
+
+        private static void OnUnobservedTaskException(object sender, UnobservedTaskExceptionEventArgs e)
+        {
+            try
+            {
+                StartupLogger.Error(e?.Exception, $"[UnobservedTaskException] {CaptureCadContextSummary()}");
+                e?.SetObserved();
+                LogManager.Flush();
+            }
+            catch { }
+        }
+
+        private static void OnDispatcherUnhandledException(object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e)
+        {
+            try
+            {
+                StartupLogger.Fatal(e?.Exception, $"[DispatcherUnhandledException] {CaptureCadContextSummary()}");
+                LogManager.Flush();
+            }
+            catch { }
+        }
+
         /// <summary>
-        /// 插件卸载或 CAD 关闭时自动执行
+        /// 插件卸载或 CAD 关闭时自动执行：反注册瞬态 DrawableOverrule、清理全局事件并刷出 NLog 日志。
         /// </summary>
         public void Terminate()
         {
-            // 这里可以写一些清理资源的逻辑，比如关闭数据库连接、停止监听等
-            // 如果没有，空着就行
-
-            // 插件卸载前的清理（可选）
-            LogManager.Flush();
+            try { GraphicManager.Shutdown(); } catch { }
+            UnregisterGlobalDiagnosticHooks();
+            try { LogManager.Flush(); } catch { }
         }
     }
 }

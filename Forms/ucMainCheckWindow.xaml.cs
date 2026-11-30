@@ -4765,11 +4765,23 @@ namespace process_pipeline.Forms
             if (!ActiveUndoRedoManager.CanUndo) return;
 
             _lastUndoRedoTimestampUtc = DateTime.UtcNow;
-            IUserOperation undoneOp = ActiveUndoRedoManager.Undo();
-            NotifyUndoRedoStateChanged();
-            if (undoneOp != null)
+            try
             {
-                StatusText = $"已撤销：{undoneOp.Description}";
+                GraphicManager.ClearAuxiliaryGraphics();
+                IUserOperation undoneOp = ActiveUndoRedoManager.Undo();
+                if (undoneOp != null)
+                {
+                    StatusText = $"已撤销：{undoneOp.Description}";
+                }
+            }
+            catch (Exception ex)
+            {
+                NLog.LogManager.GetCurrentClassLogger().Error(ex, "ExecuteUndo 执行异常");
+                StatusText = $"撤销操作失败：{ex.Message}";
+            }
+            finally
+            {
+                NotifyUndoRedoStateChanged();
             }
         }
 
@@ -4781,11 +4793,23 @@ namespace process_pipeline.Forms
             if (!ActiveUndoRedoManager.CanRedo) return;
 
             _lastUndoRedoTimestampUtc = DateTime.UtcNow;
-            IUserOperation redoneOp = ActiveUndoRedoManager.Redo();
-            NotifyUndoRedoStateChanged();
-            if (redoneOp != null)
+            try
             {
-                StatusText = $"已重做：{redoneOp.Description}";
+                GraphicManager.ClearAuxiliaryGraphics();
+                IUserOperation redoneOp = ActiveUndoRedoManager.Redo();
+                if (redoneOp != null)
+                {
+                    StatusText = $"已重做：{redoneOp.Description}";
+                }
+            }
+            catch (Exception ex)
+            {
+                NLog.LogManager.GetCurrentClassLogger().Error(ex, "ExecuteRedo 执行异常");
+                StatusText = $"重做操作失败：{ex.Message}";
+            }
+            finally
+            {
+                NotifyUndoRedoStateChanged();
             }
         }
 
@@ -7145,7 +7169,7 @@ namespace process_pipeline.Forms
             {
                 if (!_currentControl.Dispatcher.CheckAccess())
                 {
-                    _currentControl.Dispatcher.Invoke(() => _currentControl.OnActiveDocumentSwitched(newDoc));
+                    _currentControl.Dispatcher.BeginInvoke(new Action(() => _currentControl?.OnActiveDocumentSwitched(newDoc)));
                 }
                 else
                 {
@@ -7178,7 +7202,7 @@ namespace process_pipeline.Forms
 
             if (!_currentControl.Dispatcher.CheckAccess())
             {
-                _currentControl.Dispatcher.Invoke(() => _currentControl.UpdateIncrementalData(incrementalData));
+                _currentControl.Dispatcher.BeginInvoke(new Action(() => _currentControl?.UpdateIncrementalData(incrementalData)));
             }
             else
             {
@@ -7198,9 +7222,11 @@ namespace process_pipeline.Forms
             }
             if (_currentControl == null) return;
 
+            var materializedItems = items as IList<CheckIssueItem> ?? items.ToList();
             Action updateAction = () =>
             {
-                _currentControl.UpdateIssueItems(items, isIncremental);
+                if (_currentControl == null) return;
+                _currentControl.UpdateIssueItems(materializedItems, isIncremental);
                 if (!isIncremental)
                 {
                     var vm = _currentControl.DataContext as MainCheckWindowViewModel;
@@ -7217,7 +7243,7 @@ namespace process_pipeline.Forms
 
             if (!_currentControl.Dispatcher.CheckAccess())
             {
-                _currentControl.Dispatcher.Invoke(updateAction);
+                _currentControl.Dispatcher.BeginInvoke(updateAction);
             }
             else
             {
@@ -7244,12 +7270,12 @@ namespace process_pipeline.Forms
 
             Action syncAction = () =>
             {
-                (_currentControl.DataContext as MainCheckWindowViewModel)?.RefreshReferenceXrefState(targetDb);
+                (_currentControl?.DataContext as MainCheckWindowViewModel)?.RefreshReferenceXrefState(targetDb);
             };
 
             if (!_currentControl.Dispatcher.CheckAccess())
             {
-                _currentControl.Dispatcher.Invoke(syncAction);
+                _currentControl.Dispatcher.BeginInvoke(syncAction);
             }
             else
             {

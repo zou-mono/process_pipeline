@@ -20,16 +20,18 @@ namespace process_pipeline.Utils
 {
     public class Database 
     {
-        Document Doc = AcadApp.DocumentManager.MdiActiveDocument;
-        AcadDb.Database Db = AcadApp.DocumentManager.MdiActiveDocument.Database;
+        private Document Doc => AcadApp.DocumentManager?.MdiActiveDocument;
+        private AcadDb.Database Db => Doc?.Database ?? HostApplicationServices.WorkingDatabase;
 
         public ObjectId EnsureAuxLayer(string layerName)
         {
-            using (Transaction tr = Db.TransactionManager.StartTransaction())
-            {
-                LayerTable lt = (LayerTable)tr.GetObject(Db.LayerTableId, OpenMode.ForWrite);
+            AcadDb.Database db = Db;
+            if (db == null || db.IsDisposed || string.IsNullOrWhiteSpace(layerName))
+                return ObjectId.Null;
 
-                //string layerName = "核查辅助线";
+            using (Transaction tr = db.TransactionManager.StartTransaction())
+            {
+                LayerTable lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForWrite);
 
                 if (lt.Has(layerName))
                 {
@@ -49,7 +51,7 @@ namespace process_pipeline.Utils
 
                 tr.Commit();
 
-                return lt[layerName];
+                return layerId;
             }
         }    
     }
@@ -68,6 +70,7 @@ namespace process_pipeline.Utils
     /// </summary>
     public class PaletteRefreshManager
     {
+        private static readonly NLog.Logger Logger = NLog.LogManager.GetCurrentClassLogger();
         // 用来存储发生变化的特定受影响目标管线 ID（HashSet 自动去重）
         private static HashSet<ObjectId> _changedObjectIds = new HashSet<ObjectId>();
         // 按每项已激活核查规则（RuleId）分别记录各自受影响的 ObjectId 集合，避免单图元修改连带触发无关规则全量重算
@@ -75,6 +78,9 @@ namespace process_pipeline.Utils
             new Dictionary<string, HashSet<ObjectId>>(StringComparer.OrdinalIgnoreCase);
         // 标记用户在 CAD 原生 LAYER 管理器中手动开关/冻结了 REF_*|* 外部参照图层，用于在 Idle 时同步刷新工具栏 [参考底图] 按钮状态
         private static bool _xrefLayerStateChanged = false;
+        // 延迟至 Application.Idle 再桥接执行的 CAD 原生 U/UNDO/REDO/MREDO 命令名及目标库，避免在 CommandEnded 反应器内直接改动数据库
+        private static string _pendingCadUndoRedoCmd;
+        private static AcadDb.Database _pendingCadUndoRedoDb;
         private static int _suppressEventDepth = 0;
         private Document _currentDoc;
         private AcadDb.Database _currentDb;
@@ -176,7 +182,9 @@ namespace process_pipeline.Utils
             _changedObjectIds?.Clear();
             _changedObjectIdsByRuleId?.Clear();
             _xrefLayerStateChanged = false;
-            Application.Idle -= SafeRefreshPalette_Idle;
+            _pendingCadUndoRedoCmd = null;
+            _pendingCadUndoRedoDb = null;
+            try { Application.Idle -= SafeRefreshPalette_Idle; } catch { }
         }
 
         // 供人工修复操作（如翻转管线）主动触发增量刷新
@@ -215,32 +223,46 @@ namespace process_pipeline.Utils
             }
         }
 
-        // 数据库对象发生变化时的回调（极速执行）
+        // 数据库对象发生变化时的回调（极速执行，严防任何异常穿透回 ObjectARX C++ 反应器）
         private void Db_ObjectChanged(object sender, ObjectEventArgs e)
         {
-            if (_suppressEventDepth > 0) return;
-            if (e.DBObject is LayerTableRecord ltr &&
-                Core.Maintenance.WorkbenchXrefManager.IsXrefDependentLayerName(ltr.Name))
+            if (_suppressEventDepth > 0 || e?.DBObject == null) return;
+            try
             {
-                _xrefLayerStateChanged = true;
-                Application.Idle -= SafeRefreshPalette_Idle;
-                Application.Idle += SafeRefreshPalette_Idle;
-                return;
+                if (e.DBObject is LayerTableRecord ltr &&
+                    Core.Maintenance.WorkbenchXrefManager.IsXrefDependentLayerName(ltr.Name))
+                {
+                    _xrefLayerStateChanged = true;
+                    Application.Idle -= SafeRefreshPalette_Idle;
+                    Application.Idle += SafeRefreshPalette_Idle;
+                    return;
+                }
+                ArrowCacheManager.UpdateArrow(e.DBObject);
+                RecordIfTargetObject(e.DBObject);
             }
-            ArrowCacheManager.UpdateArrow(e.DBObject);
-            RecordIfTargetObject(e.DBObject);
+            catch (Exception ex)
+            {
+                Logger.Error(ex, "PaletteRefreshManager.Db_ObjectChanged 回调执行异常");
+            }
         }
 
         // 处理 删除 和 撤销删除 (ObjectErasedEventArgs)
         private void Db_ObjectErased(object sender, ObjectErasedEventArgs e)
         {
-            if (_suppressEventDepth > 0) return;
-            if (e.Erased)
+            if (_suppressEventDepth > 0 || e?.DBObject == null) return;
+            try
             {
-                ArrowCacheManager.RemoveArrow(e.DBObject.Id);
+                if (e.Erased)
+                {
+                    ArrowCacheManager.RemoveArrow(e.DBObject.Id);
+                }
+                // e.Erased 为 true 表示对象被删除，为 false 表示对象被 UNDO 恢复
+                RecordIfTargetObject(e.DBObject);
             }
-            // e.Erased 为 true 表示对象被删除，为 false 表示对象被 UNDO 恢复
-            RecordIfTargetObject(e.DBObject);
+            catch (Exception ex)
+            {
+                Logger.Error(ex, "PaletteRefreshManager.Db_ObjectErased 回调执行异常");
+            }
         }
 
         // 委托给当前文档会话的所有已激活 ICheckRule.GetAffectedTargetIds 计算受影响的目标管线 ID，
@@ -315,81 +337,120 @@ namespace process_pipeline.Utils
             }
         }
 
-        // 命令结束时的统一结算
+        // 命令结束时的统一结算（严禁在 CommandEnded 反应器内直接开事务改图，统一推迟至 Application.Idle 执行）
         private void Doc_CommandEnded(object sender, CommandEventArgs e)
         {
-            string cmdName = e?.GlobalCommandName?.Trim().TrimStart('_');
-            if (!string.IsNullOrWhiteSpace(cmdName) && palCheckPipe.Instance.IsVisible)
+            try
             {
-                if (string.Equals(cmdName, "U", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(cmdName, "UNDO", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(cmdName, "REDO", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(cmdName, "MREDO", StringComparison.OrdinalIgnoreCase))
+                string cmdName = e?.GlobalCommandName?.Trim().TrimStart('_');
+                if (!string.IsNullOrWhiteSpace(cmdName) && palCheckPipe.Instance.IsVisible)
                 {
-                    if (palCheckPipe.Instance.SyncCadUndoRedoCommand(cmdName))
+                    if (string.Equals(cmdName, "U", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cmdName, "UNDO", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cmdName, "REDO", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cmdName, "MREDO", StringComparison.OrdinalIgnoreCase))
                     {
+                        _pendingCadUndoRedoCmd = cmdName;
+                        _pendingCadUndoRedoDb = (sender as Document)?.Database ?? _currentDb;
+                        Application.Idle -= SafeRefreshPalette_Idle;
+                        Application.Idle += SafeRefreshPalette_Idle;
                         return;
                     }
                 }
-            }
 
-            if (_changedObjectIds != null && _changedObjectIds.Count > 0)
+                if (_changedObjectIds != null && _changedObjectIds.Count > 0)
+                {
+                    Application.Idle -= SafeRefreshPalette_Idle;
+                    Application.Idle += SafeRefreshPalette_Idle;
+                }
+            }
+            catch (Exception ex)
             {
-                Application.Idle -= SafeRefreshPalette_Idle;
-                Application.Idle += SafeRefreshPalette_Idle;
+                Logger.Error(ex, "PaletteRefreshManager.Doc_CommandEnded 回调执行异常");
             }
         }
 
         private static void SafeRefreshPalette_Idle(object sender, EventArgs e)
         {
-            Application.Idle -= SafeRefreshPalette_Idle;
-        
-            Document doc = Application.DocumentManager.MdiActiveDocument;
-            if (doc?.Database == null)
-                return;
+            try { Application.Idle -= SafeRefreshPalette_Idle; } catch { }
 
-            if (_xrefLayerStateChanged)
+            try
             {
-                _xrefLayerStateChanged = false;
-                if (palCheckPipe.Instance.IsVisible)
+                Document doc = Application.DocumentManager?.MdiActiveDocument;
+                if (doc == null || doc.IsDisposed || doc.Database == null || doc.Database.IsDisposed)
                 {
-                    palCheckPipe.Instance.SyncReferenceXrefToolbarState(doc.Database);
+                    _pendingCadUndoRedoCmd = null;
+                    _pendingCadUndoRedoDb = null;
+                    return;
                 }
-            }
 
-            if (_changedObjectIds == null || _changedObjectIds.Count == 0) return;
-
-            // 1. 把收集到的 ID 拿出来（仅保留属于当前活动文档 Database 的有效 ObjectId），并立刻清空集合
-            List<ObjectId> idsToProcess = _changedObjectIds
-                .Where(id => !id.IsNull && id.Database == doc.Database)
-                .ToList();
-
-            var affectedByRuleId = new Dictionary<string, List<ObjectId>>(StringComparer.OrdinalIgnoreCase);
-            if (_changedObjectIdsByRuleId != null)
-            {
-                foreach (var kvp in _changedObjectIdsByRuleId)
+                if (!string.IsNullOrWhiteSpace(_pendingCadUndoRedoCmd))
                 {
-                    if (string.IsNullOrWhiteSpace(kvp.Key) || kvp.Value == null)
-                        continue;
+                    string pendingCmd = _pendingCadUndoRedoCmd;
+                    AcadDb.Database pendingDb = _pendingCadUndoRedoDb;
+                    _pendingCadUndoRedoCmd = null;
+                    _pendingCadUndoRedoDb = null;
 
-                    var validRuleIds = kvp.Value
-                        .Where(id => !id.IsNull && id.Database == doc.Database)
-                        .Distinct()
-                        .ToList();
-                    if (validRuleIds.Count > 0)
+                    if (palCheckPipe.Instance.IsVisible &&
+                        string.IsNullOrEmpty(doc.CommandInProgress) &&
+                        (pendingDb == null || Core.Maintenance.WorkbenchXrefManager.IsSameDatabase(pendingDb, doc.Database)))
                     {
-                        affectedByRuleId[kvp.Key] = validRuleIds;
+                        if (palCheckPipe.Instance.SyncCadUndoRedoCommand(pendingCmd))
+                        {
+                            _changedObjectIds?.Clear();
+                            _changedObjectIdsByRuleId?.Clear();
+                            return;
+                        }
                     }
                 }
-                _changedObjectIdsByRuleId.Clear();
+
+                if (_xrefLayerStateChanged)
+                {
+                    _xrefLayerStateChanged = false;
+                    if (palCheckPipe.Instance.IsVisible)
+                    {
+                        palCheckPipe.Instance.SyncReferenceXrefToolbarState(doc.Database);
+                    }
+                }
+
+                if (_changedObjectIds == null || _changedObjectIds.Count == 0) return;
+
+                // 1. 把收集到的 ID 拿出来（仅保留属于当前活动文档 Database 的有效 ObjectId），并立刻清空集合
+                List<ObjectId> idsToProcess = _changedObjectIds
+                    .Where(id => !id.IsNull && id.IsValid && Core.Maintenance.WorkbenchXrefManager.IsSameDatabase(id.Database, doc.Database))
+                    .ToList();
+
+                var affectedByRuleId = new Dictionary<string, List<ObjectId>>(StringComparer.OrdinalIgnoreCase);
+                if (_changedObjectIdsByRuleId != null)
+                {
+                    foreach (var kvp in _changedObjectIdsByRuleId)
+                    {
+                        if (string.IsNullOrWhiteSpace(kvp.Key) || kvp.Value == null)
+                            continue;
+
+                        var validRuleIds = kvp.Value
+                            .Where(id => !id.IsNull && id.IsValid && Core.Maintenance.WorkbenchXrefManager.IsSameDatabase(id.Database, doc.Database))
+                            .Distinct()
+                            .ToList();
+                        if (validRuleIds.Count > 0)
+                        {
+                            affectedByRuleId[kvp.Key] = validRuleIds;
+                        }
+                    }
+                    _changedObjectIdsByRuleId.Clear();
+                }
+
+                _changedObjectIds.Clear();
+
+                if (idsToProcess.Count == 0) return;
+
+                // 2. 触发面板表格的局部增量重算与单行刷新（仅重算真正受图元变更影响的规则）
+                GraphicManager.RefreshDataGrid(doc, idsToProcess, affectedByRuleId);
             }
-
-            _changedObjectIds.Clear();
-
-            if (idsToProcess.Count == 0) return;
-
-            // 2. 触发面板表格的局部增量重算与单行刷新（仅重算真正受图元变更影响的规则）
-            GraphicManager.RefreshDataGrid(doc, idsToProcess, affectedByRuleId);
+            catch (Exception ex)
+            {
+                Logger.Error(ex, "PaletteRefreshManager.SafeRefreshPalette_Idle 空闲刷新异常");
+            }
         }
     }
 }

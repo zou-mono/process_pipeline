@@ -33,13 +33,23 @@ namespace process_pipeline.Core
 
         private void AcadApp_SystemVariableChanged(object sender, Autodesk.AutoCAD.ApplicationServices.SystemVariableChangedEventArgs e)
         {
-            if (e.Name.Equals("COLORTHEME", StringComparison.OrdinalIgnoreCase))
+            try
             {
-                // 使用 Background 优先级异步调度，避免在 AutoCAD 原生 SysVarReactor 广播栈中
-                // 与 AcLayer.dll (LayerManagerControl.SyncTheme) 同步竞争 Win32 GDI/ImageList 上下文
-                AssociatedObject?.Dispatcher.BeginInvoke(
-                    new Action(() => CadThemes.ApplyCadTheme(AssociatedObject)),
-                    System.Windows.Threading.DispatcherPriority.Background);
+                if (e != null && string.Equals(e.Name, "COLORTHEME", StringComparison.OrdinalIgnoreCase))
+                {
+                    // 使用 Background 优先级异步调度，避免在 AutoCAD 原生 SysVarReactor 广播栈中
+                    // 与 AcLayer.dll (LayerManagerControl.SyncTheme) 同步竞争 Win32 GDI/ImageList 上下文
+                    AssociatedObject?.Dispatcher?.BeginInvoke(
+                        new Action(() =>
+                        {
+                            try { if (AssociatedObject != null) CadThemes.ApplyCadTheme(AssociatedObject); } catch { }
+                        }),
+                        System.Windows.Threading.DispatcherPriority.Background);
+                }
+            }
+            catch
+            {
+                // 严防异常穿透回 AutoCAD SysVarReactor
             }
         }
     }
@@ -84,15 +94,23 @@ namespace process_pipeline.Core
 
         private void DocumentManager_DocumentActivated(object sender, Autodesk.AutoCAD.ApplicationServices.DocumentCollectionEventArgs e)
         {
-            AttachToDocument(e?.Document ?? AcadApp.DocumentManager?.MdiActiveDocument);
+            try
+            {
+                AttachToDocument(e?.Document ?? AcadApp.DocumentManager?.MdiActiveDocument);
+            }
+            catch { }
         }
 
         private void DocumentManager_DocumentToBeDestroyed(object sender, Autodesk.AutoCAD.ApplicationServices.DocumentCollectionEventArgs e)
         {
-            if (e?.Document != null && Equals(_subscribedDocument, e.Document))
+            try
             {
-                AttachToDocument(null);
+                if (e?.Document != null && Equals(_subscribedDocument, e.Document))
+                {
+                    AttachToDocument(null);
+                }
             }
+            catch { }
         }
 
         private void AttachToDocument(Autodesk.AutoCAD.ApplicationServices.Document doc)
@@ -129,25 +147,32 @@ namespace process_pipeline.Core
 
         private void Editor_ImpliedSelectionChanged(object sender, EventArgs e)
         {
-            // 【关键修复】增加严格的空值保护
-            if (OnCadSelectionChanged == null) 
-                return;
-
-            AssociatedObject.Dispatcher.Invoke(() =>
+            try
             {
-                try
+                if (AssociatedObject == null)
+                    return;
+
+                // 统一使用非阻塞 BeginInvoke 推迟至 WPF 背景消息队列，严禁在 AutoCAD 选择集事件内同步阻塞 Dispatcher.Invoke
+                AssociatedObject.Dispatcher?.BeginInvoke(new Action(() =>
                 {
-                    if (OnCadSelectionChanged.CanExecute(null))
+                    try
                     {
-                        OnCadSelectionChanged.Execute(null);
+                        ICommand cmd = OnCadSelectionChanged;
+                        if (cmd != null && cmd.CanExecute(null))
+                        {
+                            cmd.Execute(null);
+                        }
                     }
-                }
-                catch (Exception ex)
-                {
-                    // 防止 Behavior 崩溃整个面板
-                    System.Diagnostics.Debug.WriteLine($"CadSelectionSyncBehavior 执行失败: {ex.Message}");
-                }
-            });
+                    catch (Exception ex)
+                    {
+                        NLog.LogManager.GetCurrentClassLogger().Error(ex, "CadSelectionSyncBehavior 异步命令执行失败");
+                    }
+                }), System.Windows.Threading.DispatcherPriority.Background);
+            }
+            catch (Exception ex)
+            {
+                NLog.LogManager.GetCurrentClassLogger().Error(ex, "CadSelectionSyncBehavior.Editor_ImpliedSelectionChanged 调度异常");
+            }
         }
     }
 }
