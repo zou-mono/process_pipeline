@@ -1230,6 +1230,71 @@ namespace Cad.Plugin
                         AssertTrue(
                             zoomEmptySafe && sideDbUsedInside && exceptionCaught && workingDbValidAfter,
                             $"[BUG-11 步骤2回归] zoomEmptySafe={zoomEmptySafe}({zoomErr}), sideDbUsed={sideDbUsedInside}, exCaught={exceptionCaught}, workingDbRestored={workingDbValidAfter}");
+
+                        // 5) [BUG-12 回归] 退化单点/零长度管线（模拟 Handle=184）双击跳转定位与瞬态高亮验证
+                        var hostDoc12 = Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager.MdiActiveDocument;
+                        if (hostDoc12 != null && hostDoc12.Database != null && hostDoc12.Editor != null)
+                        {
+                            ObjectId degPlId = ObjectId.Null;
+                            string degHandle = string.Empty;
+                            const double TargetX = 12345.6;
+                            const double TargetY = 67890.2;
+                            using (Transaction trDeg = hostDoc12.Database.TransactionManager.StartTransaction())
+                            {
+                                var btDeg = (BlockTable)trDeg.GetObject(hostDoc12.Database.BlockTableId, OpenMode.ForRead);
+                                var msDeg = (BlockTableRecord)trDeg.GetObject(btDeg[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+                                var degPl = new Polyline(2);
+                                degPl.AddVertexAt(0, new Autodesk.AutoCAD.Geometry.Point2d(TargetX, TargetY), 0, 0, 0);
+                                degPl.AddVertexAt(1, new Autodesk.AutoCAD.Geometry.Point2d(TargetX, TargetY), 0, 0, 0);
+                                degPl.SetDatabaseDefaults(hostDoc12.Database);
+                                degPlId = msDeg.AppendEntity(degPl);
+                                trDeg.AddNewlyCreatedDBObject(degPl, true);
+                                degHandle = degPl.Handle.ToString();
+                                trDeg.Commit();
+                            }
+
+                            var selector12 = new process_pipeline.Commands.SelectByHandleService(hostDoc12.Database, hostDoc12.Editor);
+                            selector12.SelectByHandles(new[] { degPlId }, bZoomToExtent: true);
+
+                            bool viewCenteredOk = false;
+                            bool viewSizeOk = false;
+                            using (ViewTableRecord curView = hostDoc12.Editor.GetCurrentView())
+                            {
+                                viewCenteredOk = Math.Abs(curView.CenterPoint.X - TargetX) < 1e-2 &&
+                                                 Math.Abs(curView.CenterPoint.Y - TargetY) < 1e-2;
+                                viewSizeOk = curView.Width >= 20.0 && curView.Height >= 20.0;
+                            }
+
+                            var degIssue = new CheckIssueItem
+                            {
+                                IssueId = $"PLAN_DEGENERATE:{degHandle}:0",
+                                RuleId = "PLAN_DATA_CHECK",
+                                RuleName = "规划数据核查",
+                                TargetObjectId = degPlId,
+                                TargetHandle = degHandle,
+                                Status = IssueReviewStatus.Pending,
+                                Description = $"退化零长度管线 (Handle={degHandle})"
+                            };
+                            process_pipeline.Utils.GraphicManager.DrawIssueHighlights(hostDoc12.Database, new[] { degIssue });
+                            bool hasTransientRing = process_pipeline.Utils.GraphicManager.ActiveTransientCount > 0;
+                            bool hasBadge = process_pipeline.Utils.GraphicManager.ActiveTransientBadges
+                                .Any(b => b.LabelText != null && b.LabelText.IndexOf(degHandle, StringComparison.OrdinalIgnoreCase) >= 0);
+                            process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphics();
+
+                            // 清理测试用退化图元
+                            using (Transaction trClean = hostDoc12.Database.TransactionManager.StartTransaction())
+                            {
+                                if (trClean.GetObject(degPlId, OpenMode.ForWrite, false) is Entity entClean)
+                                {
+                                    entClean.Erase(true);
+                                }
+                                trClean.Commit();
+                            }
+
+                            AssertTrue(
+                                viewCenteredOk && viewSizeOk && hasTransientRing && hasBadge,
+                                $"[BUG-12 回归-退化零长度管线定位与高亮] centered={viewCenteredOk}, sizeOk={viewSizeOk}, ring={hasTransientRing}, badge={hasBadge}");
+                        }
                     }
                 }
                 finally

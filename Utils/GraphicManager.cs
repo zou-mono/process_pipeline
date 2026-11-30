@@ -1381,6 +1381,25 @@ namespace process_pipeline.Utils
                         ln.StartPoint.Z);
                     return true;
                 }
+                if (ent is Autodesk.AutoCAD.DatabaseServices.Polyline pl && pl.NumberOfVertices > 0)
+                {
+                    anchor = pl.GetPoint3dAt(0);
+                    return true;
+                }
+                if (ent is Curve c)
+                {
+                    try
+                    {
+                        anchor = c.StartPoint;
+                        return true;
+                    }
+                    catch { }
+                }
+                if (ent is DBPoint dbPt)
+                {
+                    anchor = dbPt.Position;
+                    return true;
+                }
             }
 
             return false;
@@ -1612,37 +1631,47 @@ namespace process_pipeline.Utils
 
             try
             {
-                if (ent is Autodesk.AutoCAD.DatabaseServices.Polyline pl && pl.NumberOfVertices >= 2)
+                if (ent is Autodesk.AutoCAD.DatabaseServices.Polyline pl)
                 {
-                    int segCount = pl.Closed ? pl.NumberOfVertices : pl.NumberOfVertices - 1;
-                    var sampledPts = new List<Point3d>(segCount + 1);
-                    for (int i = 0; i < segCount; i++)
+                    if (pl.NumberOfVertices >= 2)
                     {
-                        SegmentType segType = pl.GetSegmentType(i);
-                        if (segType == SegmentType.Line)
+                        int segCount = pl.Closed ? pl.NumberOfVertices : pl.NumberOfVertices - 1;
+                        var sampledPts = new List<Point3d>(segCount + 1);
+                        for (int i = 0; i < segCount; i++)
                         {
-                            LineSegment3d seg = pl.GetLineSegmentAt(i);
-                            if (sampledPts.Count == 0 || sampledPts[sampledPts.Count - 1].DistanceTo(seg.StartPoint) > 1e-4)
-                                sampledPts.Add(seg.StartPoint);
-                            if (sampledPts[sampledPts.Count - 1].DistanceTo(seg.EndPoint) > 1e-4)
-                                sampledPts.Add(seg.EndPoint);
-                        }
-                        else if (segType == SegmentType.Arc)
-                        {
-                            CircularArc3d arc = pl.GetArcSegmentAt(i);
-                            PointOnCurve3d[] arcPts = arc.GetSamplePoints(13);
-                            for (int k = 0; k < arcPts.Length; k++)
+                            SegmentType segType = pl.GetSegmentType(i);
+                            if (segType == SegmentType.Line)
                             {
-                                Point3d p = arcPts[k].Point;
-                                if (sampledPts.Count == 0 || sampledPts[sampledPts.Count - 1].DistanceTo(p) > 1e-4)
-                                    sampledPts.Add(p);
+                                LineSegment3d seg = pl.GetLineSegmentAt(i);
+                                if (sampledPts.Count == 0 || sampledPts[sampledPts.Count - 1].DistanceTo(seg.StartPoint) > 1e-4)
+                                    sampledPts.Add(seg.StartPoint);
+                                if (sampledPts[sampledPts.Count - 1].DistanceTo(seg.EndPoint) > 1e-4)
+                                    sampledPts.Add(seg.EndPoint);
                             }
+                            else if (segType == SegmentType.Arc)
+                            {
+                                CircularArc3d arc = pl.GetArcSegmentAt(i);
+                                PointOnCurve3d[] arcPts = arc.GetSamplePoints(13);
+                                for (int k = 0; k < arcPts.Length; k++)
+                                {
+                                    Point3d p = arcPts[k].Point;
+                                    if (sampledPts.Count == 0 || sampledPts[sampledPts.Count - 1].DistanceTo(p) > 1e-4)
+                                        sampledPts.Add(p);
+                                }
+                            }
+                        }
+
+                        if (sampledPts.Count >= 2)
+                        {
+                            AddScreenConstantPolyline(sampledPts, colorIndex, pixelThickness: 3.0, isClosed: pl.Closed, useScreenConstantStyle: useScreenConstantStyle);
+                            return;
                         }
                     }
 
-                    if (sampledPts.Count >= 2)
+                    // 退化零长度/单顶点多段线（如 Handle=184）：在该点绘制清晰定位圆环，避免双击跳转后图面不可见
+                    if (pl.NumberOfVertices > 0)
                     {
-                        AddScreenConstantPolyline(sampledPts, colorIndex, pixelThickness: 3.0, isClosed: pl.Closed, useScreenConstantStyle: useScreenConstantStyle);
+                        AddScreenConstantCircle(pl.GetPoint3dAt(0), radius: 1.5, colorIndex, pixelThickness: 2.5, useScreenConstantStyle: useScreenConstantStyle);
                     }
                     return;
                 }
@@ -1653,6 +1682,16 @@ namespace process_pipeline.Utils
                     {
                         AddScreenConstantPolyline(new[] { ln.StartPoint, ln.EndPoint }, colorIndex, pixelThickness: 3.0, isClosed: false, useScreenConstantStyle: useScreenConstantStyle);
                     }
+                    else
+                    {
+                        AddScreenConstantCircle(ln.StartPoint, radius: 1.5, colorIndex, pixelThickness: 2.5, useScreenConstantStyle: useScreenConstantStyle);
+                    }
+                    return;
+                }
+
+                if (ent is DBPoint dbPt)
+                {
+                    AddScreenConstantCircle(dbPt.Position, radius: 1.5, colorIndex, pixelThickness: 2.5, useScreenConstantStyle: useScreenConstantStyle);
                     return;
                 }
 

@@ -177,13 +177,14 @@ namespace process_pipeline.Geometry
             double maxX = ext.MaxPoint.X;
             double maxY = ext.MaxPoint.Y;
 
-            // 严格拦截未初始化的空 Extents3d（默认 Min=+1e20, Max=-1e20）或非有限坐标，防止传入负视口宽度引发崩溃
+            // 严格拦截未初始化的空 Extents3d（默认全零或 Min=+1e20, Max=-1e20）或非有限坐标，防止传入负视口宽度引发崩溃；
+            // 同时允许非原点的合法单点包围盒（如退化零长度管线 Handle=184），按最小视野跨度平滑定位。
             if (double.IsNaN(minX) || double.IsInfinity(minX) ||
                 double.IsNaN(minY) || double.IsInfinity(minY) ||
                 double.IsNaN(maxX) || double.IsInfinity(maxX) ||
                 double.IsNaN(maxY) || double.IsInfinity(maxY) ||
                 maxX < minX || maxY < minY ||
-                ext.MinPoint == ext.MaxPoint)
+                (ext.MinPoint == Point3d.Origin && ext.MaxPoint == Point3d.Origin))
             {
                 return;
             }
@@ -201,10 +202,21 @@ namespace process_pipeline.Geometry
                 view.CenterPoint = new Point2d(
                     (minX + maxX) * 0.5,
                     (minY + maxY) * 0.5);
-                double width = (maxX - minX) * margin;
-                double height = (maxY - minY) * margin;
-                view.Width = width < 1e-6 ? 1.0 : width;
-                view.Height = height < 1e-6 ? 1.0 : height;
+                double rawWidth = maxX - minX;
+                double rawHeight = maxY - minY;
+                if (rawWidth < 1e-6 && rawHeight < 1e-6)
+                {
+                    // 单点/退化零长度图元：给予 20m 默认视野跨度，便于同时看清目标点及周边管线上下文
+                    view.Width = 20.0;
+                    view.Height = 20.0;
+                }
+                else
+                {
+                    double width = rawWidth * margin;
+                    double height = rawHeight * margin;
+                    view.Width = width < 1e-6 ? Math.Max(height, 1.0) : width;
+                    view.Height = height < 1e-6 ? Math.Max(width, 1.0) : height;
+                }
                 ed.SetCurrentView(view);
             }
         }

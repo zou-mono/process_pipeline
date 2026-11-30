@@ -119,6 +119,7 @@ namespace process_pipeline.Commands
                 var seenIds = new HashSet<ObjectId>();
 
                 Extents3d totalExtents = new Extents3d();
+                bool hasExtents = false;
                 bool hasValidEntity = false;
 
                 using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(Db))
@@ -139,7 +140,7 @@ namespace process_pipeline.Commands
                                 expandedIds.Add(oid);
                                 if (bZoomToExtent)
                                 {
-                                    try { totalExtents.AddExtents(ent.GeometricExtents); } catch { }
+                                    TryAccumulateEntityExtents(ent, ref totalExtents, ref hasExtents);
                                 }
                                 hasValidEntity = true;
                             }
@@ -171,7 +172,7 @@ namespace process_pipeline.Commands
                                                     expandedIds.Add(mid);
                                                     if (bZoomToExtent)
                                                     {
-                                                        try { totalExtents.AddExtents(memberEnt.GeometricExtents); } catch { }
+                                                        TryAccumulateEntityExtents(memberEnt, ref totalExtents, ref hasExtents);
                                                     }
                                                     hasValidEntity = true;
                                                 }
@@ -194,7 +195,7 @@ namespace process_pipeline.Commands
 
                                 if (tr.GetObject(zId, OpenMode.ForRead, false) is Entity zoomEnt)
                                 {
-                                    try { totalExtents.AddExtents(zoomEnt.GeometricExtents); } catch { }
+                                    TryAccumulateEntityExtents(zoomEnt, ref totalExtents, ref hasExtents);
                                 }
                             }
                         }
@@ -219,8 +220,22 @@ namespace process_pipeline.Commands
                         Ed.SetImpliedSelection(objectIds);
                     }
 
-                    if (bZoomToExtent)
+                    if (bZoomToExtent && hasExtents)
                     {
+                        // 对退化为零长度/单点的图元（如 Handle=184），自动以该点为中心外扩 ±15m 视野框，避免单点被过滤或缩得过近
+                        double dx = totalExtents.MaxPoint.X - totalExtents.MinPoint.X;
+                        double dy = totalExtents.MaxPoint.Y - totalExtents.MinPoint.Y;
+                        if (dx < 1e-4 && dy < 1e-4)
+                        {
+                            const double DegenerateHalfSpan = 15.0;
+                            double cx = (totalExtents.MinPoint.X + totalExtents.MaxPoint.X) * 0.5;
+                            double cy = (totalExtents.MinPoint.Y + totalExtents.MaxPoint.Y) * 0.5;
+                            double cz = (totalExtents.MinPoint.Z + totalExtents.MaxPoint.Z) * 0.5;
+                            totalExtents = new Extents3d(
+                                new Point3d(cx - DegenerateHalfSpan, cy - DegenerateHalfSpan, cz),
+                                new Point3d(cx + DegenerateHalfSpan, cy + DegenerateHalfSpan, cz));
+                        }
+
                         Ed.ZoomToExtents(totalExtents);
                     }
 
@@ -231,6 +246,112 @@ namespace process_pipeline.Commands
             {
                 Ed.WriteMessage($"\n操作失败：{ex.Message}");
             }
+        }
+
+        private static bool TryAccumulateEntityExtents(Entity ent, ref Extents3d totalExtents, ref bool hasExtents)
+        {
+            if (ent == null)
+                return false;
+
+            Extents3d entExt = default;
+            bool gotExt = false;
+
+            try
+            {
+                Extents3d rawExt = ent.GeometricExtents;
+                if (IsFiniteExtents(rawExt))
+                {
+                    entExt = rawExt;
+                    gotExt = true;
+                }
+            }
+            catch
+            {
+                // 单顶点多段线或零长度曲线调用 GeometricExtents 可能抛 eNullExtents，回退提取代表点
+            }
+
+            if (!gotExt && TryExtractFallbackPoint(ent, out Point3d pt))
+            {
+                entExt = new Extents3d(pt, pt);
+                gotExt = true;
+            }
+
+            if (!gotExt)
+                return false;
+
+            if (!hasExtents)
+            {
+                totalExtents = entExt;
+                hasExtents = true;
+            }
+            else
+            {
+                totalExtents.AddExtents(entExt);
+            }
+            return true;
+        }
+
+        private static bool IsFiniteExtents(Extents3d ext)
+        {
+            return !double.IsNaN(ext.MinPoint.X) && !double.IsInfinity(ext.MinPoint.X) &&
+                   !double.IsNaN(ext.MinPoint.Y) && !double.IsInfinity(ext.MinPoint.Y) &&
+                   !double.IsNaN(ext.MaxPoint.X) && !double.IsInfinity(ext.MaxPoint.X) &&
+                   !double.IsNaN(ext.MaxPoint.Y) && !double.IsInfinity(ext.MaxPoint.Y) &&
+                   ext.MaxPoint.X >= ext.MinPoint.X &&
+                   ext.MaxPoint.Y >= ext.MinPoint.Y;
+        }
+
+        private static bool TryExtractFallbackPoint(Entity ent, out Point3d point)
+        {
+            point = Point3d.Origin;
+            if (ent == null)
+                return false;
+
+            try
+            {
+                if (ent is Polyline pl && pl.NumberOfVertices > 0)
+                {
+                    point = pl.GetPoint3dAt(0);
+                    return IsFinitePoint(point);
+                }
+                if (ent is Curve curve)
+                {
+                    point = curve.StartPoint;
+                    return IsFinitePoint(point);
+                }
+                if (ent is DBPoint dbPt)
+                {
+                    point = dbPt.Position;
+                    return IsFinitePoint(point);
+                }
+                if (ent is BlockReference br)
+                {
+                    point = br.Position;
+                    return IsFinitePoint(point);
+                }
+                if (ent is DBText txt)
+                {
+                    point = txt.Position;
+                    return IsFinitePoint(point);
+                }
+                if (ent is MText mtxt)
+                {
+                    point = mtxt.Location;
+                    return IsFinitePoint(point);
+                }
+            }
+            catch
+            {
+                // 忽略异常图元几何提取错误
+            }
+
+            return false;
+        }
+
+        private static bool IsFinitePoint(Point3d pt)
+        {
+            return !double.IsNaN(pt.X) && !double.IsInfinity(pt.X) &&
+                   !double.IsNaN(pt.Y) && !double.IsInfinity(pt.Y);
         }
     }
 }
