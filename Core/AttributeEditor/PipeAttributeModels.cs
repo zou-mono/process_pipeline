@@ -452,8 +452,8 @@ namespace process_pipeline.Core.AttributeEditor
                 if (ms == null)
                     return snapshot;
 
-                // 1. 收集图纸中现有 ws 属性块索引（Handle -> BlockReference ObjectId & 属性值）
-                var blocksByHandle = new Dictionary<string, (ObjectId BlockId, Dictionary<string, string> Values)>(
+                // 1. 收集图纸中现有 ws 属性块索引（Handle -> BlockReference ObjectId & 属性值 & 持久化状态）
+                var blocksByHandle = new Dictionary<string, (ObjectId BlockId, Dictionary<string, string> Values, Dictionary<string, PipeAttributeFieldState> PersistedStates)>(
                     StringComparer.OrdinalIgnoreCase);
                 var pipeHandleToBlockHandleFromGroup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
@@ -475,7 +475,10 @@ namespace process_pipeline.Core.AttributeEditor
                         if (string.Equals(brName, blockName, StringComparison.OrdinalIgnoreCase))
                         {
                             string bh = br.Handle.ToString();
-                            blocksByHandle[bh] = (br.ObjectId, ReadBlockAttributes(tr, br));
+                            blocksByHandle[bh] = (
+                                br.ObjectId,
+                                ReadBlockAttributes(tr, br),
+                                PipeAttributeStateXDataCodec.ReadFieldStates(br));
                         }
                         continue;
                     }
@@ -521,11 +524,13 @@ namespace process_pipeline.Core.AttributeEditor
 
                     ObjectId blockId = ObjectId.Null;
                     Dictionary<string, string> blockValues = null;
+                    Dictionary<string, PipeAttributeFieldState> persistedStates = null;
                     if (!string.IsNullOrEmpty(boundBlockHandle) &&
                         blocksByHandle.TryGetValue(boundBlockHandle, out var blkInfo))
                     {
                         blockId = blkInfo.BlockId;
                         blockValues = blkInfo.Values;
+                        persistedStates = blkInfo.PersistedStates;
                     }
 
                     var record = BuildBasicRecord(
@@ -536,6 +541,7 @@ namespace process_pipeline.Core.AttributeEditor
                         blockId,
                         boundBlockHandle,
                         blockValues,
+                        persistedStates,
                         schemas);
 
                     snapshot.Records.Add(record);
@@ -557,6 +563,7 @@ namespace process_pipeline.Core.AttributeEditor
             ObjectId blockId,
             string blockHandle,
             Dictionary<string, string> existingBlockValues,
+            Dictionary<string, PipeAttributeFieldState> persistedStates,
             List<PipeAttributeFieldSchema> schemas)
         {
             bool hasBlock = !blockId.IsNull && existingBlockValues != null;
@@ -574,11 +581,23 @@ namespace process_pipeline.Core.AttributeEditor
                     existingBlockValues.TryGetValue(schema.Tag, out string blockVal))
                 {
                     value = blockVal?.Trim() ?? string.Empty;
+                    PipeAttributeFieldState savedState = PipeAttributeFieldState.Inherited;
+                    bool hasPersisted = persistedStates != null &&
+                                        persistedStates.TryGetValue(schema.Tag, out savedState);
                     if (isRequired && IsMissingRequiredValue(schema.Tag, value))
                     {
                         state = PipeAttributeFieldState.MissingOrConflict;
                         sourceSummary = $"图纸属性块 [{blockHandle}] 该必填项为空或无效，待补充";
                         missingRequiredTags.Add(schema.Tag);
+                    }
+                    else if (hasPersisted)
+                    {
+                        state = savedState;
+                        sourceSummary = $"读取自图纸属性块 [{blockHandle}]（持久化状态：{savedState}）";
+                        if (savedState == PipeAttributeFieldState.MissingOrConflict)
+                        {
+                            missingRequiredTags.Add(schema.Tag);
+                        }
                     }
                     else if (IsPlaceholderDefaultValue(schema.Tag, value))
                     {
@@ -696,7 +715,7 @@ namespace process_pipeline.Core.AttributeEditor
             string pipeHandle,
             string linkedHandle,
             Dictionary<string, string> groupMap,
-            Dictionary<string, (ObjectId BlockId, Dictionary<string, string> Values)> blocksByHandle)
+            Dictionary<string, (ObjectId BlockId, Dictionary<string, string> Values, Dictionary<string, PipeAttributeFieldState> PersistedStates)> blocksByHandle)
         {
             if (groupMap.TryGetValue(pipeHandle, out string fromGroup) &&
                 blocksByHandle.ContainsKey(fromGroup))
@@ -715,7 +734,7 @@ namespace process_pipeline.Core.AttributeEditor
         private static void CollectPipeToBlockGroupMappings(
             OpenCloseTransaction tr,
             Database db,
-            Dictionary<string, (ObjectId BlockId, Dictionary<string, string> Values)> blocksByHandle,
+            Dictionary<string, (ObjectId BlockId, Dictionary<string, string> Values, Dictionary<string, PipeAttributeFieldState> PersistedStates)> blocksByHandle,
             Dictionary<string, string> pipeHandleToBlockHandle)
         {
             if (blocksByHandle.Count == 0)

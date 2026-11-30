@@ -345,6 +345,56 @@ namespace process_pipeline.Core.Maintenance
             return HasBlockDefinition(targetWorkDb, blockName);
         }
 
+        /// <summary>
+        /// 将专业属性块定义内部的非文字辅助几何图元颜色统一设为 ByBlock（随块），
+        /// 保证 BlockReference 设为 ByLayer 时保持原样，设为状态高亮 ACI 色时每个块实例可独立变色（Stage 12 里程碑 12.5）。
+        /// </summary>
+        public static void EnsureBlockGeometrySupportsByBlockColor(Database targetDb, string blockName)
+        {
+            if (targetDb == null || string.IsNullOrWhiteSpace(blockName))
+                return;
+
+            using (Transaction tr = targetDb.TransactionManager.StartTransaction())
+            {
+                BlockTable bt = tr.GetObject(targetDb.BlockTableId, OpenMode.ForRead) as BlockTable;
+                if (bt == null || !bt.Has(blockName.Trim()))
+                {
+                    tr.Commit();
+                    return;
+                }
+
+                ObjectId btrId = bt[blockName.Trim()];
+                if (btrId.IsNull || btrId.IsErased)
+                {
+                    tr.Commit();
+                    return;
+                }
+
+                BlockTableRecord btr = tr.GetObject(btrId, OpenMode.ForRead) as BlockTableRecord;
+                if (btr != null)
+                {
+                    Color byBlock = Color.FromColorIndex(ColorMethod.ByBlock, 0);
+                    foreach (ObjectId entId in btr)
+                    {
+                        if (entId.IsNull || entId.IsErased)
+                            continue;
+
+                        Entity ent = tr.GetObject(entId, OpenMode.ForRead, false) as Entity;
+                        if (ent == null || ent.IsErased || ent is AttributeDefinition)
+                            continue;
+
+                        if (ent.Color == null || !ent.Color.IsByBlock)
+                        {
+                            ent.UpgradeOpen();
+                            ent.Color = byBlock;
+                        }
+                    }
+                }
+
+                tr.Commit();
+            }
+        }
+
         /// <inheritdoc />
         public ObjectId CreateAndBindAttributeBlock(
             Database targetDb,

@@ -12,6 +12,188 @@ using process_pipeline.Geometry;
 namespace process_pipeline.Core.AttributeEditor
 {
     /// <summary>
+    /// UI 属性面板与 CAD 图纸 ws 块参考双端统一四色 ACI 映射编解码器（Stage 12 里程碑 12.5）。
+    /// </summary>
+    public static class PipeAttributeColorCodec
+    {
+        public const short AciInherited = 8;       // 中灰：直接继承无修改
+        public const short AciAutoMatched = 3;     // 亮绿：自动匹配成功待核查
+        public const short AciDefaultPending = 40; // 琥珀橙黄：仅填默认值待补全
+        public const short AciMissing = 1;         // 警示红：有问题无法自动匹配
+
+        public static short ToAci(PipeAttributeFieldState state)
+        {
+            switch (state)
+            {
+                case PipeAttributeFieldState.AutoMatched: return AciAutoMatched;
+                case PipeAttributeFieldState.DefaultPending: return AciDefaultPending;
+                case PipeAttributeFieldState.MissingOrConflict: return AciMissing;
+                default: return AciInherited;
+            }
+        }
+
+        public static Color ToCadColor(PipeAttributeFieldState state)
+        {
+            return Color.FromColorIndex(ColorMethod.ByAci, ToAci(state));
+        }
+
+        /// <summary>
+        /// 按最需人工关注优先级聚合整块 ws 属性块参考颜色：
+        /// 无法自动匹配（红 ACI 1）＞ 默认待补全（橙 ACI 40）＞ 自动匹配待核查（绿 ACI 3）＞ 直接继承无修改（灰 ACI 8）。
+        /// </summary>
+        public static PipeAttributeFieldState ResolveBlockRollupState(IEnumerable<PipeAttributeFieldEntry> fields)
+        {
+            PipeAttributeFieldState highest = PipeAttributeFieldState.Inherited;
+            if (fields == null)
+                return highest;
+
+            foreach (var f in fields)
+            {
+                if (f != null && (int)f.State > (int)highest)
+                {
+                    highest = f.State;
+                }
+            }
+            return highest;
+        }
+    }
+
+    /// <summary>
+    /// 属性块字段四色状态扩展数据（XData: PIPE_ATTR_STATE）编解码器：确保关闭图纸重新打开后双端状态颜色完整保留。
+    /// </summary>
+    public static class PipeAttributeStateXDataCodec
+    {
+        public const string RegAppName = "PIPE_ATTR_STATE";
+        private const int MaxChunkLength = 200;
+
+        public static void EnsureRegAppRegistered(Database db, Transaction tr)
+        {
+            if (db == null || tr == null) return;
+            RegAppTable rat = tr.GetObject(db.RegAppTableId, OpenMode.ForRead) as RegAppTable;
+            if (rat == null || rat.Has(RegAppName)) return;
+
+            rat.UpgradeOpen();
+            var rec = new RegAppTableRecord { Name = RegAppName };
+            rat.Add(rec);
+            tr.AddNewlyCreatedDBObject(rec, true);
+        }
+
+        public static void WriteFieldStates(Database db, Transaction tr, DBObject blockObj, IDictionary<string, PipeAttributeFieldState> fieldStates)
+        {
+            if (db == null || tr == null || blockObj == null)
+                return;
+
+            EnsureRegAppRegistered(db, tr);
+
+            if (fieldStates == null || fieldStates.Count == 0)
+            {
+                using (var clearRb = new ResultBuffer(new TypedValue((int)DxfCode.ExtendedDataRegAppName, RegAppName)))
+                {
+                    blockObj.XData = clearRb;
+                }
+                return;
+            }
+
+            string payload = "v1|" + string.Join(";", fieldStates
+                .Where(kv => !string.IsNullOrWhiteSpace(kv.Key))
+                .Select(kv => $"{kv.Key.Trim()}={EncodeState(kv.Value)}"));
+
+            var values = new List<TypedValue>
+            {
+                new TypedValue((int)DxfCode.ExtendedDataRegAppName, RegAppName)
+            };
+
+            for (int offset = 0; offset < payload.Length; offset += MaxChunkLength)
+            {
+                int len = Math.Min(MaxChunkLength, payload.Length - offset);
+                values.Add(new TypedValue((int)DxfCode.ExtendedDataAsciiString, payload.Substring(offset, len)));
+            }
+
+            using (var rb = new ResultBuffer(values.ToArray()))
+            {
+                blockObj.XData = rb;
+            }
+        }
+
+        public static Dictionary<string, PipeAttributeFieldState> ReadFieldStates(DBObject blockObj)
+        {
+            var result = new Dictionary<string, PipeAttributeFieldState>(StringComparer.OrdinalIgnoreCase);
+            if (blockObj == null)
+                return result;
+
+            try
+            {
+                using (ResultBuffer rb = blockObj.GetXDataForApplication(RegAppName))
+                {
+                    if (rb == null)
+                        return result;
+
+                    var chunks = new List<string>();
+                    foreach (TypedValue tv in rb)
+                    {
+                        if (tv.TypeCode == (int)DxfCode.ExtendedDataAsciiString && tv.Value is string s)
+                        {
+                            chunks.Add(s);
+                        }
+                    }
+
+                    string payload = string.Concat(chunks);
+                    if (string.IsNullOrWhiteSpace(payload))
+                        return result;
+
+                    if (payload.StartsWith("v1|", StringComparison.OrdinalIgnoreCase))
+                    {
+                        payload = payload.Substring(3);
+                    }
+
+                    foreach (string pair in payload.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        int eq = pair.IndexOf('=');
+                        if (eq <= 0 || eq >= pair.Length - 1)
+                            continue;
+
+                        string tag = pair.Substring(0, eq).Trim();
+                        string code = pair.Substring(eq + 1).Trim();
+                        if (!string.IsNullOrEmpty(tag) && TryDecodeState(code, out var state))
+                        {
+                            result[tag] = state;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略异常扩展数据
+            }
+
+            return result;
+        }
+
+        private static string EncodeState(PipeAttributeFieldState state)
+        {
+            switch (state)
+            {
+                case PipeAttributeFieldState.AutoMatched: return "A";
+                case PipeAttributeFieldState.DefaultPending: return "D";
+                case PipeAttributeFieldState.MissingOrConflict: return "M";
+                default: return "I";
+            }
+        }
+
+        private static bool TryDecodeState(string code, out PipeAttributeFieldState state)
+        {
+            switch ((code ?? string.Empty).ToUpperInvariant())
+            {
+                case "I": state = PipeAttributeFieldState.Inherited; return true;
+                case "A": state = PipeAttributeFieldState.AutoMatched; return true;
+                case "D": state = PipeAttributeFieldState.DefaultPending; return true;
+                case "M": state = PipeAttributeFieldState.MissingOrConflict; return true;
+                default: state = PipeAttributeFieldState.Inherited; return false;
+            }
+        }
+    }
+
+    /// <summary>
     /// 单条管线 ws 属性块创建或更新的事务回执（用于 Undo/Redo 精确可逆回滚）。
     /// </summary>
     public sealed class UpsertBlockReceipt
@@ -24,6 +206,11 @@ namespace process_pipeline.Core.AttributeEditor
         public string BlockHandle { get; set; } = string.Empty;
         public ObjectId CreatedGroupId { get; set; } = ObjectId.Null;
         public string PriorPipeXDataLinkedHandle { get; set; } = string.Empty;
+        public Color BlockColorBefore { get; set; }
+        public Dictionary<string, Color> AttributeColorsBefore { get; set; } =
+            new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, PipeAttributeFieldState> PriorFieldStates { get; set; } =
+            new Dictionary<string, PipeAttributeFieldState>(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, string> AttributesBefore { get; set; } =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, string> AttributesAfter { get; set; } =
@@ -63,6 +250,7 @@ namespace process_pipeline.Core.AttributeEditor
             if (CadAttributeLinkAdapter.HasBlockDefinition(targetDb, blockName))
             {
                 adapter.EnsureSpecialtyTemplateReady(targetDb, null, profile);
+                CadAttributeLinkAdapter.EnsureBlockGeometrySupportsByBlockColor(targetDb, blockName);
                 return true;
             }
 
@@ -72,7 +260,10 @@ namespace process_pipeline.Core.AttributeEditor
             {
                 adapter.EnsureSpecialtyTemplateReady(targetDb, explicitTemplateDb, profile);
                 if (CadAttributeLinkAdapter.HasBlockDefinition(targetDb, blockName))
+                {
+                    CadAttributeLinkAdapter.EnsureBlockGeometrySupportsByBlockColor(targetDb, blockName);
                     return true;
+                }
             }
 
             // 2. 尝试从会话上版数据或外部路径克隆
@@ -87,7 +278,10 @@ namespace process_pipeline.Core.AttributeEditor
                 {
                     adapter.EnsureSpecialtyTemplateReady(targetDb, prevSource.InMemoryDatabase, profile);
                     if (CadAttributeLinkAdapter.HasBlockDefinition(targetDb, blockName))
+                    {
+                        CadAttributeLinkAdapter.EnsureBlockGeometrySupportsByBlockColor(targetDb, blockName);
                         return true;
+                    }
                 }
 
                 dwgPath = !string.IsNullOrWhiteSpace(prevSource?.FilePath)
@@ -107,7 +301,10 @@ namespace process_pipeline.Core.AttributeEditor
                         {
                             adapter.EnsureSpecialtyTemplateReady(targetDb, sideDb, profile);
                             if (CadAttributeLinkAdapter.HasBlockDefinition(targetDb, blockName))
+                            {
+                                CadAttributeLinkAdapter.EnsureBlockGeometrySupportsByBlockColor(targetDb, blockName);
                                 return true;
+                            }
                         }
                     }
                 }
@@ -120,6 +317,7 @@ namespace process_pipeline.Core.AttributeEditor
             // 3. 若无外部模板可用，创建标准 19 字段 ws 块定义确保强制建块可用
             CreateFallbackBlockDefinition(targetDb, blockName);
             adapter.EnsureSpecialtyTemplateReady(targetDb, null, profile);
+            CadAttributeLinkAdapter.EnsureBlockGeometrySupportsByBlockColor(targetDb, blockName);
             return CadAttributeLinkAdapter.HasBlockDefinition(targetDb, blockName);
         }
 
@@ -140,6 +338,8 @@ namespace process_pipeline.Core.AttributeEditor
 
             profile = profile ?? CadConfig.Maintenance.GetSpecialtyProfile();
             var attrDict = BuildAttributeValueMap(record);
+            var fieldStateMap = BuildFieldStateMap(record);
+            PipeAttributeFieldState rollupState = PipeAttributeColorCodec.ResolveBlockRollupState(record.Fields);
 
             Database prevWorking = HostApplicationServices.WorkingDatabase;
             try
@@ -163,20 +363,33 @@ namespace process_pipeline.Core.AttributeEditor
                         priorPipeLink = PipeSpatialMatcher.ReadLinkedHandleFromXData(pipeEnt) ?? string.Empty;
                     }
 
-                    // 情况 A：管线已存在有效绑定 ws 块 -> 原地同步更新属性值
+                    // 情况 A：管线已存在有效绑定 ws 块 -> 原地同步更新属性值、双层状态色与扩展数据
                     if (record.HasBoundBlock &&
                         !record.BlockId.IsNull &&
                         record.BlockId.IsValid &&
                         !record.BlockId.IsErased &&
                         WorkbenchXrefManager.IsSameDatabase(record.BlockId.Database, targetDb))
                     {
+                        string blockName = !string.IsNullOrWhiteSpace(profile.AttributeBlockName)
+                            ? profile.AttributeBlockName.Trim()
+                            : "ws";
+                        CadAttributeLinkAdapter.EnsureBlockGeometrySupportsByBlockColor(targetDb, blockName);
+
                         var beforeSnap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        var beforeAttColors = new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase);
                         using (Transaction tr = targetDb.TransactionManager.StartTransaction())
                         {
                             BlockReference br = tr.GetObject(record.BlockId, OpenMode.ForWrite, false) as BlockReference;
                             if (br != null && !br.IsErased)
                             {
-                                UpdateBlockAttributesInTransaction(tr, br, attrDict, beforeSnap);
+                                Color blockColorBefore = br.Color;
+                                var priorStates = PipeAttributeStateXDataCodec.ReadFieldStates(br);
+
+                                UpdateBlockAttributesAndColorsInTransaction(
+                                    tr, br, attrDict, fieldStateMap, beforeSnap, beforeAttColors);
+                                br.Color = PipeAttributeColorCodec.ToCadColor(rollupState);
+                                PipeAttributeStateXDataCodec.WriteFieldStates(targetDb, tr, br, fieldStateMap);
+
                                 tr.Commit();
 
                                 return new UpsertBlockReceipt
@@ -188,6 +401,9 @@ namespace process_pipeline.Core.AttributeEditor
                                     BlockId = br.ObjectId,
                                     BlockHandle = br.Handle.ToString(),
                                     PriorPipeXDataLinkedHandle = priorPipeLink,
+                                    BlockColorBefore = blockColorBefore,
+                                    AttributeColorsBefore = beforeAttColors,
+                                    PriorFieldStates = priorStates,
                                     AttributesBefore = beforeSnap,
                                     AttributesAfter = new Dictionary<string, string>(attrDict, StringComparer.OrdinalIgnoreCase),
                                     InsertPosition = br.Position
@@ -196,7 +412,7 @@ namespace process_pipeline.Core.AttributeEditor
                         }
                     }
 
-                    // 情况 B：尚未建块（含待核查强制建块）-> 准备模板、新建 ws 块并绑定 1:1 Group + 双向 XData
+                    // 情况 B：尚未建块（含待核查强制建块）-> 准备模板、新建 ws 块、绑定 1:1 Group + 双向 XData 并执行双层着色与状态持久化
                     EnsureBlockTemplateReady(targetDb, profile, explicitTemplateDb, explicitTemplateDwgPath);
 
                     var adapter = new CadAttributeLinkAdapter();
@@ -207,6 +423,21 @@ namespace process_pipeline.Core.AttributeEditor
                         insertPos,
                         attrDict,
                         out ObjectId createdGroupId);
+
+                    if (!newBlockId.IsNull && newBlockId.IsValid && !newBlockId.IsErased)
+                    {
+                        using (Transaction trColor = targetDb.TransactionManager.StartTransaction())
+                        {
+                            if (trColor.GetObject(newBlockId, OpenMode.ForWrite, false) is BlockReference newBr && !newBr.IsErased)
+                            {
+                                UpdateBlockAttributesAndColorsInTransaction(
+                                    trColor, newBr, attrDict, fieldStateMap, null, null);
+                                newBr.Color = PipeAttributeColorCodec.ToCadColor(rollupState);
+                                PipeAttributeStateXDataCodec.WriteFieldStates(targetDb, trColor, newBr, fieldStateMap);
+                            }
+                            trColor.Commit();
+                        }
+                    }
 
                     string newBlockHandle = !newBlockId.IsNull ? newBlockId.Handle.ToString() : string.Empty;
                     record.BlockId = newBlockId;
@@ -287,9 +518,14 @@ namespace process_pipeline.Core.AttributeEditor
                         else if (!receipt.BlockId.IsNull && receipt.BlockId.IsValid && !receipt.BlockId.IsErased)
                         {
                             BlockReference br = tr.GetObject(receipt.BlockId, OpenMode.ForWrite, false) as BlockReference;
-                            if (br != null && !br.IsErased && receipt.AttributesBefore != null)
+                            if (br != null && !br.IsErased)
                             {
-                                UpdateBlockAttributesInTransaction(tr, br, receipt.AttributesBefore, null);
+                                if (receipt.BlockColorBefore != null)
+                                {
+                                    br.Color = receipt.BlockColorBefore;
+                                }
+                                RestoreBlockAttributesAndColorsInTransaction(tr, br, receipt.AttributesBefore, receipt.AttributeColorsBefore);
+                                PipeAttributeStateXDataCodec.WriteFieldStates(targetDb, tr, br, receipt.PriorFieldStates);
                             }
                         }
 
@@ -321,11 +557,28 @@ namespace process_pipeline.Core.AttributeEditor
             return dict;
         }
 
-        private static void UpdateBlockAttributesInTransaction(
+        private static Dictionary<string, PipeAttributeFieldState> BuildFieldStateMap(PipeAttributeRecord record)
+        {
+            var map = new Dictionary<string, PipeAttributeFieldState>(StringComparer.OrdinalIgnoreCase);
+            if (record?.Fields != null)
+            {
+                foreach (var field in record.Fields)
+                {
+                    if (field == null || string.IsNullOrWhiteSpace(field.Tag))
+                        continue;
+                    map[field.Tag.Trim()] = field.State;
+                }
+            }
+            return map;
+        }
+
+        private static void UpdateBlockAttributesAndColorsInTransaction(
             Transaction tr,
             BlockReference br,
             IDictionary<string, string> targetValues,
-            IDictionary<string, string> beforeSnapshot)
+            IDictionary<string, PipeAttributeFieldState> targetStates,
+            IDictionary<string, string> beforeSnapshot,
+            IDictionary<string, Color> beforeColors)
         {
             foreach (ObjectId attId in br.AttributeCollection)
             {
@@ -339,13 +592,47 @@ namespace process_pipeline.Core.AttributeEditor
                         continue;
 
                     if (beforeSnapshot != null)
-                    {
                         beforeSnapshot[tag] = attRef.TextString ?? string.Empty;
-                    }
+                    if (beforeColors != null)
+                        beforeColors[tag] = attRef.Color;
 
                     if (targetValues != null && targetValues.TryGetValue(tag, out string newVal))
                     {
                         attRef.TextString = newVal ?? string.Empty;
+                    }
+
+                    if (targetStates != null && targetStates.TryGetValue(tag, out var fieldState))
+                    {
+                        attRef.Color = PipeAttributeColorCodec.ToCadColor(fieldState);
+                    }
+                }
+            }
+        }
+
+        private static void RestoreBlockAttributesAndColorsInTransaction(
+            Transaction tr,
+            BlockReference br,
+            IDictionary<string, string> valuesToRestore,
+            IDictionary<string, Color> colorsToRestore)
+        {
+            foreach (ObjectId attId in br.AttributeCollection)
+            {
+                if (attId.IsNull || attId.IsErased)
+                    continue;
+
+                if (tr.GetObject(attId, OpenMode.ForWrite, false) is AttributeReference attRef && !attRef.IsErased)
+                {
+                    string tag = attRef.Tag?.Trim() ?? string.Empty;
+                    if (string.IsNullOrEmpty(tag))
+                        continue;
+
+                    if (valuesToRestore != null && valuesToRestore.TryGetValue(tag, out string oldVal))
+                    {
+                        attRef.TextString = oldVal ?? string.Empty;
+                    }
+                    if (colorsToRestore != null && colorsToRestore.TryGetValue(tag, out Color oldColor) && oldColor != null)
+                    {
+                        attRef.Color = oldColor;
                     }
                 }
             }

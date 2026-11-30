@@ -60,6 +60,8 @@ namespace Cad.Plugin
             RunCase("12.3-03 右侧属性表双模式复制（仅属性值 / 属性名+属性值）校验", TestDualModeCopyFormatting);
             RunCase("12.4-01 强制生成 ws 属性块（19字段+Group+XData+不改管线图层）及 Undo/Redo 校验", TestForceCreateWsBlockAndUndoRedo);
             RunCase("12.4-02 策略 A 已有 ws 块改值即时同步写回图纸及 Undo/Redo 校验", TestStrategyAImmediateSyncOnBoundBlock);
+            RunCase("12.5-01 CAD 图纸 ws 块双层四色 ACI 着色（块级聚合+19字段级）及 ByBlock 适配校验", TestDualLayerFourColorCadBlockColoring);
+            RunCase("12.5-02 扩展数据 PIPE_ATTR_STATE 持久化与关图重开四色状态还原校验", TestXDataStatePersistenceAcrossSaveReopen);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -609,6 +611,157 @@ namespace Cad.Plugin
                 var attrsAfterRedo = ReadWsBlockAttributesFromDb(workDb, boundBlockId);
                 AssertTrue(attrsAfterRedo.TryGetValue("WIDTH", out string widthRedone) && widthRedone == "900",
                     $"Redo 后图纸 ws 块 WIDTH 应恢复为 900，实际为 '{widthRedone}'");
+            }
+        }
+
+        private static void TestDualLayerFourColorCadBlockColoring()
+        {
+            string planDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                workDb.CloseInput(true);
+
+                var snapshot = PipeAttributeBasicLoader.LoadSnapshot(workDb, null, prevDwgPath);
+                var rec = snapshot.Records[0];
+
+                // 手工配置 4 种字段状态混合场景
+                foreach (var f in rec.Fields)
+                {
+                    f.Value = "10";
+                    f.State = PipeAttributeFieldState.Inherited;
+                }
+                rec.GetField("WIDTH").State = PipeAttributeFieldState.MissingOrConflict;
+                rec.GetField("WIDTH").Value = string.Empty;
+                rec.GetField("PD").State = PipeAttributeFieldState.DefaultPending;
+                rec.GetField("PD").Value = "0";
+                rec.GetField("LEN").State = PipeAttributeFieldState.AutoMatched;
+                rec.GetField("LEN").Value = "123.45";
+
+                var receipt = PipeAttributeBlockService.UpsertPipeBlock(workDb, rec, null, null, prevDwgPath);
+                AssertTrue(receipt.WasCreatedNewBlock && !receipt.BlockId.IsNull, "应成功新建带双层着色的 ws 块");
+
+                using (var tr = workDb.TransactionManager.StartOpenCloseTransaction())
+                {
+                    var br = tr.GetObject(receipt.BlockId, OpenMode.ForRead) as BlockReference;
+                    AssertTrue(br != null, "新建 BlockReference 无效");
+                    // 存在 MissingOrConflict -> 整块最高优先级聚合色应为红 ACI 1
+                    AssertTrue(br.ColorIndex == PipeAttributeColorCodec.AciMissing,
+                        $"存在缺项时整块颜色应为 ACI 1，实际为 ACI {br.ColorIndex}");
+
+                    // 校验逐字段 AttributeReference ACI 颜色
+                    var attColorByTag = new Dictionary<string, short>(StringComparer.OrdinalIgnoreCase);
+                    foreach (ObjectId attId in br.AttributeCollection)
+                    {
+                        if (tr.GetObject(attId, OpenMode.ForRead) is AttributeReference att)
+                        {
+                            attColorByTag[att.Tag.Trim()] = (short)att.ColorIndex;
+                        }
+                    }
+                    AssertTrue(attColorByTag["WIDTH"] == PipeAttributeColorCodec.AciMissing, $"WIDTH 应为 ACI 1，实际 {attColorByTag["WIDTH"]}");
+                    AssertTrue(attColorByTag["PD"] == PipeAttributeColorCodec.AciDefaultPending, $"PD 应为 ACI 40，实际 {attColorByTag["PD"]}");
+                    AssertTrue(attColorByTag["LEN"] == PipeAttributeColorCodec.AciAutoMatched, $"LEN 应为 ACI 3，实际 {attColorByTag["LEN"]}");
+                    AssertTrue(attColorByTag["TYPE"] == PipeAttributeColorCodec.AciInherited, $"TYPE 应为 ACI 8，实际 {attColorByTag["TYPE"]}");
+
+                    // 校验 ws 块定义内非文字几何图元已适配 ByBlock
+                    var btr = tr.GetObject(br.BlockTableRecord, OpenMode.ForRead) as BlockTableRecord;
+                    foreach (ObjectId entId in btr)
+                    {
+                        if (tr.GetObject(entId, OpenMode.ForRead) is Entity ent && !(ent is AttributeDefinition))
+                        {
+                            AssertTrue(ent.Color.IsByBlock, $"ws 块定义内几何图元 [{ent.GetType().Name}] 应为 ByBlock");
+                        }
+                    }
+                }
+
+                // 消除缺项 -> 整块应降级为橙 ACI 40；消除默认项 -> 绿 ACI 3；全部继承 -> 灰 ACI 8
+                rec.GetField("WIDTH").Value = "600";
+                rec.GetField("WIDTH").State = PipeAttributeFieldState.AutoMatched;
+                PipeAttributeBlockService.UpsertPipeBlock(workDb, rec);
+                using (var tr = workDb.TransactionManager.StartOpenCloseTransaction())
+                {
+                    var br = (BlockReference)tr.GetObject(rec.BlockId, OpenMode.ForRead);
+                    AssertTrue(br.ColorIndex == PipeAttributeColorCodec.AciDefaultPending,
+                        $"仅剩默认待补项时整块颜色应为 ACI 40，实际为 ACI {br.ColorIndex}");
+                }
+
+                rec.GetField("PD").Value = "2.5";
+                rec.GetField("PD").State = PipeAttributeFieldState.AutoMatched;
+                PipeAttributeBlockService.UpsertPipeBlock(workDb, rec);
+                using (var tr = workDb.TransactionManager.StartOpenCloseTransaction())
+                {
+                    var br = (BlockReference)tr.GetObject(rec.BlockId, OpenMode.ForRead);
+                    AssertTrue(br.ColorIndex == PipeAttributeColorCodec.AciAutoMatched,
+                        $"仅剩自动匹配待核查项时整块颜色应为 ACI 3，实际为 ACI {br.ColorIndex}");
+                }
+
+                foreach (var f in rec.Fields) f.State = PipeAttributeFieldState.Inherited;
+                PipeAttributeBlockService.UpsertPipeBlock(workDb, rec);
+                using (var tr = workDb.TransactionManager.StartOpenCloseTransaction())
+                {
+                    var br = (BlockReference)tr.GetObject(rec.BlockId, OpenMode.ForRead);
+                    AssertTrue(br.ColorIndex == PipeAttributeColorCodec.AciInherited,
+                        $"全部为直接继承无修改时整块颜色应为 ACI 8，实际为 ACI {br.ColorIndex}");
+                }
+            }
+        }
+
+        private static void TestXDataStatePersistenceAcrossSaveReopen()
+        {
+            string planDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+            string tempDwgPath = Path.Combine(Path.GetTempPath(), $"pipe_attr_state_test_{Guid.NewGuid():N}.dwg");
+
+            try
+            {
+                string targetHandle;
+                using (var workDb = new Database(false, true))
+                {
+                    workDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                    workDb.CloseInput(true);
+
+                    var snapshot = PipeAttributeBasicLoader.LoadSnapshot(workDb, null, prevDwgPath);
+                    var rec = snapshot.Records[0];
+                    targetHandle = rec.PipeHandle;
+
+                    foreach (var f in rec.Fields)
+                    {
+                        f.Value = "10";
+                        f.State = PipeAttributeFieldState.Inherited;
+                    }
+                    rec.GetField("WIDTH").Value = "800";
+                    rec.GetField("WIDTH").State = PipeAttributeFieldState.AutoMatched;
+                    rec.GetField("PD").Value = "0";
+                    rec.GetField("PD").State = PipeAttributeFieldState.DefaultPending;
+
+                    PipeAttributeBlockService.UpsertPipeBlock(workDb, rec, null, null, prevDwgPath);
+                    workDb.SaveAs(tempDwgPath, DwgVersion.Current);
+                }
+
+                // 模拟关闭图纸后重新打开
+                using (var reopenedDb = new Database(false, true))
+                {
+                    reopenedDb.ReadDwgFile(tempDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                    reopenedDb.CloseInput(true);
+
+                    var reloadedSnapshot = PipeAttributeBasicLoader.LoadSnapshot(reopenedDb, null, prevDwgPath);
+                    var reloadedRec = reloadedSnapshot.Records.FirstOrDefault(r =>
+                        string.Equals(r.PipeHandle, targetHandle, StringComparison.OrdinalIgnoreCase));
+
+                    AssertTrue(reloadedRec != null && reloadedRec.HasBoundBlock, "重开图纸后应能识别已绑定 ws 块");
+                    AssertTrue(reloadedRec.GetField("WIDTH").State == PipeAttributeFieldState.AutoMatched,
+                        $"重开图纸后 WIDTH 状态应保留为 AutoMatched，实际为 {reloadedRec.GetField("WIDTH").State}");
+                    AssertTrue(reloadedRec.GetField("PD").State == PipeAttributeFieldState.DefaultPending,
+                        $"重开图纸后 PD 状态应保留为 DefaultPending，实际为 {reloadedRec.GetField("PD").State}");
+                    AssertTrue(reloadedRec.GetField("TYPE").State == PipeAttributeFieldState.Inherited,
+                        $"重开图纸后 TYPE 状态应保留为 Inherited，实际为 {reloadedRec.GetField("TYPE").State}");
+                }
+            }
+            finally
+            {
+                try { if (File.Exists(tempDwgPath)) File.Delete(tempDwgPath); } catch { }
             }
         }
 
