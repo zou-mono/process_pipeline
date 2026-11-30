@@ -3,6 +3,7 @@ using Autodesk.AutoCAD.EditorInput;
 using process_pipeline.Commands;
 using process_pipeline.Core;
 using process_pipeline.Core.Config;
+using process_pipeline.Core.DataSource;
 using process_pipeline.Core.Maintenance;
 using process_pipeline.Core.Maintenance.Domain;
 using process_pipeline.Core.Maintenance.Rules;
@@ -2389,6 +2390,17 @@ namespace process_pipeline.Forms
             if (activeDoc == null || activeDoc.IsDisposed)
                 return;
 
+            // 从无模式 WPF PaletteSet 触发命令上下文前，必须将焦点交还 AutoCAD 绘图区，
+            // 防止 ExecuteInCommandContextAsync 排队后因主窗体未获焦点而挂起不执行（BUG-13）
+            try
+            {
+                Autodesk.AutoCAD.Internal.Utils.SetFocusToDwgView();
+            }
+            catch
+            {
+                try { AcadApp.MainWindow?.Focus(); } catch { }
+            }
+
             dm.ExecuteInCommandContextAsync(_ =>
             {
                 try
@@ -3790,6 +3802,7 @@ namespace process_pipeline.Forms
                         }
 
                         PaletteRefreshManager.SuppressIds(affectedIds);
+                        SyncRelatedMaintenanceRowsAfterPlanEdit(targetDb, affectedIds);
                         GraphicManager.ClearAuxiliaryGraphics();
                         UpdateTreeCounts();
                         RefreshFilter();
@@ -3810,6 +3823,103 @@ namespace process_pipeline.Forms
             StatusText = batchItems.Count == 1
                 ? $"已关联管线 [{targetRows[0].Id}] 至共享文字标注 {textDesc}，并归档至【已修复】"
                 : $"已批量关联 {batchItems.Count} 条管线至共享文字标注 {textDesc}，并归档至【已修复】";
+        }
+
+        /// <summary>
+        /// 当某批规划管线在 CHKATTR（关联文字标注）或 CHKCUR（移入标准图层）完成修改或 Ctrl+Z/Y 回滚后，
+        /// 毫秒级联动更新同会话中已存在的 CHKRULE（业务规则核查）对应行，杜绝跨核查节点状态割裂（BUG-13）。
+        /// </summary>
+        private void SyncRelatedMaintenanceRowsAfterPlanEdit(AcadDb.Database targetDb, IEnumerable<ObjectId> editedPipeIds)
+        {
+            if (editedPipeIds == null)
+                return;
+
+            var session = targetDb != null
+                ? DocumentSessionManager.TryGetSession(targetDb)
+                : DocumentSessionManager.GetActiveSession();
+            var datasetCtx = session?.DatasetContext;
+            if (session == null || datasetCtx == null)
+                return;
+
+            var uniquePipeIds = editedPipeIds.Where(id => !id.IsNull && id.IsValid && !id.IsErased).Distinct().ToList();
+            if (uniquePipeIds.Count == 0)
+                return;
+
+            RouteCandidateMatcher matcher = null;
+            foreach (ObjectId pipeId in uniquePipeIds)
+            {
+                EnrichedPlanPipeInfo planInfo = null;
+                if (!datasetCtx.PlanPipesById.TryGetValue(pipeId, out planInfo) || planInfo == null)
+                {
+                    string h = pipeId.Handle.ToString();
+                    datasetCtx.PlanPipesByHandle.TryGetValue(h, out planInfo);
+                }
+                if (planInfo == null)
+                    continue;
+
+                // 收集同一 pipeId 下属于 MaintainPipe 的全部行与会话记录
+                var matchedMaintRows = new List<PipeRowVm>();
+                if (_objectIdToRowsMap.TryGetValue(pipeId, out var indexedRows) && indexedRows != null)
+                {
+                    foreach (PipeRowVm r in indexedRows)
+                    {
+                        if (r?.SourceIssue != null &&
+                            string.Equals(r.SourceIssue.RuleId, MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            matchedMaintRows.Add(r);
+                        }
+                    }
+                }
+
+                var processedIssueIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (PipeRowVm maintRow in matchedMaintRows)
+                {
+                    CheckIssueItem issue = maintRow.SourceIssue;
+                    if (issue == null ||
+                        issue.Status == IssueReviewStatus.Resolved ||
+                        issue.Status == IssueReviewStatus.Ignored)
+                    {
+                        continue;
+                    }
+
+                    if (issue.RulePayload is MaintenanceIssuePayload payload && payload.MatchContext?.PlanA != null)
+                    {
+                        RouteCandidateMatcher.SyncPlanFeatureFromEnrichedInfo(payload.MatchContext.PlanA, planInfo);
+                        matcher = matcher ?? new RouteCandidateMatcher();
+                        matcher.ReevaluateSingleIssue(issue);
+                        issue.Diameter = payload.MatchContext.PlanA.Diameter?.WidthMm ?? planInfo.EffectiveDiameter ?? 0.0;
+                        issue.LayerName = planInfo.LayerName ?? issue.LayerName;
+                        ApplyIssueSnapshotToRow(maintRow, issue, refreshTreeAndFilter: false);
+                        if (!string.IsNullOrWhiteSpace(issue.IssueId))
+                        {
+                            session.IssuesById[issue.IssueId] = issue;
+                            processedIssueIds.Add(issue.IssueId);
+                        }
+                    }
+                }
+
+                // 若 CHKRULE 记录存在于会话中但尚未加载到当前面板行，也同步刷新会话字典
+                foreach (CheckIssueItem sessIssue in session.GetIssuesByObjectId(pipeId))
+                {
+                    if (sessIssue == null ||
+                        !string.Equals(sessIssue.RuleId, MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) ||
+                        (!string.IsNullOrWhiteSpace(sessIssue.IssueId) && processedIssueIds.Contains(sessIssue.IssueId)) ||
+                        sessIssue.Status == IssueReviewStatus.Resolved ||
+                        sessIssue.Status == IssueReviewStatus.Ignored)
+                    {
+                        continue;
+                    }
+
+                    if (sessIssue.RulePayload is MaintenanceIssuePayload payload && payload.MatchContext?.PlanA != null)
+                    {
+                        RouteCandidateMatcher.SyncPlanFeatureFromEnrichedInfo(payload.MatchContext.PlanA, planInfo);
+                        matcher = matcher ?? new RouteCandidateMatcher();
+                        matcher.ReevaluateSingleIssue(sessIssue);
+                        sessIssue.Diameter = payload.MatchContext.PlanA.Diameter?.WidthMm ?? planInfo.EffectiveDiameter ?? 0.0;
+                        sessIssue.LayerName = planInfo.LayerName ?? sessIssue.LayerName;
+                    }
+                }
+            }
         }
 
         // ============================================================
@@ -4527,6 +4637,7 @@ namespace process_pipeline.Forms
                         }
 
                         PaletteRefreshManager.SuppressIds(affectedIds);
+                        SyncRelatedMaintenanceRowsAfterPlanEdit(targetDb, affectedIds);
                         GraphicManager.ClearAuxiliaryGraphics();
                         UpdateTreeCounts();
                         RefreshFilter();
@@ -4645,6 +4756,7 @@ namespace process_pipeline.Forms
                         }
 
                         PaletteRefreshManager.SuppressIds(affectedIds);
+                        SyncRelatedMaintenanceRowsAfterPlanEdit(targetDb, affectedIds);
                         GraphicManager.ClearAuxiliaryGraphics();
                         UpdateTreeCounts();
                         RefreshFilter();
@@ -7351,10 +7463,19 @@ namespace process_pipeline.Forms
                         {
                             break;
                         }
+                        catch (Exception ex)
+                        {
+                            NLog.LogManager.GetCurrentClassLogger().Error(ex, $"刷新规则 [{activeRule.RuleId}] 时发生异常");
+                        }
                     }
                 }
 
-                UpdateIssueItems(session.GetAllIssueItems(), isIncremental: false);
+                var mergedAfterRefresh = session.GetAllIssueItems();
+                UpdateIssueItems(mergedAfterRefresh, isIncremental: false);
+                if (_currentControl?.DataContext is MainCheckWindowViewModel refreshedVm)
+                {
+                    refreshedVm.StatusText = $"已刷新当前文档已激活的 {activeRules.Count} 项核查规则（共 {mergedAfterRefresh.Count} 条记录）";
+                }
                 return;
             }
 

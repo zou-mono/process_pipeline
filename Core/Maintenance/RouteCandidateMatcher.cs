@@ -725,6 +725,84 @@ namespace process_pipeline.Core.Maintenance
             }
         }
 
+        /// <summary>
+        /// 当规划管线在 CHKATTR（关联文字标注）或 CHKCUR（移入标准图层）发生修改或撤销后，
+        /// 将最新的 <see cref="EnrichedPlanPipeInfo"/>（管径、坡度、管长、图层与规划分类）同步回 <see cref="PipeFeature"/>，
+        /// 供 <see cref="ReevaluateSingleIssue"/> 毫秒级联动刷新 CHKRULE 对应行。
+        /// </summary>
+        public static void SyncPlanFeatureFromEnrichedInfo(PipeFeature planFeature, EnrichedPlanPipeInfo planInfo)
+        {
+            if (planFeature == null || planInfo == null)
+                return;
+
+            if (!string.IsNullOrWhiteSpace(planInfo.LayerName))
+            {
+                planFeature.LayerName = planInfo.LayerName;
+            }
+
+            PlanPipeCategory category = PipeFeature.ParsePlanCategory(planInfo.ResolvedCategoryId);
+            if (category == PlanPipeCategory.Unknown)
+            {
+                category = PipeFeature.ParsePlanCategory(planInfo.LayerName);
+            }
+            planFeature.PlanCategory = category;
+
+            var attrs = planFeature.Attributes ?? (planFeature.Attributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+
+            if (planInfo.TextSlope.HasValue)
+                attrs["PD"] = $"{planInfo.TextSlope.Value:0.##}";
+            else if (planInfo.CanExemptMissingPlanAnnotation && planInfo.InheritedSlope.HasValue)
+                attrs["PD"] = $"{planInfo.InheritedSlope.Value:0.##}";
+            else
+                attrs.Remove("PD");
+
+            if (planInfo.TextLength.HasValue)
+                attrs["LEN"] = $"{planInfo.TextLength.Value:0.##}";
+            else
+                attrs.Remove("LEN");
+
+            if (!string.IsNullOrWhiteSpace(planInfo.RawLabelText))
+                attrs["RAW_LABEL"] = planInfo.RawLabelText;
+            else
+                attrs.Remove("RAW_LABEL");
+
+            DiameterNormalizationResult normDiam;
+            if (!string.IsNullOrWhiteSpace(planInfo.RawLabelText))
+            {
+                normDiam = DiameterNormalizer.Normalize(planInfo.RawLabelText);
+                attrs["DIAMETER_SOURCE"] = "PLAN_TEXT";
+            }
+            else if (planInfo.TextDiameter.HasValue)
+            {
+                normDiam = DiameterNormalizer.Normalize($"{planInfo.TextDiameter.Value:0}");
+                attrs["DIAMETER_SOURCE"] = "PLAN_TEXT";
+            }
+            else if (planInfo.CanExemptMissingPlanAnnotation && planInfo.InheritedDiameter.HasValue)
+            {
+                string inheritedW = $"{planInfo.InheritedDiameter.Value:0}";
+                string inheritedH = planInfo.InheritedHeight.HasValue && planInfo.InheritedHeight.Value > 1e-3
+                    ? $"{planInfo.InheritedHeight.Value:0}"
+                    : "0";
+                if (planInfo.Inherited19Attributes != null)
+                {
+                    if (planInfo.Inherited19Attributes.TryGetValue("WIDTH", out string rawW) && !string.IsNullOrWhiteSpace(rawW))
+                        inheritedW = rawW;
+                    if (planInfo.Inherited19Attributes.TryGetValue("HEITH", out string rawH) && !string.IsNullOrWhiteSpace(rawH))
+                        inheritedH = rawH;
+                }
+
+                normDiam = DiameterNormalizer.Normalize(inheritedW, inheritedH);
+                attrs["DIAMETER_SOURCE"] = "INHERITED_B";
+            }
+            else
+            {
+                normDiam = DiameterNormalizer.Normalize(string.Empty);
+                attrs.Remove("DIAMETER_SOURCE");
+            }
+
+            planFeature.Diameter = normDiam;
+        }
+
         private static PipeFeature BuildPlanPipeFeature(EnrichedPlanPipeInfo planInfo, string planDwgPath)
         {
             var attrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

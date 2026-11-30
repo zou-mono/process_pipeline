@@ -1945,6 +1945,90 @@ namespace Cad.Plugin
                                                     switchedToBOk && restoredTreeOk && restoredRowOk && restoredModeOk,
                                                     $"[BUG-11 步骤3回归-多文档切回状态原样恢复] switchedB={switchedToBOk}, tree={restoredTreeOk}, row={restoredRowOk}, selectedOnly={restoredModeOk}");
                                             }
+
+                                            // 56. [BUG-13 回归] CHKRULE 先运行检出 105 缺管径 -> CHKATTR 右键关联 105 至 162 -> 无需手动刷新，CHKRULE 的 105 立即联动重算为 DN800，且 Ctrl+Z/Y 同步回滚与重做
+                                            string realPrevPath13 = Path.Combine(dataDir, "上版数据.dwg");
+                                            string realSurveyPath13 = Path.Combine(dataDir, "勘测管.dwg");
+                                            if (File.Exists(realPlanPath) && File.Exists(realPrevPath13) && File.Exists(realSurveyPath13))
+                                            {
+                                                using (var planDb13 = new Database(false, true))
+                                                {
+                                                    planDb13.ReadDwgFile(realPlanPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                                                    planDb13.CloseInput(true);
+
+                                                    var sess13 = DocumentSessionManager.GetOrCreateSession(planDb13);
+                                                    sess13.DatasetContext.PreviousDataSource = new process_pipeline.Core.DataSource.DataSourceDescriptor
+                                                    {
+                                                        Kind = process_pipeline.Core.DataSource.DataSourceKind.ExternalDwgFile,
+                                                        FilePath = realPrevPath13,
+                                                        PipeLayers = new List<string>(CadConfig.PreviousData.PipeLayers),
+                                                        AttachmentLayers = new List<string>(CadConfig.PreviousData.AttributeLayers)
+                                                    };
+                                                    sess13.DatasetContext.SurveyDataSource = new process_pipeline.Core.DataSource.DataSourceDescriptor
+                                                    {
+                                                        Kind = process_pipeline.Core.DataSource.DataSourceKind.ExternalDwgFile,
+                                                        FilePath = realSurveyPath13,
+                                                        PipeLayers = new List<string>(CadConfig.SurveyData.PipeLayers),
+                                                        AttachmentLayers = new List<string>(CadConfig.SurveyData.AttributeLayers)
+                                                    };
+
+                                                    var vm13 = new process_pipeline.Forms.MainCheckWindowViewModel();
+                                                    vm13.SwitchActiveDatabase(planDb13);
+
+                                                    CheckPipelineCoordinator.ExecuteSingleRule(planDb13, null, process_pipeline.Commands.MaintainPipeService.DefaultRuleId, out _, out _, false, false);
+                                                    CheckPipelineCoordinator.ExecuteSingleRule(planDb13, null, process_pipeline.Commands.MatchGroupService.DefaultRuleId, out _, out _, false, false);
+                                                    vm13.UpdateFromIssueItems(sess13.GetAllIssueItems(), isIncremental: false);
+                                                    vm13.ActivateRuleInView(process_pipeline.Commands.MatchGroupService.DefaultRuleId);
+
+                                                    var attrRow105 = vm13.Rows.FirstOrDefault(r =>
+                                                        string.Equals(r.Id, "105", StringComparison.OrdinalIgnoreCase) &&
+                                                        string.Equals(r.SourceIssue?.RuleId, process_pipeline.Commands.MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase));
+                                                    var maintRow105 = vm13.Rows.FirstOrDefault(r =>
+                                                        string.Equals(r.Id, "105", StringComparison.OrdinalIgnoreCase) &&
+                                                        string.Equals(r.SourceIssue?.RuleId, process_pipeline.Commands.MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase));
+
+                                                    bool beforeE001 = maintRow105 != null &&
+                                                                      maintRow105.SourceIssue?.Description != null &&
+                                                                      maintRow105.SourceIssue.Description.Contains("E001");
+
+                                                    bool instantSyncOk = false;
+                                                    bool undoSyncOk = false;
+                                                    bool redoSyncOk = false;
+
+                                                    if (attrRow105 != null && maintRow105 != null)
+                                                    {
+                                                        vm13.SetSelectedRows(new[] { attrRow105 }, syncCadSelection: false);
+                                                        var cands13 = vm13.GetSingleRowTextAnnotationCandidates();
+                                                        if (cands13.Count == 1)
+                                                        {
+                                                            vm13.LinkSelectedPipesToTextAnnotation(cands13[0].AttachmentId, planDb13);
+                                                            instantSyncOk =
+                                                                attrRow105.SourceIssue.Status == IssueReviewStatus.Resolved &&
+                                                                maintRow105.SourceIssue.Description != null &&
+                                                                maintRow105.SourceIssue.Description.Contains("DN800") &&
+                                                                !maintRow105.SourceIssue.Description.Contains("E001");
+
+                                                            sess13.UndoRedoManager.Undo();
+                                                            undoSyncOk =
+                                                                attrRow105.SourceIssue.Status == IssueReviewStatus.Pending &&
+                                                                maintRow105.SourceIssue.Description != null &&
+                                                                maintRow105.SourceIssue.Description.Contains("E001");
+
+                                                            sess13.UndoRedoManager.Redo();
+                                                            redoSyncOk =
+                                                                attrRow105.SourceIssue.Status == IssueReviewStatus.Resolved &&
+                                                                maintRow105.SourceIssue.Description != null &&
+                                                                maintRow105.SourceIssue.Description.Contains("DN800");
+                                                        }
+                                                    }
+
+                                                    DocumentSessionManager.RemoveSession(planDb13);
+
+                                                    AssertTrue(
+                                                        beforeE001 && instantSyncOk && undoSyncOk && redoSyncOk,
+                                                        $"[BUG-13 回归-CHKATTR关联标注实时联动重评CHKRULE] beforeE001={beforeE001}, instantSync={instantSyncOk}, undoSync={undoSyncOk}, redoSync={redoSyncOk}");
+                                                }
+                                            }
                                         }
                                     }
                                 }
