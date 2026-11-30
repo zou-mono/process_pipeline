@@ -24,86 +24,315 @@ namespace process_pipeline.Utils
 {    
     public static class GraphicManager
     {
-        // 全局静态列表，保存所有当前显示的临时图形
-        private static List<Drawable> _tempGraphics = new List<Drawable>();
-        // 仅保存需要随视口缩放重跑 ViewportDraw 的屏幕恒定像素瞬态图形（单选模式启用；多选自动降级原生线时为空）
-        private static List<Drawable> _viewResponsiveGraphics = new List<Drawable>();
-        private static List<TransientHandleBadgeSpec> _activeBadges = new List<TransientHandleBadgeSpec>();
+        private sealed class TransientEntry
+        {
+            public Drawable Drawable { get; set; }
+            public bool RequiresViewRefresh { get; set; }
+            public bool AddedToAcGs { get; set; }
+        }
+
+        private sealed class DocumentTransientBucket
+        {
+            public IntPtr DocDbPtr { get; }
+            public List<TransientEntry> ActiveEntries { get; } = new List<TransientEntry>();
+            public List<TransientEntry> DeferredEraseEntries { get; } = new List<TransientEntry>();
+            public List<TransientHandleBadgeSpec> ActiveBadges { get; } = new List<TransientHandleBadgeSpec>();
+
+            public DocumentTransientBucket(IntPtr docDbPtr)
+            {
+                DocDbPtr = docDbPtr;
+            }
+        }
+
+        // 按宿主文档（Database.UnmanagedObject）隔离每张图纸各自的瞬态图形，严禁跨文档混用与跨库擦除
+        private static readonly Dictionary<IntPtr, DocumentTransientBucket> _bucketsByDocDbPtr =
+            new Dictionary<IntPtr, DocumentTransientBucket>();
+
+        private static bool _docEventsHooked;
+        private static readonly IntegerCollection EmptyViewports = new IntegerCollection();
         private static Document _viewSubscribedDoc;
+        private static IntPtr _viewSubscribedDocDbPtr = IntPtr.Zero;
         private static double _lastSubscribedViewSize = -1.0;
+        private static bool _pendingIdleViewRefresh;
         private static bool _isUpdatingViewTransients;
 
-        /// <summary>
-        /// 当前活动瞬态图形数量（供诊断与自动化测试断言）。
-        /// </summary>
-        public static int ActiveTransientCount => _tempGraphics.Count;
+        private static IntPtr ResolveActiveDocDbPtr(out Document activeDoc)
+        {
+            activeDoc = null;
+            try
+            {
+                activeDoc = AcadApp.DocumentManager?.MdiActiveDocument;
+                if (activeDoc != null && !activeDoc.IsDisposed && activeDoc.Database != null)
+                {
+                    return activeDoc.Database.UnmanagedObject;
+                }
+            }
+            catch
+            {
+                activeDoc = null;
+            }
+            return IntPtr.Zero;
+        }
+
+        private static IntPtr ResolveDocDbPtr(Document doc)
+        {
+            if (doc == null)
+                return IntPtr.Zero;
+            try
+            {
+                if (!doc.IsDisposed && doc.Database != null)
+                {
+                    return doc.Database.UnmanagedObject;
+                }
+            }
+            catch { }
+            return IntPtr.Zero;
+        }
+
+        private static DocumentTransientBucket GetBucketForActiveDocument(bool createIfMissing)
+        {
+            IntPtr key = ResolveActiveDocDbPtr(out _);
+            if (_bucketsByDocDbPtr.TryGetValue(key, out DocumentTransientBucket bucket))
+                return bucket;
+
+            if (!createIfMissing)
+                return null;
+
+            bucket = new DocumentTransientBucket(key);
+            _bucketsByDocDbPtr[key] = bucket;
+            return bucket;
+        }
 
         /// <summary>
-        /// 当前随视口缩放动态刷新的屏幕恒定像素瞬态图形数量（单选 > 0，多选自动降级原生轻量图元时为 0）。
+        /// 当前活动文档的瞬态图形数量（供诊断与自动化测试断言）。
         /// </summary>
-        public static int ActiveViewResponsiveCount => _viewResponsiveGraphics.Count;
+        public static int ActiveTransientCount =>
+            GetBucketForActiveDocument(createIfMissing: false)?.ActiveEntries.Count ?? 0;
+
+        /// <summary>
+        /// 当前活动文档随视口缩放动态刷新的屏幕恒定像素瞬态图形数量（单选 > 0，多选自动降级原生轻量图元时为 0）。
+        /// </summary>
+        public static int ActiveViewResponsiveCount
+        {
+            get
+            {
+                var bucket = GetBucketForActiveDocument(createIfMissing: false);
+                if (bucket == null) return 0;
+                int count = 0;
+                for (int i = 0; i < bucket.ActiveEntries.Count; i++)
+                {
+                    if (bucket.ActiveEntries[i].RequiresViewRefresh)
+                        count++;
+                }
+                return count;
+            }
+        }
+
+        /// <summary>
+        /// 待激活目标文档后安全擦除的延迟队列计数（正常情况下应始终为 0，供自动化测试验证零悬空指针）。
+        /// </summary>
+        public static int PendingDeferredEraseCount
+        {
+            get
+            {
+                int total = 0;
+                foreach (var bucket in _bucketsByDocDbPtr.Values)
+                {
+                    total += bucket.DeferredEraseEntries.Count;
+                }
+                return total;
+            }
+        }
 
         /// <summary>
         /// 当前活动屏幕自适应句柄瞬态标签集合（供诊断与自动化测试断言）。
         /// </summary>
-        public static IReadOnlyList<TransientHandleBadgeSpec> ActiveTransientBadges => _activeBadges;
+        public static IReadOnlyList<TransientHandleBadgeSpec> ActiveTransientBadges
+        {
+            get
+            {
+                var bucket = GetBucketForActiveDocument(createIfMissing: false);
+                return bucket != null
+                    ? (IReadOnlyList<TransientHandleBadgeSpec>)bucket.ActiveBadges
+                    : Array.Empty<TransientHandleBadgeSpec>();
+            }
+        }
 
         /// <summary>
         /// 当前活动句柄瞬态标签文本列表（供诊断与自动化测试断言）。
         /// </summary>
-        public static IReadOnlyList<string> ActiveTransientLabelTexts => _activeBadges.Select(b => b.LabelText).ToList();
+        public static IReadOnlyList<string> ActiveTransientLabelTexts =>
+            ActiveTransientBadges.Select(b => b.LabelText).ToList();
+
+        private static void EnsureDocumentLifecycleEventsHooked()
+        {
+            if (_docEventsHooked)
+                return;
+
+            try
+            {
+                DocumentCollection dm = AcadApp.DocumentManager;
+                if (dm == null)
+                    return;
+
+                dm.DocumentToBeDeactivated += OnDocumentToBeDeactivated;
+                dm.DocumentToBeDestroyed += OnDocumentToBeDestroyed;
+                dm.DocumentActivated += OnDocumentActivatedForTransients;
+                dm.DocumentDestroyed += OnDocumentDestroyedForTransients;
+                _docEventsHooked = true;
+            }
+            catch
+            {
+                // 忽略受限宿主环境下的事件订阅异常
+            }
+        }
+
+        private static void OnDocumentToBeDeactivated(object sender, DocumentCollectionEventArgs e)
+        {
+            try
+            {
+                // 切离旧文档前，旧文档仍为当前活动文档（CurrentTransientManager 精准指向旧文档 AcGsModel），
+                // 立即擦除并释放旧文档瞬态对象，确保后台图纸零悬空非托管指针。
+                if (e?.Document != null)
+                {
+                    ClearAuxiliaryGraphics(e.Document);
+                }
+            }
+            catch { }
+        }
+
+        private static void OnDocumentToBeDestroyed(object sender, DocumentCollectionEventArgs e)
+        {
+            try
+            {
+                if (e?.Document != null)
+                {
+                    ClearAuxiliaryGraphics(e.Document);
+                }
+            }
+            catch { }
+        }
+
+        private static void OnDocumentActivatedForTransients(object sender, DocumentCollectionEventArgs e)
+        {
+            try
+            {
+                if (e?.Document != null)
+                {
+                    FlushDeferredErasures(e.Document);
+                }
+            }
+            catch { }
+        }
+
+        private static void OnDocumentDestroyedForTransients(object sender, DocumentDestroyedEventArgs e)
+        {
+            try
+            {
+                // 清理所有已彻底销毁文档遗留的分桶条目（此时其 AcGsModel 已由 CAD 拆毁）
+                var activeDbPtrs = new HashSet<IntPtr>();
+                DocumentCollection dm = AcadApp.DocumentManager;
+                if (dm != null)
+                {
+                    foreach (Document d in dm)
+                    {
+                        IntPtr p = ResolveDocDbPtr(d);
+                        if (p != IntPtr.Zero)
+                            activeDbPtrs.Add(p);
+                    }
+                }
+
+                var deadKeys = _bucketsByDocDbPtr.Keys
+                    .Where(k => k != IntPtr.Zero && !activeDbPtrs.Contains(k))
+                    .ToList();
+
+                foreach (IntPtr deadKey in deadKeys)
+                {
+                    if (_bucketsByDocDbPtr.TryGetValue(deadKey, out var deadBucket))
+                    {
+                        DisposeOrphanedEntries(deadBucket.ActiveEntries);
+                        DisposeOrphanedEntries(deadBucket.DeferredEraseEntries);
+                        deadBucket.ActiveBadges.Clear();
+                        _bucketsByDocDbPtr.Remove(deadKey);
+                    }
+                }
+            }
+            catch { }
+        }
 
         /// <summary>
-        /// 将一个内存中的图形（如 Line）作为临时图形显示在屏幕最顶层
+        /// 将一个内存中的图形（如 Line）作为临时图形显示在当前活动文档的屏幕最顶层。
         /// </summary>
         public static void AddGraphic(Drawable drawable)
         {
             AddGraphic(drawable, requiresViewRefresh: false);
         }
 
-        private static void AddGraphic(Drawable drawable, bool requiresViewRefresh)
+        private static bool AddGraphic(Drawable drawable, bool requiresViewRefresh)
         {
-            if (drawable == null) return;
+            if (drawable == null || drawable.IsDisposed)
+                return false;
+
+            EnsureDocumentLifecycleEventsHooked();
 
             try
             {
-                // 调用 CAD 底层 API 渲染到屏幕
-                TransientManager.CurrentTransientManager.AddTransient(
-                    drawable, 
-                    TransientDrawingMode.DirectTopmost, // 直接画在最顶层，不会被遮挡
-                    128, 
-                    new IntegerCollection()
-                );
+                IntPtr ownerDbPtr = ResolveActiveDocDbPtr(out _);
+                bool addedToAcGs = false;
+                var tm = TransientManager.CurrentTransientManager;
+                if (tm != null)
+                {
+                    addedToAcGs = tm.AddTransient(
+                        drawable,
+                        TransientDrawingMode.DirectTopmost,
+                        128,
+                        EmptyViewports);
+                }
 
-                // 加入全局列表以便后续清理
-                _tempGraphics.Add(drawable);
+                if (!_bucketsByDocDbPtr.TryGetValue(ownerDbPtr, out DocumentTransientBucket bucket))
+                {
+                    bucket = new DocumentTransientBucket(ownerDbPtr);
+                    _bucketsByDocDbPtr[ownerDbPtr] = bucket;
+                }
+
+                bucket.ActiveEntries.Add(new TransientEntry
+                {
+                    Drawable = drawable,
+                    RequiresViewRefresh = requiresViewRefresh,
+                    AddedToAcGs = addedToAcGs
+                });
+
                 if (requiresViewRefresh)
                 {
-                    _viewResponsiveGraphics.Add(drawable);
                     EnsureViewChangedHooked();
                 }
+
+                return true;
             }
             catch
             {
+                TransientHandleBadgeHost.UnregisterDrawable(drawable);
                 try { drawable.Dispose(); } catch { }
+                return false;
             }
         }
 
         private static void EnsureViewChangedHooked()
         {
-            if (_viewResponsiveGraphics.Count == 0 || process_pipeline.Core.Config.ConfigManager.IsHeadlessOrSuppressedUi)
+            if (ActiveViewResponsiveCount == 0 || process_pipeline.Core.Config.ConfigManager.IsHeadlessOrSuppressedUi)
                 return;
 
             try
             {
-                Document activeDoc = AcadApp.DocumentManager?.MdiActiveDocument;
-                if (activeDoc == null)
+                IntPtr activeDbPtr = ResolveActiveDocDbPtr(out Document activeDoc);
+                if (activeDoc == null || activeDbPtr == IntPtr.Zero)
                     return;
 
-                if (!ReferenceEquals(_viewSubscribedDoc, activeDoc))
+                if (_viewSubscribedDocDbPtr != activeDbPtr)
                 {
                     UnhookViewChanged();
                     _viewSubscribedDoc = activeDoc;
+                    _viewSubscribedDocDbPtr = activeDbPtr;
                     _viewSubscribedDoc.ViewChanged += OnActiveDocumentViewChanged;
                     _lastSubscribedViewSize = TryGetCurrentViewSize();
                 }
@@ -114,23 +343,28 @@ namespace process_pipeline.Utils
             }
             catch
             {
-                // 忽略无头或文档切换瞬态异常
+                // 忽略无界面或文档切换瞬态异常
             }
         }
 
         private static void UnhookViewChanged()
         {
+            if (_pendingIdleViewRefresh)
+            {
+                _pendingIdleViewRefresh = false;
+                try { AcadApp.Idle -= OnIdleRefreshViewTransients; } catch { }
+            }
+
             if (_viewSubscribedDoc != null)
             {
                 try
                 {
                     _viewSubscribedDoc.ViewChanged -= OnActiveDocumentViewChanged;
                 }
-                catch
-                {
-                }
+                catch { }
                 _viewSubscribedDoc = null;
             }
+            _viewSubscribedDocDbPtr = IntPtr.Zero;
             _lastSubscribedViewSize = -1.0;
         }
 
@@ -146,60 +380,101 @@ namespace process_pipeline.Utils
                         return size;
                 }
             }
-            catch
-            {
-            }
+            catch { }
             return -1.0;
         }
 
         /// <summary>
         /// 监听视口缩放变化（滚轮缩放 / ZOOM）：
-        /// 纯平移时 VIEWSIZE 不变直接零开销跳过；仅当缩放比例变化时对瞬态图形调用 UpdateTransient，
-        /// 强制 AutoCAD 2019 DirectX 显示列表按新缩放比例重跑 ViewportDraw，保持句柄字号、外框与高亮线宽恒定屏幕像素。
+        /// 绝不在 ViewChanged 渲染栈中途同步调用 UpdateTransient（避免重入损坏 DirectX 11 显示列表），
+        /// 仅在缩放比例变化时通过标准 Application.Idle 空闲帧合并执行一次安全刷新。
         /// </summary>
         private static void OnActiveDocumentViewChanged(object sender, EventArgs e)
         {
-            if (_isUpdatingViewTransients || _viewResponsiveGraphics.Count == 0)
-                return;
-
-            double curViewSize = TryGetCurrentViewSize();
-            if (curViewSize <= 0.0)
-                return;
-
-            if (_lastSubscribedViewSize > 0.0 &&
-                Math.Abs(curViewSize - _lastSubscribedViewSize) / _lastSubscribedViewSize < 0.005)
+            try
             {
-                // 纯平移操作，缩放比例未变化，无需刷新
-                return;
+                if (_isUpdatingViewTransients || _pendingIdleViewRefresh)
+                    return;
+
+                IntPtr activeDbPtr = ResolveActiveDocDbPtr(out _);
+                if (activeDbPtr == IntPtr.Zero || activeDbPtr != _viewSubscribedDocDbPtr)
+                    return;
+
+                if (!_bucketsByDocDbPtr.TryGetValue(activeDbPtr, out DocumentTransientBucket bucket) ||
+                    bucket.ActiveEntries.Count == 0)
+                {
+                    return;
+                }
+
+                double curViewSize = TryGetCurrentViewSize();
+                if (curViewSize <= 0.0)
+                    return;
+
+                if (_lastSubscribedViewSize > 0.0 &&
+                    Math.Abs(curViewSize - _lastSubscribedViewSize) / _lastSubscribedViewSize < 0.005)
+                {
+                    // 纯平移操作，缩放比例未变化，无需刷新
+                    return;
+                }
+
+                _pendingIdleViewRefresh = true;
+                AcadApp.Idle -= OnIdleRefreshViewTransients;
+                AcadApp.Idle += OnIdleRefreshViewTransients;
             }
+            catch { }
+        }
+
+        private static void OnIdleRefreshViewTransients(object sender, EventArgs e)
+        {
+            _pendingIdleViewRefresh = false;
+            try { AcadApp.Idle -= OnIdleRefreshViewTransients; } catch { }
+
+            if (_isUpdatingViewTransients)
+                return;
 
             _isUpdatingViewTransients = true;
             try
             {
-                _lastSubscribedViewSize = curViewSize;
+                IntPtr activeDbPtr = ResolveActiveDocDbPtr(out Document activeDoc);
+                if (activeDoc == null || activeDbPtr == IntPtr.Zero || activeDbPtr != _viewSubscribedDocDbPtr)
+                    return;
+
+                if (!_bucketsByDocDbPtr.TryGetValue(activeDbPtr, out DocumentTransientBucket bucket) ||
+                    bucket.ActiveEntries.Count == 0)
+                {
+                    return;
+                }
+
+                double curViewSize = TryGetCurrentViewSize();
+                if (curViewSize > 0.0)
+                {
+                    _lastSubscribedViewSize = curViewSize;
+                }
+
                 var tm = TransientManager.CurrentTransientManager;
                 if (tm == null)
                     return;
 
-                var emptyVps = new IntegerCollection();
-                for (int i = 0; i < _viewResponsiveGraphics.Count; i++)
+                for (int i = 0; i < bucket.ActiveEntries.Count; i++)
                 {
-                    Drawable d = _viewResponsiveGraphics[i];
-                    if (d == null || d.IsDisposed)
+                    TransientEntry entry = bucket.ActiveEntries[i];
+                    if (!entry.RequiresViewRefresh || !entry.AddedToAcGs)
+                        continue;
+
+                    Drawable d = entry.Drawable;
+                    if (d == null || d.IsDisposed || d.UnmanagedObject == IntPtr.Zero)
                         continue;
 
                     try
                     {
-                        tm.UpdateTransient(d, emptyVps);
+                        tm.UpdateTransient(d, EmptyViewports);
                     }
-                    catch
-                    {
-                    }
+                    catch { }
                 }
             }
             catch
             {
-                // 忽略视口快速缩放期间的偶发重入异常
+                // 忽略空闲帧偶发异常，保障主线程稳定
             }
             finally
             {
@@ -207,43 +482,195 @@ namespace process_pipeline.Utils
             }
         }
 
+        /// <summary>
+        /// 清理当前活动文档的瞬态辅助图形。
+        /// </summary>
         public static void ClearAuxiliaryGraphics()
+        {
+            IntPtr activeDbPtr = ResolveActiveDocDbPtr(out _);
+            ClearBucketByDocDbPtr(activeDbPtr, targetDocIsActive: true);
+        }
+
+        /// <summary>
+        /// 清理指定文档归属的瞬态辅助图形（严格校验所属文档是否当前活动，绝不跨文档误擦并提前 Dispose）。
+        /// </summary>
+        public static void ClearAuxiliaryGraphics(Document targetDoc)
+        {
+            IntPtr targetDbPtr = ResolveDocDbPtr(targetDoc);
+            IntPtr activeDbPtr = ResolveActiveDocDbPtr(out _);
+            bool isTargetActive = targetDbPtr == activeDbPtr;
+            ClearBucketByDocDbPtr(targetDbPtr, targetDocIsActive: isTargetActive);
+        }
+
+        /// <summary>
+        /// 清理指定数据库归属的瞬态辅助图形（供后台修改已打开 MDI 文档前调用）。
+        /// </summary>
+        public static void ClearAuxiliaryGraphicsForDatabase(Autodesk.AutoCAD.DatabaseServices.Database targetDb)
+        {
+            if (targetDb == null)
+                return;
+
+            IntPtr targetDbPtr = IntPtr.Zero;
+            try { targetDbPtr = targetDb.UnmanagedObject; } catch { }
+            if (targetDbPtr == IntPtr.Zero)
+                return;
+
+            IntPtr activeDbPtr = ResolveActiveDocDbPtr(out _);
+            ClearBucketByDocDbPtr(targetDbPtr, targetDocIsActive: targetDbPtr == activeDbPtr);
+        }
+
+        /// <summary>
+        /// 当某文档重新激活时，立即清理该文档此前因处于后台而延迟擦除的瞬态条目。
+        /// </summary>
+        public static void FlushDeferredErasures(Document activeDoc)
+        {
+            IntPtr targetDbPtr = ResolveDocDbPtr(activeDoc);
+            IntPtr curActiveDbPtr = ResolveActiveDocDbPtr(out _);
+            if (targetDbPtr == IntPtr.Zero || targetDbPtr != curActiveDbPtr)
+                return;
+
+            if (!_bucketsByDocDbPtr.TryGetValue(targetDbPtr, out DocumentTransientBucket bucket) ||
+                bucket.DeferredEraseEntries.Count == 0)
+            {
+                return;
+            }
+
+            var toFlush = bucket.DeferredEraseEntries.ToList();
+            bucket.DeferredEraseEntries.Clear();
+            EraseEntriesSafely(toFlush, bucket.DeferredEraseEntries, targetDocIsActive: true);
+        }
+
+        /// <summary>
+        /// 插件卸载（IExtensionApplication.Terminate）时彻底释放全部瞬态资源、取消事件订阅并注销全局 DrawableOverrule。
+        /// </summary>
+        public static void Shutdown()
         {
             UnhookViewChanged();
 
-            if (_tempGraphics.Count == 0 && _viewResponsiveGraphics.Count == 0 && _activeBadges.Count == 0)
-                return;
-
-            foreach (var drawable in _tempGraphics)
+            if (_docEventsHooked)
             {
-                TransientHandleBadgeHost.UnregisterDrawable(drawable);
-
                 try
                 {
-                    // 从屏幕上抹除这个瞬态图形
-                    TransientManager.CurrentTransientManager.EraseTransient(
-                        drawable, 
-                        new IntegerCollection()
-                    );
+                    DocumentCollection dm = AcadApp.DocumentManager;
+                    if (dm != null)
+                    {
+                        dm.DocumentToBeDeactivated -= OnDocumentToBeDeactivated;
+                        dm.DocumentToBeDestroyed -= OnDocumentToBeDestroyed;
+                        dm.DocumentActivated -= OnDocumentActivatedForTransients;
+                        dm.DocumentDestroyed -= OnDocumentDestroyedForTransients;
+                    }
                 }
-                catch
-                {
-                }
-
-                try
-                {
-                    // 释放非托管内存
-                    drawable.Dispose();
-                }
-                catch
-                {
-                }
+                catch { }
+                _docEventsHooked = false;
             }
 
-            _tempGraphics.Clear();
-            _viewResponsiveGraphics.Clear();
-            _activeBadges.Clear();
-            TransientHandleBadgeHost.ClearAllSpecs();
+            try
+            {
+                ClearAuxiliaryGraphics();
+            }
+            catch { }
+
+            foreach (var bucket in _bucketsByDocDbPtr.Values)
+            {
+                DisposeOrphanedEntries(bucket.ActiveEntries);
+                DisposeOrphanedEntries(bucket.DeferredEraseEntries);
+                bucket.ActiveBadges.Clear();
+            }
+            _bucketsByDocDbPtr.Clear();
+
+            TransientHandleBadgeHost.UnregisterOverrules();
+        }
+
+        private static void ClearBucketByDocDbPtr(IntPtr targetDbPtr, bool targetDocIsActive)
+        {
+            if (targetDbPtr == _viewSubscribedDocDbPtr)
+            {
+                UnhookViewChanged();
+            }
+
+            if (!_bucketsByDocDbPtr.TryGetValue(targetDbPtr, out DocumentTransientBucket bucket))
+                return;
+
+            if (bucket.ActiveEntries.Count == 0 && bucket.DeferredEraseEntries.Count == 0 && bucket.ActiveBadges.Count == 0)
+                return;
+
+            var entriesToClear = new List<TransientEntry>(bucket.ActiveEntries.Count + bucket.DeferredEraseEntries.Count);
+            entriesToClear.AddRange(bucket.ActiveEntries);
+            entriesToClear.AddRange(bucket.DeferredEraseEntries);
+
+            bucket.ActiveEntries.Clear();
+            bucket.DeferredEraseEntries.Clear();
+            bucket.ActiveBadges.Clear();
+
+            EraseEntriesSafely(entriesToClear, bucket.DeferredEraseEntries, targetDocIsActive);
+        }
+
+        private static void EraseEntriesSafely(
+            List<TransientEntry> entries,
+            List<TransientEntry> deferredQueue,
+            bool targetDocIsActive)
+        {
+            if (entries == null || entries.Count == 0)
+                return;
+
+            var tm = targetDocIsActive ? TransientManager.CurrentTransientManager : null;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                TransientEntry entry = entries[i];
+                Drawable drawable = entry?.Drawable;
+                if (drawable == null || drawable.IsDisposed)
+                    continue;
+
+                if (!entry.AddedToAcGs)
+                {
+                    TransientHandleBadgeHost.UnregisterDrawable(drawable);
+                    try { drawable.Dispose(); } catch { }
+                    continue;
+                }
+
+                bool erased = false;
+                if (targetDocIsActive && tm != null)
+                {
+                    try
+                    {
+                        erased = tm.EraseTransient(drawable, EmptyViewports);
+                    }
+                    catch
+                    {
+                        erased = false;
+                    }
+                }
+
+                if (erased)
+                {
+                    TransientHandleBadgeHost.UnregisterDrawable(drawable);
+                    try { drawable.Dispose(); } catch { }
+                }
+                else
+                {
+                    // 铁律：只要 AcGsModel 尚未确认擦除成功，绝不提前 Dispose 底层 C++ 内存，
+                    // 转入该文档的延迟队列待其重新激活或销毁前再完成安全擦除，彻底杜绝 Use-After-Free 闪退。
+                    deferredQueue?.Add(entry);
+                }
+            }
+        }
+
+        private static void DisposeOrphanedEntries(List<TransientEntry> entries)
+        {
+            if (entries == null || entries.Count == 0)
+                return;
+
+            for (int i = 0; i < entries.Count; i++)
+            {
+                Drawable d = entries[i]?.Drawable;
+                if (d == null) continue;
+                TransientHandleBadgeHost.UnregisterDrawable(d);
+                if (!d.IsDisposed)
+                {
+                    try { d.Dispose(); } catch { }
+                }
+            }
+            entries.Clear();
         }
 
         public static void DrawAuxiliaryLines(List<MatchItem> possibleMatches)
@@ -855,11 +1282,9 @@ namespace process_pipeline.Utils
             if (badgePoint == null)
                 return;
 
-            int beforeCount = _tempGraphics.Count;
-            AddGraphic(badgePoint, requiresViewRefresh: true);
-            if (_tempGraphics.Count > beforeCount)
+            if (AddGraphic(badgePoint, requiresViewRefresh: true))
             {
-                _activeBadges.Add(spec);
+                GetBucketForActiveDocument(createIfMissing: true)?.ActiveBadges.Add(spec);
             }
             else
             {
@@ -1109,9 +1534,7 @@ namespace process_pipeline.Utils
             if (rectSolid == null)
                 return;
 
-            int beforeCount = _tempGraphics.Count;
-            AddGraphic(rectSolid, requiresViewRefresh: true);
-            if (_tempGraphics.Count <= beforeCount)
+            if (!AddGraphic(rectSolid, requiresViewRefresh: true))
             {
                 TransientHandleBadgeHost.UnregisterDrawable(rectSolid);
             }
@@ -1138,9 +1561,7 @@ namespace process_pipeline.Utils
             if (screenSolid == null)
                 return;
 
-            int beforeCount = _tempGraphics.Count;
-            AddGraphic(screenSolid, requiresViewRefresh: true);
-            if (_tempGraphics.Count <= beforeCount)
+            if (!AddGraphic(screenSolid, requiresViewRefresh: true))
             {
                 TransientHandleBadgeHost.UnregisterDrawable(screenSolid);
             }

@@ -1737,12 +1737,16 @@ namespace Cad.Plugin
                                                 process_pipeline.Utils.GraphicManager.ActiveViewResponsiveCount == 0 &&
                                                 process_pipeline.Utils.GraphicManager.ActiveTransientCount > 0;
 
-                                            // 4. 清空瞬态高亮后计数归零
+                                            // 4. 清空瞬态高亮后计数归零（且验证跨数据库清理不误伤当前活动文档瞬态、延迟擦除队列为 0）
+                                            process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphicsForDatabase(badgeDb);
+                                            bool crossDbClearIsolated = process_pipeline.Utils.GraphicManager.ActiveTransientCount > 0;
                                             process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphics();
                                             bool clearedCleanly =
+                                                crossDbClearIsolated &&
                                                 process_pipeline.Utils.GraphicManager.ActiveTransientCount == 0 &&
                                                 process_pipeline.Utils.GraphicManager.ActiveViewResponsiveCount == 0 &&
-                                                process_pipeline.Utils.GraphicManager.ActiveTransientBadges.Count == 0;
+                                                process_pipeline.Utils.GraphicManager.ActiveTransientBadges.Count == 0 &&
+                                                process_pipeline.Utils.GraphicManager.PendingDeferredEraseCount == 0;
 
                                             AssertTrue(
                                                 singleMaintBadgesOk && singleAll13Rendered && multiSelectSkipsBadges && clearedCleanly,

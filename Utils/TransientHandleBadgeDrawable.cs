@@ -306,6 +306,115 @@ namespace process_pipeline.Utils
             }
         }
 
+        /// <summary>
+        /// 在插件卸载（IExtensionApplication.Terminate）时主动注销全局 DrawableOverrule 并清空注册表，
+        /// 防止 AutoCAD 退出阶段发生卸载顺序冲突。
+        /// </summary>
+        public static void UnregisterOverrules()
+        {
+            ClearAllSpecs();
+
+            lock (SyncRoot)
+            {
+                if (!_overrulesRegistered)
+                    return;
+
+                try
+                {
+                    if (_pointOverrule != null)
+                    {
+                        Overrule.RemoveOverrule(RXObject.GetClass(typeof(DBPoint)), _pointOverrule);
+                        _pointOverrule.Dispose();
+                        _pointOverrule = null;
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    if (_geomOverrule != null)
+                    {
+                        Overrule.RemoveOverrule(RXObject.GetClass(typeof(AcadSolid)), _geomOverrule);
+                        _geomOverrule.Dispose();
+                        _geomOverrule = null;
+                    }
+                }
+                catch { }
+
+                _overrulesRegistered = false;
+            }
+        }
+
+        internal static bool IsFinite(double value)
+        {
+            return !double.IsNaN(value) && !double.IsInfinity(value) && Math.Abs(value) < 1e12;
+        }
+
+        internal static bool IsFinitePoint(Point3d pt)
+        {
+            return IsFinite(pt.X) && IsFinite(pt.Y) && IsFinite(pt.Z);
+        }
+
+        internal static bool TryResolveSafePixelsPerUnit(ViewportDraw vd, Point3d referencePoint, out double pxPerUnit)
+        {
+            pxPerUnit = 1.0;
+            if (vd?.Viewport == null || !IsFinitePoint(referencePoint))
+                return false;
+
+            try
+            {
+                Point2d pixelsPerUnit = vd.Viewport.GetNumPixelsInUnitSquare(referencePoint);
+                double raw = Math.Max(Math.Abs(pixelsPerUnit.Y), Math.Abs(pixelsPerUnit.X));
+                if (double.IsNaN(raw) || double.IsInfinity(raw) || raw <= 1e-9)
+                    return false;
+
+                // 限制合理像素换算上下界，避免极远缩小或极近放大时世界坐标偏移量溢出或下溢为退化零面积多边形
+                if (raw < 1e-5) raw = 1e-5;
+                if (raw > 1e6) raw = 1e6;
+                pxPerUnit = raw;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 复用局部 Point3dCollection 提交非退化有限四边形至 AcGiViewportGeometry.Polygon，
+        /// 杜绝 NaN/Infinity 或共线零面积多边形进入 DirectX 三角剖分器引发非托管崩溃。
+        /// </summary>
+        internal static void TrySubmitQuadPolygon(
+            ViewportGeometry geometry,
+            Point3dCollection reusablePts,
+            Point3d p0,
+            Point3d p1,
+            Point3d p2,
+            Point3d p3)
+        {
+            if (geometry == null || reusablePts == null)
+                return;
+
+            if (!IsFinitePoint(p0) || !IsFinitePoint(p1) || !IsFinitePoint(p2) || !IsFinitePoint(p3))
+                return;
+
+            Vector3d e01 = p1 - p0;
+            Vector3d e03 = p3 - p0;
+            Vector3d e12 = p2 - p1;
+            Vector3d e23 = p3 - p2;
+
+            // 至少有一个三角形面积非零，防止共线退化多边形进入渲染管线
+            if (e01.CrossProduct(e03).Length <= 1e-12 && e12.CrossProduct(e23).Length <= 1e-12)
+                return;
+
+            reusablePts.Clear();
+            reusablePts.Add(p0);
+            reusablePts.Add(p1);
+            reusablePts.Add(p2);
+            reusablePts.Add(p3);
+            geometry.Polygon(reusablePts);
+        }
+
         internal static EntityColor ResolveRoleBorderColor(short aciColorIndex)
         {
             switch (aciColorIndex)
@@ -334,10 +443,11 @@ namespace process_pipeline.Utils
         }
 
         /// <summary>
-        /// 用 4 条无缝拼接的填充边框条在指定局部坐标系（origin, right, up）下绘制屏幕恒定像素宽度的矩形边框。
+        /// 用 4 条无缝拼接的填充边框条在指定局部坐标系（origin, right, up）下绘制屏幕恒定像素宽度的矩形边框（复用局部 Point3dCollection）。
         /// </summary>
         internal static void DrawFilledFrameStrips(
             ViewportDraw vd,
+            Point3dCollection reusablePts,
             Point3d origin,
             Vector3d right,
             Vector3d up,
@@ -346,6 +456,9 @@ namespace process_pipeline.Utils
             double halfT,
             EntityColor color)
         {
+            if (vd == null || reusablePts == null || !IsFinitePoint(origin) || !IsFinite(boxW) || !IsFinite(boxH) || !IsFinite(halfT) || halfT <= 1e-12)
+                return;
+
             vd.SubEntityTraits.FillType = FillType.FillAlways;
             vd.SubEntityTraits.Transparency = new Transparency(255);
             vd.SubEntityTraits.TrueColor = color;
@@ -362,66 +475,51 @@ namespace process_pipeline.Utils
 
             if (inL >= inR || inB >= inT)
             {
-                using (var solidPts = new Point3dCollection
-                {
+                TrySubmitQuadPolygon(
+                    vd.Geometry,
+                    reusablePts,
                     origin + right * outL + up * outB,
                     origin + right * outR + up * outB,
                     origin + right * outR + up * outT,
-                    origin + right * outL + up * outT
-                })
-                {
-                    vd.Geometry.Polygon(solidPts);
-                }
+                    origin + right * outL + up * outT);
                 return;
             }
 
             // 底边条
-            using (var bottomStrip = new Point3dCollection
-            {
+            TrySubmitQuadPolygon(
+                vd.Geometry,
+                reusablePts,
                 origin + right * outL + up * outB,
                 origin + right * outR + up * outB,
                 origin + right * outR + up * inB,
-                origin + right * outL + up * inB
-            })
-            {
-                vd.Geometry.Polygon(bottomStrip);
-            }
+                origin + right * outL + up * inB);
 
             // 顶边条
-            using (var topStrip = new Point3dCollection
-            {
+            TrySubmitQuadPolygon(
+                vd.Geometry,
+                reusablePts,
                 origin + right * outL + up * inT,
                 origin + right * outR + up * inT,
                 origin + right * outR + up * outT,
-                origin + right * outL + up * outT
-            })
-            {
-                vd.Geometry.Polygon(topStrip);
-            }
+                origin + right * outL + up * outT);
 
             // 左边条
-            using (var leftStrip = new Point3dCollection
-            {
+            TrySubmitQuadPolygon(
+                vd.Geometry,
+                reusablePts,
                 origin + right * outL + up * inB,
                 origin + right * inL + up * inB,
                 origin + right * inL + up * inT,
-                origin + right * outL + up * inT
-            })
-            {
-                vd.Geometry.Polygon(leftStrip);
-            }
+                origin + right * outL + up * inT);
 
             // 右边条
-            using (var rightStrip = new Point3dCollection
-            {
+            TrySubmitQuadPolygon(
+                vd.Geometry,
+                reusablePts,
                 origin + right * inR + up * inB,
                 origin + right * outR + up * inB,
                 origin + right * outR + up * inT,
-                origin + right * inR + up * inT
-            })
-            {
-                vd.Geometry.Polygon(rightStrip);
-            }
+                origin + right * inR + up * inT);
         }
     }
 
@@ -441,7 +539,7 @@ namespace process_pipeline.Utils
 
         public override bool IsApplicable(RXObject overruledSubject)
         {
-            if (overruledSubject == null)
+            if (overruledSubject == null || overruledSubject.IsDisposed)
                 return false;
 
             try
@@ -460,42 +558,66 @@ namespace process_pipeline.Utils
 
         public override int SetAttributes(Drawable drawable, DrawableTraits traits)
         {
-            int attrs = base.SetAttributes(drawable, traits);
-            if (drawable != null && TransientHandleBadgeHost.HasScreenGeomSpec(drawable.UnmanagedObject))
+            try
             {
-                attrs |= (int)(DrawableAttributes.ViewDependentViewportDraw | DrawableAttributes.RegenDraw);
+                int attrs = base.SetAttributes(drawable, traits);
+                if (drawable != null && !drawable.IsDisposed && TransientHandleBadgeHost.HasScreenGeomSpec(drawable.UnmanagedObject))
+                {
+                    attrs |= (int)(DrawableAttributes.ViewDependentViewportDraw | DrawableAttributes.RegenDraw);
+                }
+                return attrs;
             }
-            return attrs;
+            catch
+            {
+                return 0;
+            }
         }
 
         public override bool WorldDraw(Drawable drawable, WorldDraw wd)
         {
-            if (drawable != null && TransientHandleBadgeHost.HasScreenGeomSpec(drawable.UnmanagedObject))
+            try
+            {
+                if (drawable != null && !drawable.IsDisposed && TransientHandleBadgeHost.HasScreenGeomSpec(drawable.UnmanagedObject))
+                {
+                    return false;
+                }
+                return base.WorldDraw(drawable, wd);
+            }
+            catch
             {
                 return false;
             }
-            return base.WorldDraw(drawable, wd);
         }
 
         public override void ViewportDraw(Drawable drawable, ViewportDraw vd)
         {
-            if (drawable == null || vd == null)
+            if (drawable == null || drawable.IsDisposed || vd == null)
                 return;
 
-            IntPtr ptr = drawable.UnmanagedObject;
-            if (TransientHandleBadgeHost.TryGetRectSpec(ptr, out TransientScreenRectSpec rectSpec) && rectSpec != null)
+            try
             {
-                DrawScreenConstantRect(vd, rectSpec);
-                return;
-            }
+                IntPtr ptr = drawable.UnmanagedObject;
+                if (ptr == IntPtr.Zero)
+                    return;
 
-            if (TransientHandleBadgeHost.TryGetPolylineSpec(ptr, out TransientScreenPolylineSpec polySpec) && polySpec != null)
+                if (TransientHandleBadgeHost.TryGetRectSpec(ptr, out TransientScreenRectSpec rectSpec) && rectSpec != null)
+                {
+                    DrawScreenConstantRect(vd, rectSpec);
+                    return;
+                }
+
+                if (TransientHandleBadgeHost.TryGetPolylineSpec(ptr, out TransientScreenPolylineSpec polySpec) && polySpec != null)
+                {
+                    DrawScreenConstantPolyline(vd, polySpec);
+                    return;
+                }
+
+                base.ViewportDraw(drawable, vd);
+            }
+            catch
             {
-                DrawScreenConstantPolyline(vd, polySpec);
-                return;
+                // 严禁任何托管异常穿透回 AcGs C++ 渲染栈
             }
-
-            base.ViewportDraw(drawable, vd);
         }
 
         private static void DrawScreenConstantRect(ViewportDraw vd, TransientScreenRectSpec spec)
@@ -507,26 +629,32 @@ namespace process_pipeline.Utils
                 double x2 = spec.MaxPoint.X;
                 double y2 = spec.MaxPoint.Y;
                 double z = spec.MinPoint.Z;
+                if (!TransientHandleBadgeHost.IsFinite(x1) || !TransientHandleBadgeHost.IsFinite(y1) ||
+                    !TransientHandleBadgeHost.IsFinite(x2) || !TransientHandleBadgeHost.IsFinite(y2) ||
+                    !TransientHandleBadgeHost.IsFinite(z))
+                {
+                    return;
+                }
 
                 Point3d center = new Point3d((x1 + x2) * 0.5, (y1 + y2) * 0.5, z);
-                Point2d pixelsPerUnit = vd.Viewport.GetNumPixelsInUnitSquare(center);
-                double pxPerUnit = Math.Max(pixelsPerUnit.Y, pixelsPerUnit.X);
-                if (double.IsNaN(pxPerUnit) || double.IsInfinity(pxPerUnit) || pxPerUnit <= 1e-9)
-                {
-                    pxPerUnit = 1.0;
-                }
+                if (!TransientHandleBadgeHost.TryResolveSafePixelsPerUnit(vd, center, out double pxPerUnit))
+                    return;
 
                 double halfT = (spec.PixelThickness * 0.5) / pxPerUnit;
                 Point3d origin = new Point3d(x1, y1, z);
-                TransientHandleBadgeHost.DrawFilledFrameStrips(
-                    vd,
-                    origin,
-                    Vector3d.XAxis,
-                    Vector3d.YAxis,
-                    x2 - x1,
-                    y2 - y1,
-                    halfT,
-                    TransientHandleBadgeHost.ResolveRoleBorderColor(spec.ColorIndex));
+                using (var reusablePts = new Point3dCollection())
+                {
+                    TransientHandleBadgeHost.DrawFilledFrameStrips(
+                        vd,
+                        reusablePts,
+                        origin,
+                        Vector3d.XAxis,
+                        Vector3d.YAxis,
+                        x2 - x1,
+                        y2 - y1,
+                        halfT,
+                        TransientHandleBadgeHost.ResolveRoleBorderColor(spec.ColorIndex));
+                }
             }
             catch
             {
@@ -543,14 +671,12 @@ namespace process_pipeline.Utils
                     return;
 
                 Point3d repPt = pts[pts.Count / 2];
-                Point2d pixelsPerUnit = vd.Viewport.GetNumPixelsInUnitSquare(repPt);
-                double pxPerUnit = Math.Max(pixelsPerUnit.Y, pixelsPerUnit.X);
-                if (double.IsNaN(pxPerUnit) || double.IsInfinity(pxPerUnit) || pxPerUnit <= 1e-9)
-                {
-                    pxPerUnit = 1.0;
-                }
+                if (!TransientHandleBadgeHost.TryResolveSafePixelsPerUnit(vd, repPt, out double pxPerUnit))
+                    return;
 
                 double halfT = (spec.PixelThickness * 0.5) / pxPerUnit;
+                if (!TransientHandleBadgeHost.IsFinite(halfT) || halfT <= 1e-12)
+                    return;
 
                 Matrix3d eyeToWorld = vd.Viewport.EyeToWorldTransform;
                 Vector3d normal = Vector3d.ZAxis.TransformBy(eyeToWorld);
@@ -560,66 +686,80 @@ namespace process_pipeline.Utils
                 vd.SubEntityTraits.Transparency = new Transparency(255);
                 vd.SubEntityTraits.TrueColor = TransientHandleBadgeHost.ResolveRoleBorderColor(spec.ColorIndex);
 
-                int segCount = spec.IsClosed ? pts.Count : pts.Count - 1;
-                for (int i = 0; i < segCount; i++)
+                using (var reusablePts = new Point3dCollection())
                 {
-                    Point3d a = pts[i];
-                    Point3d b = pts[(i + 1) % pts.Count];
-                    Vector3d dir = b - a;
-                    if (dir.Length <= 1e-6)
-                        continue;
+                    int segCount = spec.IsClosed ? pts.Count : pts.Count - 1;
+                    for (int i = 0; i < segCount; i++)
+                    {
+                        Point3d a = pts[i];
+                        Point3d b = pts[(i + 1) % pts.Count];
+                        if (!TransientHandleBadgeHost.IsFinitePoint(a) || !TransientHandleBadgeHost.IsFinitePoint(b))
+                            continue;
 
-                    Vector3d perp = normal.CrossProduct(dir);
-                    if (perp.Length <= 1e-9)
-                    {
-                        perp = Vector3d.ZAxis.CrossProduct(dir);
-                    }
-                    if (perp.Length <= 1e-9)
-                        continue;
+                        Vector3d dir = b - a;
+                        if (dir.Length <= 1e-6)
+                            continue;
 
-                    perp = perp.GetNormal() * halfT;
-                    using (var quad = new Point3dCollection
-                    {
-                        a - perp,
-                        b - perp,
-                        b + perp,
-                        a + perp
-                    })
-                    {
-                        vd.Geometry.Polygon(quad);
-                    }
-                }
-
-                // 在折点处补齐八边形圆滑衔接帽，消除 L/U 型急弯折点缺口
-                int jointStart = spec.IsClosed ? 0 : 1;
-                int jointEnd = spec.IsClosed ? pts.Count : pts.Count - 1;
-                if (jointEnd > jointStart && halfT > 1e-7)
-                {
-                    Vector3d right = Vector3d.XAxis.TransformBy(eyeToWorld);
-                    Vector3d up = Vector3d.YAxis.TransformBy(eyeToWorld);
-                    if (right.Length < 1e-9 || up.Length < 1e-9)
-                    {
-                        right = Vector3d.XAxis;
-                        up = Vector3d.YAxis;
-                    }
-                    else
-                    {
-                        right = right.GetNormal();
-                        up = up.GetNormal();
-                    }
-
-                    const int CapSides = 8;
-                    for (int j = jointStart; j < jointEnd; j++)
-                    {
-                        Point3d v = pts[j];
-                        using (var capPts = new Point3dCollection())
+                        Vector3d perp = normal.CrossProduct(dir);
+                        if (perp.Length <= 1e-9)
                         {
+                            perp = Vector3d.ZAxis.CrossProduct(dir);
+                        }
+                        if (perp.Length <= 1e-9)
+                            continue;
+
+                        perp = perp.GetNormal() * halfT;
+                        TransientHandleBadgeHost.TrySubmitQuadPolygon(
+                            vd.Geometry,
+                            reusablePts,
+                            a - perp,
+                            b - perp,
+                            b + perp,
+                            a + perp);
+                    }
+
+                    // 在折点处补齐八边形圆滑衔接帽，消除 L/U 型急弯折点缺口
+                    int jointStart = spec.IsClosed ? 0 : 1;
+                    int jointEnd = spec.IsClosed ? pts.Count : pts.Count - 1;
+                    if (jointEnd > jointStart && halfT > 1e-7)
+                    {
+                        Vector3d right = Vector3d.XAxis.TransformBy(eyeToWorld);
+                        Vector3d up = Vector3d.YAxis.TransformBy(eyeToWorld);
+                        if (right.Length < 1e-9 || up.Length < 1e-9)
+                        {
+                            right = Vector3d.XAxis;
+                            up = Vector3d.YAxis;
+                        }
+                        else
+                        {
+                            right = right.GetNormal();
+                            up = up.GetNormal();
+                        }
+
+                        const int CapSides = 8;
+                        for (int j = jointStart; j < jointEnd; j++)
+                        {
+                            Point3d v = pts[j];
+                            if (!TransientHandleBadgeHost.IsFinitePoint(v))
+                                continue;
+
+                            reusablePts.Clear();
+                            bool capValid = true;
                             for (int k = 0; k < CapSides; k++)
                             {
                                 double ang = (2.0 * Math.PI * k) / CapSides;
-                                capPts.Add(v + right * (Math.Cos(ang) * halfT) + up * (Math.Sin(ang) * halfT));
+                                Point3d capPt = v + right * (Math.Cos(ang) * halfT) + up * (Math.Sin(ang) * halfT);
+                                if (!TransientHandleBadgeHost.IsFinitePoint(capPt))
+                                {
+                                    capValid = false;
+                                    break;
+                                }
+                                reusablePts.Add(capPt);
                             }
-                            vd.Geometry.Polygon(capPts);
+                            if (capValid && reusablePts.Count == CapSides)
+                            {
+                                vd.Geometry.Polygon(reusablePts);
+                            }
                         }
                     }
                 }
@@ -646,7 +786,7 @@ namespace process_pipeline.Utils
 
         public override bool IsApplicable(RXObject overruledSubject)
         {
-            if (overruledSubject == null)
+            if (overruledSubject == null || overruledSubject.IsDisposed)
                 return false;
 
             try
@@ -664,50 +804,63 @@ namespace process_pipeline.Utils
 
         public override int SetAttributes(Drawable drawable, DrawableTraits traits)
         {
-            int attrs = base.SetAttributes(drawable, traits);
-            if (drawable != null && TransientHandleBadgeHost.TryGetBadgeSpec(drawable.UnmanagedObject, out TransientHandleBadgeSpec spec) && spec != null)
+            try
             {
-                attrs |= (int)(DrawableAttributes.ViewDependentViewportDraw | DrawableAttributes.RegenDraw);
-                if (traits is SubEntityTraits subTraits)
+                int attrs = base.SetAttributes(drawable, traits);
+                if (drawable != null && !drawable.IsDisposed &&
+                    TransientHandleBadgeHost.TryGetBadgeSpec(drawable.UnmanagedObject, out TransientHandleBadgeSpec spec) && spec != null)
                 {
-                    subTraits.Color = spec.BorderColorIndex;
+                    attrs |= (int)(DrawableAttributes.ViewDependentViewportDraw | DrawableAttributes.RegenDraw);
+                    if (traits is SubEntityTraits subTraits)
+                    {
+                        subTraits.Color = spec.BorderColorIndex;
+                    }
                 }
+                return attrs;
             }
-            return attrs;
+            catch
+            {
+                return 0;
+            }
         }
 
         public override bool WorldDraw(Drawable drawable, WorldDraw wd)
         {
-            if (drawable != null && TransientHandleBadgeHost.HasBadgeSpec(drawable.UnmanagedObject))
+            try
             {
-                // 返回 false 强制进入 ViewportDraw，按当前视口缩放比例动态渲染屏幕恒定字号
+                if (drawable != null && !drawable.IsDisposed && TransientHandleBadgeHost.HasBadgeSpec(drawable.UnmanagedObject))
+                {
+                    // 返回 false 强制进入 ViewportDraw，按当前视口缩放比例动态渲染屏幕恒定字号
+                    return false;
+                }
+
+                return base.WorldDraw(drawable, wd);
+            }
+            catch
+            {
                 return false;
             }
-
-            return base.WorldDraw(drawable, wd);
         }
 
         public override void ViewportDraw(Drawable drawable, ViewportDraw vd)
         {
-            if (drawable == null || vd == null)
+            if (drawable == null || drawable.IsDisposed || vd == null)
                 return;
-
-            if (!TransientHandleBadgeHost.TryGetBadgeSpec(drawable.UnmanagedObject, out TransientHandleBadgeSpec spec) ||
-                spec == null ||
-                string.IsNullOrWhiteSpace(spec.LabelText))
-            {
-                base.ViewportDraw(drawable, vd);
-                return;
-            }
 
             try
             {
-                Point2d pixelsPerUnit = vd.Viewport.GetNumPixelsInUnitSquare(spec.AnchorPoint);
-                double pxPerUnit = Math.Max(pixelsPerUnit.Y, pixelsPerUnit.X);
-                if (double.IsNaN(pxPerUnit) || double.IsInfinity(pxPerUnit) || pxPerUnit <= 1e-9)
+                IntPtr ptr = drawable.UnmanagedObject;
+                if (ptr == IntPtr.Zero ||
+                    !TransientHandleBadgeHost.TryGetBadgeSpec(ptr, out TransientHandleBadgeSpec spec) ||
+                    spec == null ||
+                    string.IsNullOrWhiteSpace(spec.LabelText))
                 {
-                    pxPerUnit = 1.0;
+                    base.ViewportDraw(drawable, vd);
+                    return;
                 }
+
+                if (!TransientHandleBadgeHost.TryResolveSafePixelsPerUnit(vd, spec.AnchorPoint, out double pxPerUnit))
+                    return;
 
                 double worldPerPixel = 1.0 / pxPerUnit;
 
@@ -750,47 +903,52 @@ namespace process_pipeline.Utils
 
                 EntityColor borderColor = TransientHandleBadgeHost.ResolveRoleBorderColor(spec.BorderColorIndex);
 
-                // 1. 仅当标签因防重叠抬升错行（slot > 0）时绘制细引导短线，零缝隙贴边角标无需引导线
-                if (spec.VerticalSlotOffset > 0)
+                // 单次 ViewportDraw 内全程复用同一个 Point3dCollection，避免每帧产生上百次非托管数组堆分配
+                using (var reusablePts = new Point3dCollection())
                 {
-                    vd.SubEntityTraits.FillType = FillType.FillNever;
-                    vd.SubEntityTraits.Transparency = new Transparency(215);
-                    vd.SubEntityTraits.TrueColor = borderColor;
-                    vd.SubEntityTraits.LineWeight = LineWeight.LineWeight018;
-
-                    using (var leaderPts = new Point3dCollection { spec.AnchorPoint, bottomCenter })
+                    // 1. 仅当标签因防重叠抬升错行（slot > 0）时绘制细引导短线，零缝隙贴边角标无需引导线
+                    if (spec.VerticalSlotOffset > 0 &&
+                        TransientHandleBadgeHost.IsFinitePoint(spec.AnchorPoint) &&
+                        TransientHandleBadgeHost.IsFinitePoint(bottomCenter) &&
+                        spec.AnchorPoint.DistanceTo(bottomCenter) > 1e-9)
                     {
-                        vd.Geometry.Polyline(leaderPts, normal, IntPtr.Zero);
+                        vd.SubEntityTraits.FillType = FillType.FillNever;
+                        vd.SubEntityTraits.Transparency = new Transparency(215);
+                        vd.SubEntityTraits.TrueColor = borderColor;
+                        vd.SubEntityTraits.LineWeight = LineWeight.LineWeight018;
+
+                        reusablePts.Clear();
+                        reusablePts.Add(spec.AnchorPoint);
+                        reusablePts.Add(bottomCenter);
+                        vd.Geometry.Polyline(reusablePts, normal, IntPtr.Zero);
                     }
+
+                    // 2. 深炭灰半透明底框（深/浅 CAD 背景下均保持高对比度）
+                    vd.SubEntityTraits.FillType = FillType.FillAlways;
+                    vd.SubEntityTraits.TrueColor = new EntityColor(24, 28, 36);
+                    vd.SubEntityTraits.Transparency = new Transparency(225);
+                    TransientHandleBadgeHost.TrySubmitQuadPolygon(vd.Geometry, reusablePts, p0, p1, p2, p3);
+
+                    // 3. 角色高亮色 3px 屏幕恒定宽加粗边框（与外包框视觉粗细完全一致，不随缩放变化）
+                    TransientHandleBadgeHost.DrawFilledFrameStrips(
+                        vd,
+                        reusablePts,
+                        origin,
+                        right,
+                        up,
+                        boxW,
+                        boxH,
+                        borderHalfT,
+                        borderColor);
+
+                    // 4. 句柄文本：彻底绕开 AutoCAD 2019 DirectTopmost 下 Geometry.Text 忽略颜色固定变蓝的 AcGi 底层缺陷，
+                    //    直接使用与外框完全一致的 Polygon 填充笔画矢量字库渲染（1.7px 屏幕恒定粗细、100% 精确与外框同色、零字体加载开销）
+                    vd.SubEntityTraits.FillType = FillType.FillAlways;
+                    vd.SubEntityTraits.Transparency = new Transparency(255);
+                    vd.SubEntityTraits.TrueColor = borderColor;
+                    Point3d textPos = origin + right * padX + up * padY;
+                    DrawPolygonVectorText(vd, reusablePts, textPos, right, up, textHeight, worldPerPixel, spec.LabelText);
                 }
-
-                // 2. 深炭灰半透明底框（深/浅 CAD 背景下均保持高对比度）
-                vd.SubEntityTraits.FillType = FillType.FillAlways;
-                vd.SubEntityTraits.TrueColor = new EntityColor(24, 28, 36);
-                vd.SubEntityTraits.Transparency = new Transparency(225);
-                using (var bgPts = new Point3dCollection { p0, p1, p2, p3 })
-                {
-                    vd.Geometry.Polygon(bgPts);
-                }
-
-                // 3. 角色高亮色 3px 屏幕恒定宽加粗边框（与外包框视觉粗细完全一致，不随缩放变化）
-                TransientHandleBadgeHost.DrawFilledFrameStrips(
-                    vd,
-                    origin,
-                    right,
-                    up,
-                    boxW,
-                    boxH,
-                    borderHalfT,
-                    borderColor);
-
-                // 4. 句柄文本：彻底绕开 AutoCAD 2019 DirectTopmost 下 Geometry.Text 忽略颜色固定变蓝的 AcGi 底层缺陷，
-                //    直接使用与外框完全一致的 Polygon 填充笔画矢量字库渲染（1.7px 屏幕恒定粗细、100% 精确与外框同色、零字体加载开销）
-                vd.SubEntityTraits.FillType = FillType.FillAlways;
-                vd.SubEntityTraits.Transparency = new Transparency(255);
-                vd.SubEntityTraits.TrueColor = borderColor;
-                Point3d textPos = origin + right * padX + up * padY;
-                DrawPolygonVectorText(vd, textPos, right, up, textHeight, worldPerPixel, spec.LabelText);
             }
             catch
             {
@@ -802,6 +960,7 @@ namespace process_pipeline.Utils
 
         private static void DrawPolygonVectorText(
             ViewportDraw vd,
+            Point3dCollection reusablePts,
             Point3d startPos,
             Vector3d right,
             Vector3d up,
@@ -809,10 +968,13 @@ namespace process_pipeline.Utils
             double worldPerPixel,
             string labelText)
         {
-            if (string.IsNullOrEmpty(labelText))
+            if (string.IsNullOrEmpty(labelText) || !TransientHandleBadgeHost.IsFinitePoint(startPos))
                 return;
 
             double halfStroke = 0.85 * worldPerPixel; // 1.7px 清晰加粗屏幕恒定笔画
+            if (!TransientHandleBadgeHost.IsFinite(halfStroke) || halfStroke <= 1e-12)
+                return;
+
             double cursorX = 0.0;
             double charSpacing = 0.14 * textHeight;
 
@@ -828,14 +990,18 @@ namespace process_pipeline.Utils
                 if (!VectorGlyphs.TryGetValue(key, out var glyph))
                 {
                     // 极少数非 ASCII 字符回退至原生 Geometry.Text
-                    vd.Geometry.Text(
-                        startPos + right * cursorX,
-                        right.CrossProduct(up).GetNormal(),
-                        right,
-                        textHeight,
-                        0.85,
-                        0.0,
-                        rawCh.ToString());
+                    Point3d chPos = startPos + right * cursorX;
+                    if (TransientHandleBadgeHost.IsFinitePoint(chPos))
+                    {
+                        vd.Geometry.Text(
+                            chPos,
+                            right.CrossProduct(up).GetNormal(),
+                            right,
+                            textHeight,
+                            0.85,
+                            0.0,
+                            rawCh.ToString());
+                    }
                     cursorX += 0.95 * textHeight;
                     continue;
                 }
@@ -847,7 +1013,7 @@ namespace process_pipeline.Utils
                     {
                         Point3d a = glyphOrigin + right * (stroke[i][0] * textHeight) + up * (stroke[i][1] * textHeight);
                         Point3d b = glyphOrigin + right * (stroke[i + 1][0] * textHeight) + up * (stroke[i + 1][1] * textHeight);
-                        DrawStrokeQuad(vd, a, b, right, up, halfStroke);
+                        DrawStrokeQuad(vd, reusablePts, a, b, right, up, halfStroke);
                     }
                 }
 
@@ -857,27 +1023,28 @@ namespace process_pipeline.Utils
 
         private static void DrawStrokeQuad(
             ViewportDraw vd,
+            Point3dCollection reusablePts,
             Point3d a,
             Point3d b,
             Vector3d right,
             Vector3d up,
             double halfT)
         {
+            if (!TransientHandleBadgeHost.IsFinitePoint(a) || !TransientHandleBadgeHost.IsFinitePoint(b))
+                return;
+
             Vector3d seg = b - a;
             double len = seg.Length;
             if (len <= 1e-8)
             {
                 // 点状字符（如小数点）绘制小方块
-                using (var dotPts = new Point3dCollection
-                {
+                TransientHandleBadgeHost.TrySubmitQuadPolygon(
+                    vd.Geometry,
+                    reusablePts,
                     a - right * halfT - up * halfT,
                     a + right * halfT - up * halfT,
                     a + right * halfT + up * halfT,
-                    a - right * halfT + up * halfT
-                })
-                {
-                    vd.Geometry.Polygon(dotPts);
-                }
+                    a - right * halfT + up * halfT);
                 return;
             }
 
@@ -892,16 +1059,13 @@ namespace process_pipeline.Utils
             Point3d aExt = a - cap;
             Point3d bExt = b + cap;
 
-            using (var quad = new Point3dCollection
-            {
+            TransientHandleBadgeHost.TrySubmitQuadPolygon(
+                vd.Geometry,
+                reusablePts,
                 aExt - perp,
                 bExt - perp,
                 bExt + perp,
-                aExt + perp
-            })
-            {
-                vd.Geometry.Polygon(quad);
-            }
+                aExt + perp);
         }
 
         internal static double EstimateTextWidth(string text, double textHeight)

@@ -51,8 +51,8 @@ namespace process_pipeline.Core
         {
             if (e?.Document == null) return;
 
-            // 清理屏幕上的瞬态辅助图形，防止跨文档残留
-            GraphicManager.ClearAuxiliaryGraphics();
+            // 仅清理即将关闭文档归属的瞬态辅助图形，避免跨文档误删
+            GraphicManager.ClearAuxiliaryGraphics(e.Document);
 
             if (_listeningDoc == e.Document)
             {
@@ -72,7 +72,8 @@ namespace process_pipeline.Core
             if (e?.Document == null || _paletteSet == null || _paletteSet.IsDisposed) return;
             if (_listeningDoc == e.Document) return;
 
-            GraphicManager.ClearAuxiliaryGraphics();
+            // 旧文档的瞬态图形已在其 DocumentToBeDeactivated 阶段精准擦除；此处刷新目标文档的延迟擦除队列
+            GraphicManager.FlushDeferredErasures(e.Document);
 
             if (_listeningDoc != null)
             {
