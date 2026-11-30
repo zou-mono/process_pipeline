@@ -231,6 +231,8 @@ namespace process_pipeline.Forms
         public const string AllLayersOption = "全部图层";
 
         private Database _activeDatabase;
+        private Database _explicitTemplateDb;
+        private string _explicitTemplateDwgPath;
         private PipeAttributeSnapshot _snapshot;
         private string _selectedLayerFilter = AllLayersOption;
         private string _searchKeyword = string.Empty;
@@ -271,6 +273,9 @@ namespace process_pipeline.Forms
         public ICommand LocateSelectedPipeCommand { get; }
         public ICommand ToggleAutoZoomCommand { get; }
         public ICommand CadSelectionChangedCommand { get; }
+        public ICommand UpsertSelectedBlocksCommand { get; }
+        public ICommand UndoCommand { get; }
+        public ICommand RedoCommand { get; }
 
         public PipeAttributeWindowViewModel()
         {
@@ -279,6 +284,9 @@ namespace process_pipeline.Forms
             LocateSelectedPipeCommand = new RelayCommand(_ => LocateSelectedPipe(forceZoom: true), _ => HasSinglePipeSelection);
             ToggleAutoZoomCommand = new RelayCommand(_ => AutoZoomOnSelect = !AutoZoomOnSelect);
             CadSelectionChangedCommand = new RelayCommand(_ => OnCadImpliedSelectionChanged());
+            UpsertSelectedBlocksCommand = new RelayCommand(_ => ExecuteUpsertSelectedBlocks(), _ => GetTargetRecordsForUpsert().Count > 0);
+            UndoCommand = new RelayCommand(_ => ExecuteUndo(), _ => CanExecuteUndo());
+            RedoCommand = new RelayCommand(_ => ExecuteRedo(), _ => CanExecuteRedo());
             RebuildEmptyPlaceholderTree();
         }
 
@@ -302,6 +310,41 @@ namespace process_pipeline.Forms
 
         public Visibility HasSinglePipeSelectionVisibility =>
             HasSinglePipeSelection ? Visibility.Visible : Visibility.Collapsed;
+
+        public Visibility UpsertBlocksMenuVisibility =>
+            GetTargetRecordsForUpsert().Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        public string UpsertBlocksMenuHeader
+        {
+            get
+            {
+                var targets = GetTargetRecordsForUpsert();
+                if (targets.Count == 0)
+                    return "生成/更新 ws 属性块";
+
+                if (_selectedTreeNode != null && _selectedTreeNode.IsGroupHeader)
+                {
+                    if (_selectedTreeNode.GroupState == PipeAttributeGroupState.PendingCheck)
+                        return $"批量强制生成全部待核查 ws 块 ({targets.Count} 条)";
+                    if (_selectedTreeNode.GroupState == PipeAttributeGroupState.PendingUpdate)
+                        return $"批量生成/更新全部待更新 ws 块 ({targets.Count} 条)";
+                    return $"同步更新全部已更新 ws 块 ({targets.Count} 条)";
+                }
+
+                if (targets.Count == 1)
+                {
+                    var rec = targets[0];
+                    if (rec.GroupState == PipeAttributeGroupState.PendingCheck && !rec.HasBoundBlock)
+                        return "强制按当前值生成 ws 属性块";
+                    return rec.HasBoundBlock ? "更新 ws 属性块" : "生成 ws 属性块";
+                }
+
+                bool allPendingCheckUnblocked = targets.All(r => r.GroupState == PipeAttributeGroupState.PendingCheck && !r.HasBoundBlock);
+                return allPendingCheckUnblocked
+                    ? $"批量强制生成 ws 属性块 ({targets.Count} 条)"
+                    : $"批量生成/更新 ws 属性块 ({targets.Count} 条)";
+            }
+        }
 
         public string SelectedLayerFilter
         {
@@ -370,6 +413,8 @@ namespace process_pipeline.Forms
         public void LoadFromDatabase(Database db, Database explicitTemplateDb = null, string explicitTemplateDwgPath = null)
         {
             _activeDatabase = db;
+            _explicitTemplateDb = explicitTemplateDb;
+            _explicitTemplateDwgPath = explicitTemplateDwgPath;
             if (db == null)
             {
                 LoadSnapshot(new PipeAttributeSnapshot());
@@ -389,7 +434,7 @@ namespace process_pipeline.Forms
                 return;
             }
 
-            LoadFromDatabase(targetDb);
+            LoadFromDatabase(targetDb, _explicitTemplateDb, _explicitTemplateDwgPath);
         }
 
         public void LoadSnapshot(PipeAttributeSnapshot snapshot)
@@ -545,7 +590,10 @@ namespace process_pipeline.Forms
         {
             OnPropertyChanged(nameof(HasSinglePipeSelection));
             OnPropertyChanged(nameof(HasSinglePipeSelectionVisibility));
+            OnPropertyChanged(nameof(UpsertBlocksMenuVisibility));
+            OnPropertyChanged(nameof(UpsertBlocksMenuHeader));
             (LocateSelectedPipeCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (UpsertSelectedBlocksCommand as RelayCommand)?.RaiseCanExecuteChanged();
             CurrentAttributeRows.Clear();
 
             if (_selectedPipeNodes.Count == 0)
@@ -649,9 +697,128 @@ namespace process_pipeline.Forms
 
             if (affectedRecords.Count > 0)
             {
+                // 策略 A：对于图纸上已存在绑定 ws 块的管线，修改确认后立即实时同步写回图纸属性块（并纳入 Ctrl+Z 撤销栈）
+                Database targetDb = _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+                var boundRecords = affectedRecords.Where(r => r.HasBoundBlock).ToList();
+                if (targetDb != null && !targetDb.IsDisposed && boundRecords.Count > 0)
+                {
+                    try
+                    {
+                        var session = DocumentSessionManager.GetOrCreateSession(targetDb);
+                        var op = new UpsertPipeAttributeBlockOperation(
+                            targetDb,
+                            boundRecords,
+                            description: boundRecords.Count == 1
+                                ? $"同步更新管线 [{boundRecords[0].PipeHandle}] 属性 {tag}={trimmedVal}"
+                                : $"批量同步更新 {boundRecords.Count} 条管线属性 {tag}={trimmedVal}",
+                            explicitTemplateDb: _explicitTemplateDb,
+                            explicitTemplateDwgPath: _explicitTemplateDwgPath);
+                        session.UndoRedoManager.ExecuteOperation(op);
+                        StatusSummaryText = $"已实时更新 {boundRecords.Count} 个图纸 ws 属性块（{tag}={trimmedVal}）";
+                    }
+                    catch (Exception ex)
+                    {
+                        StatusSummaryText = $"同步更新 ws 块失败：{ex.Message}";
+                    }
+                }
+
                 RebuildAttributeRowsForSelection();
                 FieldValueCommitted?.Invoke(affectedRecords, tag, trimmedVal);
             }
+        }
+
+        private List<PipeAttributeRecord> GetTargetRecordsForUpsert()
+        {
+            if (_selectedPipeNodes.Count > 0)
+            {
+                return _selectedPipeNodes
+                    .Where(n => n.Record != null && !n.Record.PipeId.IsNull)
+                    .Select(n => n.Record)
+                    .ToList();
+            }
+
+            if (_selectedTreeNode != null && _selectedTreeNode.IsGroupHeader)
+            {
+                return _selectedTreeNode.Children
+                    .Where(c => c.Record != null && !c.Record.PipeId.IsNull)
+                    .Select(c => c.Record)
+                    .ToList();
+            }
+
+            return new List<PipeAttributeRecord>();
+        }
+
+        public bool ExecuteUpsertSelectedBlocks()
+        {
+            var targets = GetTargetRecordsForUpsert();
+            Database targetDb = _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            if (targetDb == null || targetDb.IsDisposed || targets.Count == 0)
+                return false;
+
+            try
+            {
+                var session = DocumentSessionManager.GetOrCreateSession(targetDb);
+                var op = new UpsertPipeAttributeBlockOperation(
+                    targetDb,
+                    targets,
+                    explicitTemplateDb: _explicitTemplateDb,
+                    explicitTemplateDwgPath: _explicitTemplateDwgPath,
+                    afterChangedCallback: () =>
+                    {
+                        foreach (var rec in targets)
+                        {
+                            rec.GroupState = rec.HasBoundBlock
+                                ? (rec.Fields.Any(f => f.IsRequired && string.IsNullOrWhiteSpace(f.Value))
+                                    ? PipeAttributeGroupState.PendingCheck
+                                    : PipeAttributeGroupState.Updated)
+                                : PipeAttributeGroupState.PendingUpdate;
+                            rec.SummarySuffix = rec.HasBoundBlock ? $"块[{rec.BlockHandle}]" : "未建块";
+                        }
+                    });
+                session.UndoRedoManager.ExecuteOperation(op);
+                RebuildFilteredTree();
+                StatusSummaryText = $"已生成/更新 {targets.Count} 条管线的 ws 属性块（支持 Ctrl+Z 撤销）";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                StatusSummaryText = $"生成/更新 ws 块失败：{ex.Message}";
+                return false;
+            }
+        }
+
+        private bool CanExecuteUndo()
+        {
+            Database targetDb = _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            return targetDb != null && DocumentSessionManager.TryGetSession(targetDb)?.UndoRedoManager?.CanUndo == true;
+        }
+
+        private bool CanExecuteRedo()
+        {
+            Database targetDb = _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            return targetDb != null && DocumentSessionManager.TryGetSession(targetDb)?.UndoRedoManager?.CanRedo == true;
+        }
+
+        private void ExecuteUndo()
+        {
+            Database targetDb = _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            var mgr = targetDb != null ? DocumentSessionManager.TryGetSession(targetDb)?.UndoRedoManager : null;
+            if (mgr == null || !mgr.CanUndo)
+                return;
+
+            mgr.Undo();
+            RefreshCurrentDatabase();
+        }
+
+        private void ExecuteRedo()
+        {
+            Database targetDb = _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            var mgr = targetDb != null ? DocumentSessionManager.TryGetSession(targetDb)?.UndoRedoManager : null;
+            if (mgr == null || !mgr.CanRedo)
+                return;
+
+            mgr.Redo();
+            RefreshCurrentDatabase();
         }
 
         private void UpdateStatusSummaryText()

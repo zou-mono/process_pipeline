@@ -11,6 +11,11 @@
              SnapsToDevicePixels="True"
              UseLayoutRounding="True">
 
+  <UserControl.InputBindings>
+    <KeyBinding Key="Z" Modifiers="Control" Command="{Binding UndoCommand}"/>
+    <KeyBinding Key="Y" Modifiers="Control" Command="{Binding RedoCommand}"/>
+  </UserControl.InputBindings>
+
   <UserControl.Resources>
     <ResourceDictionary>
       <ResourceDictionary.MergedDictionaries>
@@ -413,6 +418,11 @@
                     </ResourceDictionary.MergedDictionaries>
                   </ResourceDictionary>
                 </ContextMenu.Resources>
+                <MenuItem Header="{Binding UpsertBlocksMenuHeader}"
+                          Command="{Binding UpsertSelectedBlocksCommand}"
+                          Visibility="{Binding UpsertBlocksMenuVisibility}"/>
+                <Separator Style="{StaticResource CadContextMenuSeparatorStyle}"
+                           Visibility="{Binding UpsertBlocksMenuVisibility}"/>
                 <MenuItem Header="定位至管线范围"
                           Command="{Binding LocateSelectedPipeCommand}"
                           Visibility="{Binding HasSinglePipeSelectionVisibility}">

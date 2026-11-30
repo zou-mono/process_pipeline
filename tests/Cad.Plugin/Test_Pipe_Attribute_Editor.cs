@@ -58,6 +58,8 @@ namespace Cad.Plugin
             RunCase("12.3-01 左侧树 Ctrl/Shift 多选与 CAD 框选多管联动校验", TestTreeCtrlShiftMultiSelect);
             RunCase("12.3-02 右侧属性表 <多种> 合并展示、枚举候选与批量赋值校验", TestMultiSelectBatchEditAndEnumSuggestions);
             RunCase("12.3-03 右侧属性表双模式复制（仅属性值 / 属性名+属性值）校验", TestDualModeCopyFormatting);
+            RunCase("12.4-01 强制生成 ws 属性块（19字段+Group+XData+不改管线图层）及 Undo/Redo 校验", TestForceCreateWsBlockAndUndoRedo);
+            RunCase("12.4-02 策略 A 已有 ws 块改值即时同步写回图纸及 Undo/Redo 校验", TestStrategyAImmediateSyncOnBoundBlock);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -484,6 +486,130 @@ namespace Cad.Plugin
             string rowsText = PipeAttributeCopyHelper.FormatRows(new[] { widthRow, typeRow });
             AssertTrue(rowsText == $"管径 (WIDTH)\t400{Environment.NewLine}管材 (TYPE)\tHDPE",
                 $"复制整行格式异常: '{rowsText}'");
+        }
+
+        private static Dictionary<string, string> ReadWsBlockAttributesFromDb(Database db, ObjectId blockId)
+        {
+            var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            using (var tr = db.TransactionManager.StartOpenCloseTransaction())
+            {
+                var br = tr.GetObject(blockId, OpenMode.ForRead, false) as BlockReference;
+                AssertTrue(br != null && !br.IsErased, "目标 ws 块不存在或已被删除");
+                foreach (ObjectId attId in br.AttributeCollection)
+                {
+                    if (tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference att)
+                    {
+                        dict[att.Tag.Trim()] = att.TextString ?? string.Empty;
+                    }
+                }
+            }
+            return dict;
+        }
+
+        private static string ReadEntityLayerFromDb(Database db, ObjectId entityId)
+        {
+            using (var tr = db.TransactionManager.StartOpenCloseTransaction())
+            {
+                var ent = tr.GetObject(entityId, OpenMode.ForRead, false) as Entity;
+                return ent?.Layer ?? string.Empty;
+            }
+        }
+
+        private static void TestForceCreateWsBlockAndUndoRedo()
+        {
+            string planDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                workDb.CloseInput(true);
+
+                var vm = new PipeAttributeWindowViewModel();
+                vm.LoadFromDatabase(workDb, null, prevDwgPath);
+
+                // 取第一条待核查（缺必填项、尚未建块）管线执行强制建块
+                var pendingNode = vm.TreeNodes[0].Children.FirstOrDefault();
+                AssertTrue(pendingNode != null && pendingNode.Record != null && !pendingNode.Record.HasBoundBlock,
+                    "新版数据应包含尚未建块的待核查管线");
+
+                var targetRec = pendingNode.Record;
+                string originalLayer = ReadEntityLayerFromDb(workDb, targetRec.PipeId);
+
+                vm.HandleTreeNodeClick(pendingNode, ctrlPressed: false, shiftPressed: false, userInitiated: false);
+                AssertTrue(vm.UpsertBlocksMenuHeader.Contains("强制"), $"待核查未建块菜单文案应包含'强制'，实际为：{vm.UpsertBlocksMenuHeader}");
+
+                bool ok = vm.ExecuteUpsertSelectedBlocks();
+                AssertTrue(ok, "强制生成 ws 块应成功执行");
+                AssertTrue(targetRec.HasBoundBlock, "强制建块后管线应绑定有效 ws 块句柄");
+
+                // 严格校验管线原图层未被改动
+                string layerAfter = ReadEntityLayerFromDb(workDb, targetRec.PipeId);
+                AssertTrue(string.Equals(originalLayer, layerAfter, StringComparison.OrdinalIgnoreCase),
+                    $"建块不应修改管线图层：原 [{originalLayer}]，现 [{layerAfter}]");
+
+                // 校验 19 个 AttributeReference 存在
+                var attrs = ReadWsBlockAttributesFromDb(workDb, targetRec.BlockId);
+                AssertTrue(attrs.Count == 19, $"新建 ws 块属性数预期 19，实际 {attrs.Count}");
+
+                // Undo 撤销应清除新建块并解绑
+                var session = process_pipeline.Core.DocumentSessionManager.GetOrCreateSession(workDb);
+                AssertTrue(session.UndoRedoManager.CanUndo, "强制建块后应可 Undo");
+                ObjectId createdBlockId = targetRec.BlockId;
+                session.UndoRedoManager.Undo();
+                AssertTrue(createdBlockId.IsErased, "Undo 后新建的 ws 块应被擦除");
+
+                // Redo 重做应重新建块成功
+                AssertTrue(session.UndoRedoManager.CanRedo, "Undo 后应可 Redo");
+                session.UndoRedoManager.Redo();
+                AssertTrue(targetRec.HasBoundBlock && !targetRec.BlockId.IsErased, "Redo 后应重新生成有效 ws 块");
+            }
+        }
+
+        private static void TestStrategyAImmediateSyncOnBoundBlock()
+        {
+            string planDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                workDb.CloseInput(true);
+
+                var vm = new PipeAttributeWindowViewModel();
+                vm.LoadFromDatabase(workDb, null, prevDwgPath);
+
+                var node = vm.TreeNodes[0].Children[0];
+                var rec = node.Record;
+                vm.HandleTreeNodeClick(node, ctrlPressed: false, shiftPressed: false, userInitiated: false);
+
+                // 先建块
+                AssertTrue(vm.ExecuteUpsertSelectedBlocks(), "前置建块应成功");
+                ObjectId boundBlockId = rec.BlockId;
+                AssertTrue(!boundBlockId.IsNull && !boundBlockId.IsErased, "前置建块应产出有效 BlockId");
+
+                // 选中该已有 ws 块的管线，在右侧属性表直接改 WIDTH=900 -> 策略 A 应立即写回图纸 ws 块！
+                vm.SelectPipeByHandle(rec.PipeHandle, fromCadSelection: true);
+                var widthRow = vm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "WIDTH", StringComparison.OrdinalIgnoreCase));
+                widthRow.EditValue = "900";
+
+                var attrsAfterEdit = ReadWsBlockAttributesFromDb(workDb, boundBlockId);
+                AssertTrue(attrsAfterEdit.TryGetValue("WIDTH", out string cadWidth) && cadWidth == "900",
+                    $"策略 A 已有块改值应立即同步至 CAD ws 块，预期 900，实际 '{cadWidth}'");
+
+                // Undo 应把图纸 ws 块里的 WIDTH 还原回修改前的值
+                var session = process_pipeline.Core.DocumentSessionManager.GetOrCreateSession(workDb);
+                session.UndoRedoManager.Undo();
+                var attrsAfterUndo = ReadWsBlockAttributesFromDb(workDb, boundBlockId);
+                AssertTrue(attrsAfterUndo.TryGetValue("WIDTH", out string widthUndone) && widthUndone != "900",
+                    $"Undo 后图纸 ws 块 WIDTH 应回滚，当前仍为 '{widthUndone}'");
+
+                // Redo 应再次同步为 900
+                session.UndoRedoManager.Redo();
+                var attrsAfterRedo = ReadWsBlockAttributesFromDb(workDb, boundBlockId);
+                AssertTrue(attrsAfterRedo.TryGetValue("WIDTH", out string widthRedone) && widthRedone == "900",
+                    $"Redo 后图纸 ws 块 WIDTH 应恢复为 900，实际为 '{widthRedone}'");
+            }
         }
 
         private static string ResolveDataFilePath(string fileName)
