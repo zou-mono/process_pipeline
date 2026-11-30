@@ -507,6 +507,45 @@ namespace process_pipeline.Core.Config
         public SjlyCodeMapping SjlyCodes { get; set; } = new SjlyCodeMapping();
 
         /// <summary>
+        /// 管线属性编辑面板（PIPEATTR）核心必填字段清单：为空或无效时标红警示并归入“待核查”节点（Stage 12 里程碑 12.7）。
+        /// </summary>
+        public List<string> RequiredAttributeTags { get; set; } = new List<string>
+        {
+            "WIDTH", "LEN", "GHZT", "SJLY", "LX"
+        };
+
+        /// <summary>
+        /// 获取当前必填属性字段集合（矩形渠箱自动追加 HEITH）。
+        /// </summary>
+        public HashSet<string> GetRequiredAttributeTagSet(bool isRectangularBox = false)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (RequiredAttributeTags != null && RequiredAttributeTags.Count > 0)
+            {
+                foreach (string tag in RequiredAttributeTags)
+                {
+                    if (!string.IsNullOrWhiteSpace(tag))
+                        set.Add(tag.Trim());
+                }
+            }
+            else
+            {
+                set.Add("WIDTH");
+                set.Add("LEN");
+                set.Add("GHZT");
+                set.Add("SJLY");
+                set.Add("LX");
+            }
+
+            if (isRectangularBox)
+            {
+                set.Add("HEITH");
+            }
+
+            return set;
+        }
+
+        /// <summary>
         /// 八大市政管线专业的图层与属性块名称配置列表。
         /// </summary>
         public List<SpecialtyMaintenanceProfile> Specialties { get; set; } = CreateDefaultSpecialties();

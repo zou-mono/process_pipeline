@@ -125,6 +125,8 @@ namespace process_pipeline.Forms
                 row.IsSelected = true;
                 row.Focus();
             }
+
+            _vm.UpdateActiveAttributeRowContext(GetSelectedAttributeRows().FirstOrDefault());
         }
 
         private void DataGrid_BeginningEdit(object sender, DataGridBeginningEditEventArgs e)
@@ -179,6 +181,23 @@ namespace process_pipeline.Forms
             string text = PipeAttributeCopyHelper.FormatRows(GetSelectedAttributeRows());
             PipeAttributeCopyHelper.TryCopyToClipboard(text);
             e.Handled = true;
+        }
+
+        private void CtxResetFieldToAuto_Click(object sender, RoutedEventArgs e)
+        {
+            foreach (var row in GetSelectedAttributeRows())
+            {
+                _vm.ResetFieldToAuto(row.Tag);
+            }
+        }
+
+        private void CtxLocateFieldSource_Click(object sender, RoutedEventArgs e)
+        {
+            var first = GetSelectedAttributeRows().FirstOrDefault();
+            if (first != null)
+            {
+                _vm.LocateFieldSourceEntity(first);
+            }
         }
 
         private void OnRequestBringNodeIntoView(PipeAttrTreeNodeVm targetNode)
@@ -239,6 +258,9 @@ namespace process_pipeline.Forms
         private PipeAttrTreeNodeVm _selectedTreeNode;
         private PipeAttrTreeNodeVm _selectionAnchorNode;
         private readonly List<PipeAttrTreeNodeVm> _selectedPipeNodes = new List<PipeAttrTreeNodeVm>();
+        private readonly Dictionary<string, Dictionary<string, string>> _preservedManualEdits =
+            new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+        private PipeAttrFieldRowVm _activeContextFieldRow;
         private bool _autoZoomOnSelect = true;
         private bool _isSyncingTreeToCad;
         private bool _isSyncingCadToTree;
@@ -274,6 +296,7 @@ namespace process_pipeline.Forms
         public ICommand ToggleAutoZoomCommand { get; }
         public ICommand CadSelectionChangedCommand { get; }
         public ICommand UpsertSelectedBlocksCommand { get; }
+        public ICommand ResetSelectedPipeToAutoCommand { get; }
         public ICommand ResetSelectedBlockColorsCommand { get; }
         public ICommand ResetAllBlockColorsCommand { get; }
         public ICommand UndoCommand { get; }
@@ -287,6 +310,7 @@ namespace process_pipeline.Forms
             ToggleAutoZoomCommand = new RelayCommand(_ => AutoZoomOnSelect = !AutoZoomOnSelect);
             CadSelectionChangedCommand = new RelayCommand(_ => OnCadImpliedSelectionChanged());
             UpsertSelectedBlocksCommand = new RelayCommand(_ => ExecuteUpsertSelectedBlocks(), _ => GetTargetRecordsForUpsert().Count > 0);
+            ResetSelectedPipeToAutoCommand = new RelayCommand(_ => ResetSelectedPipesToAuto(), _ => HasAnyManualEditsInSelection());
             ResetSelectedBlockColorsCommand = new RelayCommand(_ => ExecuteResetSelectedBlockColors(), _ => GetSelectedBoundBlockIds().Count > 0);
             ResetAllBlockColorsCommand = new RelayCommand(_ => ExecuteResetAllBlockColors(), _ => GetAllBoundBlockIds().Count > 0);
             UndoCommand = new RelayCommand(_ => ExecuteUndo(), _ => CanExecuteUndo());
@@ -317,6 +341,32 @@ namespace process_pipeline.Forms
 
         public Visibility UpsertBlocksMenuVisibility =>
             GetTargetRecordsForUpsert().Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        public Visibility ResetSelectedPipeToAutoVisibility =>
+            HasAnyManualEditsInSelection() ? Visibility.Visible : Visibility.Collapsed;
+
+        public Visibility CanResetSelectedFieldVisibility =>
+            _activeContextFieldRow != null && _activeContextFieldRow.CanResetToAuto
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+
+        public Visibility CanLocateFieldSourceVisibility =>
+            _activeContextFieldRow != null && !string.IsNullOrWhiteSpace(_activeContextFieldRow.SourceHandle)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+
+        public Visibility SelectedFieldActionSeparatorVisibility =>
+            CanResetSelectedFieldVisibility == Visibility.Visible || CanLocateFieldSourceVisibility == Visibility.Visible
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+
+        public void UpdateActiveAttributeRowContext(PipeAttrFieldRowVm row)
+        {
+            _activeContextFieldRow = row;
+            OnPropertyChanged(nameof(CanResetSelectedFieldVisibility));
+            OnPropertyChanged(nameof(CanLocateFieldSourceVisibility));
+            OnPropertyChanged(nameof(SelectedFieldActionSeparatorVisibility));
+        }
 
         public Visibility ResetSelectedColorsMenuVisibility =>
             GetSelectedBoundBlockIds().Count > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -433,6 +483,11 @@ namespace process_pipeline.Forms
 
         public void LoadFromDatabase(Database db, Database explicitTemplateDb = null, string explicitTemplateDwgPath = null)
         {
+            if (_activeDatabase != null && db != null && !WorkbenchXrefManager.IsSameDatabase(_activeDatabase, db))
+            {
+                _preservedManualEdits.Clear();
+            }
+
             _activeDatabase = db;
             _explicitTemplateDb = explicitTemplateDb;
             _explicitTemplateDwgPath = explicitTemplateDwgPath;
@@ -442,7 +497,13 @@ namespace process_pipeline.Forms
                 return;
             }
 
-            var snapshot = PipeAttributeBasicLoader.LoadSnapshot(db, explicitTemplateDb, explicitTemplateDwgPath);
+            var session = DocumentSessionManager.TryGetSession(db);
+            var snapshot = PipeAttributeAggregator.BuildAggregatedSnapshot(
+                db,
+                session,
+                explicitTemplateDb,
+                explicitTemplateDwgPath,
+                _preservedManualEdits);
             LoadSnapshot(snapshot);
         }
 
@@ -613,11 +674,13 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(HasSinglePipeSelectionVisibility));
             OnPropertyChanged(nameof(UpsertBlocksMenuVisibility));
             OnPropertyChanged(nameof(UpsertBlocksMenuHeader));
+            OnPropertyChanged(nameof(ResetSelectedPipeToAutoVisibility));
             OnPropertyChanged(nameof(ResetSelectedColorsMenuVisibility));
             OnPropertyChanged(nameof(ResetSelectedColorsMenuHeader));
             OnPropertyChanged(nameof(ResetAllColorsMenuVisibility));
             (LocateSelectedPipeCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (UpsertSelectedBlocksCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (ResetSelectedPipeToAutoCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (ResetSelectedBlockColorsCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (ResetAllBlockColorsCommand as RelayCommand)?.RaiseCanExecuteChanged();
             CurrentAttributeRows.Clear();
@@ -705,6 +768,7 @@ namespace process_pipeline.Forms
 
                 field.Value = trimmedVal;
                 field.IsManuallyEdited = true;
+                RecordManualEdit(rec.PipeHandle, tag, trimmedVal);
                 field.SourceSummary = string.IsNullOrEmpty(trimmedVal)
                     ? "人工清空该字段"
                     : $"人工编辑为 \"{trimmedVal}\"";
@@ -750,6 +814,166 @@ namespace process_pipeline.Forms
 
                 RebuildAttributeRowsForSelection();
                 FieldValueCommitted?.Invoke(affectedRecords, tag, trimmedVal);
+            }
+        }
+
+        private void RecordManualEdit(string pipeHandle, string tag, string value)
+        {
+            if (string.IsNullOrWhiteSpace(pipeHandle) || string.IsNullOrWhiteSpace(tag))
+                return;
+
+            if (!_preservedManualEdits.TryGetValue(pipeHandle, out var map))
+            {
+                map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                _preservedManualEdits[pipeHandle] = map;
+            }
+            map[tag] = value ?? string.Empty;
+        }
+
+        private void ClearManualEdit(string pipeHandle, string tag = null)
+        {
+            if (string.IsNullOrWhiteSpace(pipeHandle))
+                return;
+
+            if (string.IsNullOrWhiteSpace(tag))
+            {
+                _preservedManualEdits.Remove(pipeHandle);
+            }
+            else if (_preservedManualEdits.TryGetValue(pipeHandle, out var map))
+            {
+                map.Remove(tag);
+                if (map.Count == 0)
+                    _preservedManualEdits.Remove(pipeHandle);
+            }
+        }
+
+        private bool HasAnyManualEditsInSelection()
+        {
+            return GetTargetRecordsForUpsert().Any(r =>
+                r.Fields != null && r.Fields.Any(f => f != null && f.IsManuallyEdited));
+        }
+
+        /// <summary>
+        /// 将当前选中管线的指定字段恢复为前置核查自动匹配值（策略 A：若已有 ws 块同步写回）。
+        /// </summary>
+        public void ResetFieldToAuto(string tag)
+        {
+            if (string.IsNullOrWhiteSpace(tag) || _selectedPipeNodes.Count == 0)
+                return;
+
+            var affected = new List<PipeAttributeRecord>();
+            foreach (var node in _selectedPipeNodes)
+            {
+                var rec = node.Record;
+                var field = rec?.GetField(tag);
+                if (field == null)
+                    continue;
+
+                ClearManualEdit(rec.PipeHandle, tag);
+                field.Value = field.OriginalAutoValue ?? string.Empty;
+                field.State = field.OriginalAutoState;
+                field.IsManuallyEdited = false;
+                field.SourceSummary = $"已恢复为自动匹配值：{(string.IsNullOrEmpty(field.Value) ? "空" : field.Value)}";
+                affected.Add(rec);
+            }
+
+            if (affected.Count > 0)
+            {
+                SyncBoundBlocksAfterEdit(affected, tag, "恢复自动匹配值");
+                RebuildAttributeRowsForSelection();
+            }
+        }
+
+        public void ResetSelectedPipesToAuto()
+        {
+            var targets = GetTargetRecordsForUpsert();
+            if (targets.Count == 0)
+                return;
+
+            var affected = new List<PipeAttributeRecord>();
+            foreach (var rec in targets)
+            {
+                ClearManualEdit(rec.PipeHandle);
+                bool touched = false;
+                foreach (var f in rec.Fields)
+                {
+                    if (f != null && f.IsManuallyEdited)
+                    {
+                        f.Value = f.OriginalAutoValue ?? string.Empty;
+                        f.State = f.OriginalAutoState;
+                        f.IsManuallyEdited = false;
+                        touched = true;
+                    }
+                }
+                if (touched)
+                    affected.Add(rec);
+            }
+
+            if (affected.Count > 0)
+            {
+                SyncBoundBlocksAfterEdit(affected, "ALL", "全部恢复自动匹配值");
+                RebuildAttributeRowsForSelection();
+                StatusSummaryText = $"已将 {affected.Count} 条管线重置为前置核查自动匹配值";
+            }
+        }
+
+        private void SyncBoundBlocksAfterEdit(List<PipeAttributeRecord> affectedRecords, string tag, string actionLabel)
+        {
+            Database targetDb = _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            var boundRecords = affectedRecords.Where(r => r.HasBoundBlock).ToList();
+            if (targetDb == null || targetDb.IsDisposed || boundRecords.Count == 0)
+                return;
+
+            try
+            {
+                var session = DocumentSessionManager.GetOrCreateSession(targetDb);
+                var op = new UpsertPipeAttributeBlockOperation(
+                    targetDb,
+                    boundRecords,
+                    description: $"{actionLabel} ({tag})",
+                    explicitTemplateDb: _explicitTemplateDb,
+                    explicitTemplateDwgPath: _explicitTemplateDwgPath);
+                session.UndoRedoManager.ExecuteOperation(op);
+            }
+            catch (Exception ex)
+            {
+                StatusSummaryText = $"同步更新 ws 块失败：{ex.Message}";
+            }
+        }
+
+        public void LocateFieldSourceEntity(PipeAttrFieldRowVm row)
+        {
+            if (row == null || string.IsNullOrWhiteSpace(row.SourceHandle) || ConfigManager.IsHeadlessOrSuppressedUi)
+                return;
+
+            Document doc = AcadApp.DocumentManager?.MdiActiveDocument;
+            if (doc == null || doc.Database == null || doc.Editor == null)
+                return;
+
+            if (!long.TryParse(row.SourceHandle.Trim(), System.Globalization.NumberStyles.HexNumber,
+                System.Globalization.CultureInfo.InvariantCulture, out long handleVal) || handleVal == 0)
+                return;
+
+            try
+            {
+                using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(doc.Database))
+                {
+                    if (doc.Database.TryGetObjectId(new Handle(handleVal), out ObjectId srcId) &&
+                        !srcId.IsNull && srcId.IsValid && !srcId.IsErased)
+                    {
+                        var selector = new SelectByHandleService(doc.Database, doc.Editor);
+                        selector.SelectByHandles(new[] { srcId }, bZoomToExtent: true);
+                        StatusSummaryText = $"已定位至来源对象 [{row.SourceHandle}]";
+                    }
+                    else
+                    {
+                        StatusSummaryText = $"来源对象 [{row.SourceHandle}] 位于外部参考上版图纸中，请定位管线对照查看";
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略外部句柄定位失败
             }
         }
 
@@ -1493,6 +1717,9 @@ namespace process_pipeline.Forms
         public bool IsMultipleValues { get; private set; }
         public PipeAttributeFieldState State { get; private set; }
         public string SourceSummary { get; private set; }
+        public string SourceHandle { get; private set; }
+        public string PreviousValue { get; private set; }
+        public bool CanResetToAuto { get; private set; }
         public IReadOnlyList<string> EnumSuggestions { get; private set; }
 
         public bool HasEnumSuggestions => EnumSuggestions != null && EnumSuggestions.Count > 0;
@@ -1542,7 +1769,15 @@ namespace process_pipeline.Forms
                 string stateLabel = PipeAttributeVisualPalette.GetStateDisplayName(State);
                 string valueText = IsMultipleValues ? MultipleValuesPlaceholder : (string.IsNullOrEmpty(RawValue) ? "(空)" : RawValue);
                 string summary = !string.IsNullOrWhiteSpace(SourceSummary) ? SourceSummary : "无额外说明";
-                return $"{DisplayName} · {stateLabel}\n当前值：{valueText}\n【来源说明】{summary}";
+                string diffLine = !IsMultipleValues &&
+                                  !string.IsNullOrWhiteSpace(PreviousValue) &&
+                                  !string.Equals(PreviousValue, RawValue, StringComparison.OrdinalIgnoreCase)
+                    ? $"\n上版原值：{PreviousValue} → 当前值：{valueText}"
+                    : $"\n当前值：{valueText}";
+                string guide = State == PipeAttributeFieldState.MissingOrConflict
+                    ? "双击单元格直接输入数值，或在核查视图关联文字标注"
+                    : "双击单元格可修改；右键可复制、恢复自动值或定位来源对象";
+                return $"{DisplayName} · {stateLabel}{diffLine}\n【来源说明】{summary}\n【操作指引】{guide}";
             }
         }
 
@@ -1561,6 +1796,9 @@ namespace process_pipeline.Forms
                 IsMultipleValues = false,
                 State = entry.State,
                 SourceSummary = entry.SourceSummary,
+                SourceHandle = entry.SourceHandle ?? string.Empty,
+                PreviousValue = entry.PreviousValue ?? string.Empty,
+                CanResetToAuto = entry.IsManuallyEdited,
                 EnumSuggestions = PipeAttributeSchemaReader.GetFieldSuggestions(entry.Tag)
             };
         }
@@ -1601,6 +1839,9 @@ namespace process_pipeline.Forms
                 IsMultipleValues = isMultiple,
                 State = aggState,
                 SourceSummary = summary,
+                SourceHandle = string.Empty,
+                PreviousValue = string.Empty,
+                CanResetToAuto = entries.Any(e => e.IsManuallyEdited),
                 EnumSuggestions = PipeAttributeSchemaReader.GetFieldSuggestions(schema.Tag)
             };
         }

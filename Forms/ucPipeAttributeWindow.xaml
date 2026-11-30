@@ -421,6 +421,9 @@
                 <MenuItem Header="{Binding UpsertBlocksMenuHeader}"
                           Command="{Binding UpsertSelectedBlocksCommand}"
                           Visibility="{Binding UpsertBlocksMenuVisibility}"/>
+                <MenuItem Header="重置全部字段为自动匹配值"
+                          Command="{Binding ResetSelectedPipeToAutoCommand}"
+                          Visibility="{Binding ResetSelectedPipeToAutoVisibility}"/>
                 <MenuItem Header="{Binding ResetSelectedColorsMenuHeader}"
                           Command="{Binding ResetSelectedBlockColorsCommand}"
                           Visibility="{Binding ResetSelectedColorsMenuVisibility}"/>
@@ -515,6 +518,18 @@
                 <MenuItem Header="复制行（属性名与属性值）" Click="CtxCopyRows_Click" InputGestureText="Ctrl+C">
                   <MenuItem.Icon>
                     <ContentControl Template="{StaticResource IconTemplate.CopyClipboard}" Width="16" Height="16" Focusable="False"/>
+                  </MenuItem.Icon>
+                </MenuItem>
+                <Separator Style="{StaticResource CadContextMenuSeparatorStyle}"
+                           Visibility="{Binding SelectedFieldActionSeparatorVisibility}"/>
+                <MenuItem Header="恢复该字段为自动匹配值"
+                          Click="CtxResetFieldToAuto_Click"
+                          Visibility="{Binding CanResetSelectedFieldVisibility}"/>
+                <MenuItem Header="定位来源标注 / 上版属性块"
+                          Click="CtxLocateFieldSource_Click"
+                          Visibility="{Binding CanLocateFieldSourceVisibility}">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.ZoomTarget}" Width="16" Height="16" Focusable="False"/>
                   </MenuItem.Icon>
                 </MenuItem>
               </ContextMenu>

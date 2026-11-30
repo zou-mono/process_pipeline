@@ -63,6 +63,8 @@ namespace Cad.Plugin
             RunCase("12.5-01 CAD 图纸 ws 块双层四色 ACI 着色（块级聚合+19字段级）及 ByBlock 适配校验", TestDualLayerFourColorCadBlockColoring);
             RunCase("12.5-02 扩展数据 PIPE_ATTR_STATE 持久化与关图重开四色状态还原校验", TestXDataStatePersistenceAcrossSaveReopen);
             RunCase("12.6-01 交付前一键恢复 ws 块标准随层色（ByLayer）及 Undo/Redo 恢复高亮色校验", TestResetBlockColorsToByLayerAndUndoRedo);
+            RunCase("12.7-01 前置核查全量汇总引擎（1:1自动匹配+上版继承+缺项待核查）真实样图校验", TestFullCheckDrivenAggregationOnRealDrawings);
+            RunCase("12.7-02 刷新保护用户手填字段不被覆盖及恢复自动匹配值校验", TestManualEditPreservationAndResetToAuto);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -826,6 +828,92 @@ namespace Cad.Plugin
                     var br = (BlockReference)tr.GetObject(blkId, OpenMode.ForRead);
                     AssertTrue(br.Color.IsByLayer, "Redo 后应再次恢复为 ByLayer");
                 }
+            }
+        }
+
+        private static void TestFullCheckDrivenAggregationOnRealDrawings()
+        {
+            string planDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+
+            using (var planDb = new Database(false, true))
+            {
+                planDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                planDb.CloseInput(true);
+
+                var snapshot = PipeAttributeAggregator.BuildAggregatedSnapshot(planDb, null, null, prevDwgPath);
+                AssertTrue(snapshot.Records.Count >= 250, $"全量汇总应覆盖全部新版有效管线 (>=250)，实际 {snapshot.Records.Count}");
+
+                int pendingCheckCount = snapshot.Records.Count(r => r.GroupState == PipeAttributeGroupState.PendingCheck);
+                int pendingUpdateCount = snapshot.Records.Count(r => r.GroupState == PipeAttributeGroupState.PendingUpdate);
+
+                Logger.Info($"[12.7-01] 全量汇总结果：共 {snapshot.Records.Count} 条，待核查 {pendingCheckCount}，待更新 {pendingUpdateCount}");
+
+                AssertTrue(pendingUpdateCount > 100, $"应有大量 1:1 自动匹配/上版同源继承管线归入【待更新】，实际仅 {pendingUpdateCount} 条");
+                AssertTrue(pendingCheckCount > 0, $"应有无法自动匹配的管线归入【待核查】，实际为 {pendingCheckCount} 条");
+
+                // 验证存在携带新版标注来源句柄与 AutoMatched 状态的管径字段
+                bool hasAutoMatchedWidthWithSource = snapshot.Records.Any(r =>
+                {
+                    var w = r.GetField("WIDTH");
+                    return w != null &&
+                           !string.IsNullOrWhiteSpace(w.Value) &&
+                           !string.IsNullOrWhiteSpace(w.SourceHandle) &&
+                           (w.State == PipeAttributeFieldState.AutoMatched || w.State == PipeAttributeFieldState.Inherited);
+                });
+                AssertTrue(hasAutoMatchedWidthWithSource, "应存在由新版文字标注或上版同源自动匹配的管径及来源句柄");
+
+                // 验证存在上版直接继承字段（如 TYPE/QSBG/MDBG 标为 Inherited 灰色）
+                bool hasInheritedFromPrev = snapshot.Records.Any(r =>
+                    r.Fields.Any(f => f.State == PipeAttributeFieldState.Inherited && !string.IsNullOrWhiteSpace(f.Value)));
+                AssertTrue(hasInheritedFromPrev, "应存在直接继承自上版数据的灰色 Inherited 字段");
+
+                // 验证 105 号管线（与 102 共标 162 未关联前）正确落入待核查且 WIDTH 标红
+                var rec105 = snapshot.Records.FirstOrDefault(r => string.Equals(r.PipeHandle, "105", StringComparison.OrdinalIgnoreCase));
+                if (rec105 != null)
+                {
+                    AssertTrue(rec105.GroupState == PipeAttributeGroupState.PendingCheck,
+                        $"未关联标注前 105 应归入待核查，实际为 {rec105.GroupState}");
+                    AssertTrue(rec105.GetField("WIDTH").State == PipeAttributeFieldState.MissingOrConflict,
+                        "未关联标注前 105 的 WIDTH 应为 MissingOrConflict");
+                }
+            }
+        }
+
+        private static void TestManualEditPreservationAndResetToAuto()
+        {
+            string planDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+
+            using (var planDb = new Database(false, true))
+            {
+                planDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                planDb.CloseInput(true);
+
+                var vm = new PipeAttributeWindowViewModel();
+                vm.LoadFromDatabase(planDb, null, prevDwgPath);
+
+                // 选一条待更新管线手工改 TYPE="球墨铸铁"，再刷新，应保护手填值不被覆盖
+                var targetNode = vm.TreeNodes[1].Children.First();
+                string handle = targetNode.Record.PipeHandle;
+                string autoTypeBefore = targetNode.Record.GetField("TYPE").OriginalAutoValue;
+
+                vm.HandleTreeNodeClick(targetNode, ctrlPressed: false, shiftPressed: false, userInitiated: false);
+                var typeRow = vm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "TYPE", StringComparison.OrdinalIgnoreCase));
+                typeRow.EditValue = "球墨铸铁";
+
+                // 模拟外部刷新
+                vm.RefreshCurrentDatabase();
+                vm.SelectPipeByHandle(handle, fromCadSelection: true);
+                var typeRowAfterRefresh = vm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "TYPE", StringComparison.OrdinalIgnoreCase));
+                AssertTrue(typeRowAfterRefresh.RawValue == "球墨铸铁" && typeRowAfterRefresh.CanResetToAuto,
+                    "刷新后应保护用户已手工修改的 TYPE='球墨铸铁' 不被静默覆盖");
+
+                // 恢复该字段为自动匹配值 -> 应还原为 autoTypeBefore 且清除人工修改标记
+                vm.ResetFieldToAuto("TYPE");
+                var typeRowAfterReset = vm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "TYPE", StringComparison.OrdinalIgnoreCase));
+                AssertTrue(typeRowAfterReset.RawValue == autoTypeBefore && !typeRowAfterReset.CanResetToAuto,
+                    $"恢复自动匹配值后 TYPE 应还原为 '{autoTypeBefore}'，实际为 '{typeRowAfterReset.RawValue}'");
             }
         }
 
