@@ -8,6 +8,7 @@ using process_pipeline.Core.Maintenance;
 using process_pipeline.Core.Maintenance.Domain;
 using process_pipeline.Core.Maintenance.Rules;
 using process_pipeline.Core.PreCheck;
+using process_pipeline.Core.Search;
 using process_pipeline.Geometry;
 using process_pipeline.Models;
 using process_pipeline.Themes;
@@ -537,6 +538,9 @@ namespace process_pipeline.Forms
         private bool _isTreeCollapsed;
         private string _statusText = "就绪";
         private string _keyword = string.Empty;
+        private static readonly FieldSearchSchema MainCheckSearchSchema = BuildMainCheckSearchSchema();
+        private FieldSearchQuery _compiledSearchQuery = FieldSearchQuery.Parse(string.Empty, MainCheckSearchSchema);
+        private readonly SearchHistoryBuffer _searchHistory = new SearchHistoryBuffer(SearchHistoryBuffer.DefaultMaxCount);
         private GridLengthCache _cache = new GridLengthCache();
 
         // ============================================================
@@ -1022,6 +1026,8 @@ namespace process_pipeline.Forms
             CadSelectionChangedCommand = new RelayCommand(_ => OnImpliedSelectionChanged());
             ShowAllRowsCommand = new RelayCommand(_ => SetShowSelectedOnlyMode(false));
             ShowSelectedRowsCommand = new RelayCommand(_ => SetShowSelectedOnlyMode(true));
+            CommitSearchHistoryCommand = new RelayCommand(p => RecordSearchHistory(p as string ?? _keyword));
+            ClearSearchCommand = new RelayCommand(_ => Keyword = string.Empty);
             ToggleGridColumnCommand = new RelayCommand(
                 param => ToggleGridColumn(param as string),
                 param => CanToggleGridColumn(param as string));
@@ -1112,14 +1118,45 @@ namespace process_pipeline.Forms
             set => Set(ref _statusText, value);
         }
 
+        public ObservableCollection<string> SearchHistoryItems => _searchHistory.Items;
+        public ICommand CommitSearchHistoryCommand { get; }
+        public ICommand ClearSearchCommand { get; }
+        public string ActiveSearchFuzzyHint => _compiledSearchQuery?.FuzzyHintSummary ?? string.Empty;
+
+        public void RecordSearchHistory(string query = null)
+        {
+            _searchHistory.Record(query ?? _keyword);
+        }
+
+        private static FieldSearchSchema BuildMainCheckSearchSchema()
+        {
+            return new FieldSearchSchema(new[]
+            {
+                new FieldSearchFieldDefinition("ID", "编号", new[] { "句柄", "HANDLE", "管线编号" }),
+                new FieldSearchFieldDefinition("RULE", "核查类型", new[] { "规则", "核查规则", "类型", "类别" }),
+                new FieldSearchFieldDefinition("SOURCE", "数据源", new[] { "数据文件", "来源" }),
+                new FieldSearchFieldDefinition("LAYER", "图层", new[] { "管线图层", "图层名" }),
+                new FieldSearchFieldDefinition("STATUS", "状态", new[] { "核查状态" }),
+                new FieldSearchFieldDefinition("LOC", "位置", new[] { "坐标", "位置坐标" }),
+                new FieldSearchFieldDefinition("REMARK", "备注", new[] { "描述", "问题描述" })
+            });
+        }
+
         public string Keyword
         {
             get => _keyword;
             set
             {
-                if (Set(ref _keyword, value))
+                string next = value ?? string.Empty;
+                if (Set(ref _keyword, next))
                 {
+                    _compiledSearchQuery = FieldSearchQuery.Parse(_keyword, MainCheckSearchSchema);
+                    OnPropertyChanged(nameof(ActiveSearchFuzzyHint));
                     RefreshFilter();
+                    if (!string.IsNullOrEmpty(_compiledSearchQuery.FuzzyHintSummary))
+                    {
+                        StatusText = $"筛选结果 {GetVisibleRows().Count} 条（{_compiledSearchQuery.FuzzyHintSummary}）";
+                    }
                 }
             }
         }
@@ -2008,20 +2045,9 @@ namespace process_pipeline.Forms
         {
             if (row == null) return false;
 
-            // 关键字模糊匹配（支持匹配编号、核查类型、图层、状态、位置坐标、备注）
-            if (!string.IsNullOrWhiteSpace(_keyword))
+            if (_compiledSearchQuery != null && _compiledSearchQuery.HasActiveClauses)
             {
-                string kw = _keyword.Trim();
-                bool matchId = row.Id != null && row.Id.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0;
-                bool matchRule = row.RuleName != null && row.RuleName.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0;
-                bool matchDataSource = row.DataSourceName != null && row.DataSourceName.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0;
-                bool matchType = row.Type != null && row.Type.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0;
-                bool matchStatus = row.Status != null && row.Status.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0;
-                bool matchLoc = row.LocationText != null && row.LocationText.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0;
-                bool matchRemark = row.Remark != null && row.Remark.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0;
-
-                if (!matchId && !matchRule && !matchDataSource && !matchType && !matchStatus && !matchLoc && !matchRemark)
-                    return false;
+                return _compiledSearchQuery.IsMatch(row);
             }
 
             return true;
@@ -7083,8 +7109,24 @@ namespace process_pipeline.Forms
     /// 1. 实现 INotifyPropertyChanged，支持单行就地刷新与 Undo/Redo 状态回滚。
     /// 2. 暴露 RuleName（核查类型）、LocationText（坐标文本）与 StatusBrush（彩色状态圆点画刷）。
     /// </summary>
-    public class PipeRowVm : INotifyPropertyChanged
+    public class PipeRowVm : INotifyPropertyChanged, ISearchableRecord
     {
+        public string GetSearchRawValue(string fieldKey)
+        {
+            switch (fieldKey)
+            {
+                case "ID": return Id ?? string.Empty;
+                case "RULE": return RuleName ?? string.Empty;
+                case "SOURCE": return DataSourceName ?? string.Empty;
+                case "LAYER": return Type ?? string.Empty;
+                case "STATUS": return Status ?? string.Empty;
+                case "LOC": return LocationText ?? string.Empty;
+                case "REMARK": return Remark ?? string.Empty;
+                default: return string.Empty;
+            }
+        }
+
+        public string GetSearchDisplayValue(string fieldKey) => null;
         private string _id;
         private string _ruleName;
         private string _dataSourceName = "新版数据";

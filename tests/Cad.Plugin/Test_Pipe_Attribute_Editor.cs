@@ -80,6 +80,7 @@ namespace Cad.Plugin
             RunCase("12.9-09 搜索分类中文大量命中自动展开分批加载、排除固定英文Tag误命中与空格多词交集校验", TestSearchCategoryChineseAutoExpandAndMultiTokenFilter);
             RunCase("12.10-01 通用结构化搜索引擎（表达式/同义词/拼音首字母与编辑距离容错/性能基准）与内存历史缓冲校验", TestStructuredSearchEngineAndHistoryBuffer);
             RunCase("12.10-02 属性面板通用搜索历史控件 WPF STA 冒烟、表达式筛选、命中单元格高亮与最近10条历史校验", TestPipeAttributeSearchHighlightAndHistoryUi);
+            RunCase("12.10-03 主核查窗口复用统一搜索引擎与 SearchHistoryBox（WPF STA + 表达式/容错/历史）校验", TestMainCheckWindowUnifiedSearchReuse);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -2238,6 +2239,86 @@ namespace Cad.Plugin
                 AssertTrue(vm.SearchHistoryItems.Contains("LX=空"),
                     "在搜索结果中点击管线应自动记录当前搜索到内存历史");
             }
+        }
+
+        private static void TestMainCheckWindowUnifiedSearchReuse()
+        {
+            System.Exception wpfEx = null;
+            var staThread = new Thread(() =>
+            {
+                try
+                {
+                    var mainWin = new ucMainCheckWindow();
+                    mainWin.Measure(new System.Windows.Size(960, 420));
+                    mainWin.Arrange(new System.Windows.Rect(0, 0, 960, 420));
+                    mainWin.UpdateLayout();
+
+                    var mainSearchBox = mainWin.FindName("txtMainSearchBox") as process_pipeline.Forms.Controls.SearchHistoryBox;
+                    AssertTrue(mainSearchBox != null, "主核查窗口应复用通用 SearchHistoryBox 控件");
+
+                    var vm = mainWin.DataContext as MainCheckWindowViewModel;
+                    AssertTrue(vm != null, "主核查窗口 DataContext 应为 MainCheckWindowViewModel");
+
+                    vm.UpdateFromIssueItems(new[]
+                    {
+                        new process_pipeline.Models.CheckIssueItem
+                        {
+                            IssueId = "FlowArrow:105:0",
+                            RuleId = "FlowArrow",
+                            RuleName = "流向箭头核查",
+                            TargetHandle = "105",
+                            LayerName = "3-污水管-现状",
+                            DataSourceName = "新版数据",
+                            Type = process_pipeline.Utils.ProblemType.DirectionConflict,
+                            Status = process_pipeline.Models.IssueReviewStatus.Pending,
+                            Description = "管线和箭头方向不一致",
+                            Remark = "管线和箭头方向不一致"
+                        },
+                        new process_pipeline.Models.CheckIssueItem
+                        {
+                            IssueId = "CheckPlan:139:0",
+                            RuleId = "CheckPlan",
+                            RuleName = "新版数据核查",
+                            TargetHandle = "139",
+                            LayerName = "3-污水管-2025新建",
+                            DataSourceName = "新版数据",
+                            Type = process_pipeline.Utils.ProblemType.NoAdjacentItems,
+                            Status = process_pipeline.Models.IssueReviewStatus.ToRecheck,
+                            Description = "颜色与图层规则冲突",
+                            Remark = "颜色与图层规则冲突"
+                        }
+                    }, isIncremental: false);
+
+                    // 选中顶部无规则限制节点，使跨规则活动记录同时在筛选视野内
+                    vm.SelectedTreeNode = null;
+
+                    // 1. 精确字段表达式筛选
+                    vm.Keyword = "状态=待核查 图层~现状";
+                    vm.RecordSearchHistory();
+                    var visible1 = vm.GetVisibleRows();
+                    AssertTrue(visible1.Count == 1 && visible1[0].Id == "105",
+                        $"主核查窗口表达式 '状态=待核查 图层~现状' 应精准命中 105，实际命中={visible1.Count}");
+
+                    // 2. 容错字段名筛选（"壮态=待复核" -> 状态）
+                    vm.Keyword = "壮态=待复核";
+                    var visible2 = vm.GetVisibleRows();
+                    AssertTrue(visible2.Count == 1 && visible2[0].Id == "139" && vm.ActiveSearchFuzzyHint.Contains("壮态"),
+                        $"主核查窗口容错表达式 '壮态=待复核' 应精准命中 139 并给出容错提示，实际命中={visible2.Count}, 提示='{vm.ActiveSearchFuzzyHint}'");
+
+                    // 3. 内存历史记录校验
+                    vm.RecordSearchHistory();
+                    AssertTrue(vm.SearchHistoryItems.Count == 2 && vm.SearchHistoryItems[0] == "壮态=待复核" && vm.SearchHistoryItems[1] == "状态=待核查 图层~现状",
+                        "主核查窗口应复用 SearchHistoryBuffer 维护最近 10 条内存搜索历史");
+                }
+                catch (System.Exception ex)
+                {
+                    wpfEx = ex;
+                }
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.Start();
+            staThread.Join();
+            if (wpfEx != null) throw wpfEx;
         }
 
         private static string ResolveDataFilePath(string fileName)

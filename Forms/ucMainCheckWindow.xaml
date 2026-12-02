@@ -8,6 +8,7 @@
              xmlns:core="clr-namespace:process_pipeline.Core"
              xmlns:sys="clr-namespace:System;assembly=mscorlib"
              xmlns:controls="clr-namespace:process_pipeline.Controls"
+             xmlns:formControls="clr-namespace:process_pipeline.Forms.Controls"
              xmlns:layout="clr-namespace:process_pipeline.Controls.CompositeSplitter.Layout"
              xmlns:splitter="clr-namespace:process_pipeline.Controls.CompositeSplitter"
              mc:Ignorable="d" 
@@ -1038,35 +1039,16 @@
         <ContentControl Template="{StaticResource IconTemplate.RedoAction}" Width="16" Height="16" Focusable="False"/>
       </Button>
       <Border Style="{StaticResource CadToolbarSeparatorStyle}"/>
-      <!-- 工具栏内嵌搜索框 (对齐 AdUiPalettes.dll PaletteSearchActiveTopColor->BottomColor + ControlBorderColor) -->
-      <Border Height="20"
-              Background="{DynamicResource Brush.TextBox.Background}"
-              BorderBrush="{DynamicResource Brush.TextBox.Border}"
-              BorderThickness="1"
-              CornerRadius="0"
-              Padding="5,0,2,0"
-              VerticalAlignment="Center"
-              SnapsToDevicePixels="True"
-              ToolTip="关键字筛选&#x0a;输入管线编号、核查类型、图层、状态、坐标或备注关键字，实时过滤当前列表。"
-              ToolTipService.InitialShowDelay="120"
-              ToolTipService.ShowDuration="15000">
-        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-          <ContentControl Template="{StaticResource IconTemplate.SearchFilter}"
-                          Width="16"
-                          Height="16"
-                          Focusable="False"
-                          VerticalAlignment="Center"
-                          Margin="0,0,4,0"/>
-          <TextBox Width="160"
-                   FontSize="11.5"
-                   BorderThickness="0"
-                   Background="Transparent"
-                   Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}"
-                   CaretBrush="{DynamicResource Brush.DataGrid.Text.Foreground}"
-                   VerticalContentAlignment="Center"
-                   Text="{Binding Keyword, UpdateSourceTrigger=PropertyChanged, Delay=150}"/>
-        </StackPanel>
-      </Border>
+      <!-- 工具栏内嵌搜索框（与属性面板共用 SearchHistoryBox 控件，支持表达式筛选与最近 10 条内存历史下拉） -->
+      <formControls:SearchHistoryBox x:Name="txtMainSearchBox"
+                                     Width="196"
+                                     VerticalAlignment="Center"
+                                     Text="{Binding Keyword, Mode=TwoWay}"
+                                     PlaceholderText="搜索编号 / 类型 / 备注..."
+                                     HistoryItems="{Binding SearchHistoryItems}"
+                                     CommitCommand="{Binding CommitSearchHistoryCommand}"
+                                     ClearCommand="{Binding ClearSearchCommand}"
+                                     ToolTip="关键字筛选&#x0a;输入管线编号、核查类型、图层、状态、坐标或备注关键字，支持 字段=值 表达式（如 状态=待核查 图层~现状）与容错匹配。"/>
     </ToolBar>
 
     <!-- 中部 -->
