@@ -54,11 +54,32 @@ namespace process_pipeline.Forms
         public void LoadFromDatabase(Database db, Database explicitTemplateDb = null, string explicitTemplateDwgPath = null)
         {
             _vm.LoadFromDatabase(db, explicitTemplateDb, explicitTemplateDwgPath);
+            EnsureLayerComboBoxSynced();
         }
 
         public void LoadSnapshot(PipeAttributeSnapshot snapshot)
         {
             _vm.LoadSnapshot(snapshot);
+            EnsureLayerComboBoxSynced();
+        }
+
+        private void EnsureLayerComboBoxSynced()
+        {
+            if (cmbLayerFilter == null)
+                return;
+
+            string expected = string.IsNullOrWhiteSpace(_vm.SelectedLayerFilter)
+                ? PipeAttributeWindowViewModel.AllLayersOption
+                : _vm.SelectedLayerFilter;
+
+            if (!string.Equals(cmbLayerFilter.SelectedItem as string, expected, StringComparison.Ordinal))
+            {
+                cmbLayerFilter.SelectedItem = expected;
+            }
+            if (cmbLayerFilter.SelectedIndex < 0 && cmbLayerFilter.Items.Count > 0)
+            {
+                cmbLayerFilter.SelectedIndex = 0;
+            }
         }
 
         private void TreeView_SelectedItemChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
@@ -862,6 +883,9 @@ namespace process_pipeline.Forms
         private PipeAttributeSnapshot _snapshot;
         private int? _pageSizeOverride;
         private string _selectedLayerFilter = AllLayersOption;
+        private bool _isUpdatingLayerFilterOptions;
+        private bool _isShowSelectedOnly;
+        private readonly HashSet<string> _selectedFilterHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private string _searchKeyword = string.Empty;
         private PipeAttrTreeNodeVm _selectedTreeNode;
         private PipeAttrTreeNodeVm _selectionAnchorNode;
@@ -1055,15 +1079,170 @@ namespace process_pipeline.Forms
             }
         }
 
+        /// <summary>
+        /// 是否处于“仅显示选中管线”模式（与主核查窗口双模式切换保持一致）。
+        /// </summary>
+        public bool IsShowSelectedOnly
+        {
+            get => _isShowSelectedOnly;
+            set
+            {
+                if (value)
+                {
+                    SetShowSelectedOnlyMode(true);
+                }
+                else if (_isShowSelectedOnly)
+                {
+                    // 单选页签行为：重复点击已激活的“仅显示选中管线”按钮保持激活，切回全部由“显示所有管线”按钮触发
+                    OnPropertyChanged(nameof(IsShowSelectedOnly));
+                    OnPropertyChanged(nameof(IsShowAllPipes));
+                }
+            }
+        }
+
+        /// <summary>
+        /// 是否处于“显示所有管线”模式（默认激活）。
+        /// </summary>
+        public bool IsShowAllPipes
+        {
+            get => !_isShowSelectedOnly;
+            set
+            {
+                if (value)
+                {
+                    SetShowSelectedOnlyMode(false);
+                }
+                else if (!_isShowSelectedOnly)
+                {
+                    // 单选页签行为：重复点击已激活的“显示所有管线”按钮保持激活
+                    OnPropertyChanged(nameof(IsShowAllPipes));
+                    OnPropertyChanged(nameof(IsShowSelectedOnly));
+                }
+            }
+        }
+
+        /// <summary>
+        /// 当前“仅显示选中管线”模式下持久保留的选中管线句柄集合。
+        /// </summary>
+        public IReadOnlyCollection<string> SelectedFilterHandles => _selectedFilterHandles;
+
+        /// <summary>
+        /// 切换顶部工具栏“显示所有管线 / 仅显示选中管线”过滤模式。
+        /// 切换至“仅显示选中管线”时优先同步当前 CAD 图纸选择集（或面板已选中节点）并自动展开非空分组罗列。
+        /// </summary>
+        public void SetShowSelectedOnlyMode(bool showSelectedOnly)
+        {
+            if (showSelectedOnly)
+            {
+                // 1. 优先探测 CAD 图面当前选中的管线或绑定属性块，便于“先图面选管、再点按钮快速罗列”
+                var cadHandles = TryReadActiveCadSelectedPipeHandles();
+                if (cadHandles.Count > 0)
+                {
+                    _selectedFilterHandles.Clear();
+                    foreach (string h in cadHandles)
+                    {
+                        _selectedFilterHandles.Add(h);
+                    }
+                }
+                else
+                {
+                    var treeHandles = _selectedPipeNodes
+                        .Where(n => n?.Record != null && !string.IsNullOrWhiteSpace(n.Record.PipeHandle))
+                        .Select(n => n.Record.PipeHandle)
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+
+                    if (treeHandles.Count == 0 &&
+                        _selectedTreeNode?.Record != null &&
+                        !string.IsNullOrWhiteSpace(_selectedTreeNode.Record.PipeHandle))
+                    {
+                        treeHandles.Add(_selectedTreeNode.Record.PipeHandle);
+                    }
+
+                    if (treeHandles.Count > 0)
+                    {
+                        _selectedFilterHandles.Clear();
+                        foreach (string h in treeHandles)
+                        {
+                            _selectedFilterHandles.Add(h);
+                        }
+                    }
+                }
+
+                _isShowSelectedOnly = true;
+                OnPropertyChanged(nameof(IsShowSelectedOnly));
+                OnPropertyChanged(nameof(IsShowAllPipes));
+                RebuildFilteredTree(preserveSelectedHandle: true);
+            }
+            else
+            {
+                _isShowSelectedOnly = false;
+                OnPropertyChanged(nameof(IsShowSelectedOnly));
+                OnPropertyChanged(nameof(IsShowAllPipes));
+                RebuildFilteredTree(preserveSelectedHandle: true);
+            }
+        }
+
+        private List<string> TryReadActiveCadSelectedPipeHandles()
+        {
+            var handles = new List<string>();
+            if (ConfigManager.IsHeadlessOrSuppressedUi || _snapshot?.Records == null || _snapshot.Records.Count == 0)
+                return handles;
+
+            try
+            {
+                Document doc = AcadApp.DocumentManager?.MdiActiveDocument;
+                if (doc == null || doc.Editor == null)
+                    return handles;
+
+                if (_activeDatabase != null && !WorkbenchXrefManager.IsSameDatabase(doc.Database, _activeDatabase))
+                    return handles;
+
+                PromptSelectionResult sel = doc.Editor.SelectImplied();
+                if (sel == null || sel.Status != PromptStatus.OK || sel.Value == null || sel.Value.Count == 0)
+                    return handles;
+
+                var idSet = new HashSet<ObjectId>(sel.Value.GetObjectIds().Where(id => !id.IsNull));
+                if (idSet.Count == 0)
+                    return handles;
+
+                foreach (var rec in _snapshot.Records)
+                {
+                    if (rec == null || string.IsNullOrWhiteSpace(rec.PipeHandle))
+                        continue;
+
+                    if ((!rec.PipeId.IsNull && idSet.Contains(rec.PipeId)) ||
+                        (!rec.BlockId.IsNull && idSet.Contains(rec.BlockId)))
+                    {
+                        handles.Add(rec.PipeHandle);
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略 CAD 选择集瞬间不可用异常
+            }
+
+            return handles;
+        }
+
         public string SelectedLayerFilter
         {
             get => _selectedLayerFilter;
             set
             {
+                if (_isUpdatingLayerFilterOptions && string.IsNullOrWhiteSpace(value))
+                    return;
+
                 string next = string.IsNullOrWhiteSpace(value) ? AllLayersOption : value;
                 if (SetField(ref _selectedLayerFilter, next))
                 {
                     RebuildFilteredTree();
+                }
+                else if (string.IsNullOrWhiteSpace(value))
+                {
+                    // 当 ComboBox 意外推回 null 时强制通知其回显当前合法图层（默认“全部图层”），杜绝空白显示
+                    OnPropertyChanged(nameof(SelectedLayerFilter));
                 }
             }
         }
@@ -1180,29 +1359,87 @@ namespace process_pipeline.Forms
         {
             _snapshot = snapshot ?? new PipeAttributeSnapshot();
 
-            string prevLayer = _selectedLayerFilter;
-            LayerFilterOptions.Clear();
-            LayerFilterOptions.Add(AllLayersOption);
+            string prevLayer = string.IsNullOrWhiteSpace(_selectedLayerFilter) ? AllLayersOption : _selectedLayerFilter;
+            var desiredLayers = new List<string> { AllLayersOption };
+            var seenLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { AllLayersOption };
             if (_snapshot.AvailableLayers != null)
             {
                 foreach (string layer in _snapshot.AvailableLayers)
                 {
-                    if (!string.IsNullOrWhiteSpace(layer))
+                    string trimmed = layer?.Trim();
+                    if (!string.IsNullOrEmpty(trimmed) && seenLayers.Add(trimmed))
                     {
-                        LayerFilterOptions.Add(layer);
+                        desiredLayers.Add(trimmed);
                     }
                 }
             }
 
-            if (LayerFilterOptions.Contains(prevLayer))
+            string targetLayer = desiredLayers.FirstOrDefault(l => string.Equals(l, prevLayer, StringComparison.OrdinalIgnoreCase))
+                ?? AllLayersOption;
+
+            // 原地差量更新 LayerFilterOptions 且始终保留第 0 项“全部图层”不被 Clear 移除，
+            // 避免 WPF ComboBox 因 Reset 触发 SelectedItem=null 而显示空白
+            _isUpdatingLayerFilterOptions = true;
+            try
             {
-                _selectedLayerFilter = prevLayer;
+                if (LayerFilterOptions.Count == 0)
+                {
+                    LayerFilterOptions.Add(AllLayersOption);
+                }
+                else if (!string.Equals(LayerFilterOptions[0], AllLayersOption, StringComparison.Ordinal))
+                {
+                    LayerFilterOptions[0] = AllLayersOption;
+                }
+
+                if (!string.Equals(targetLayer, prevLayer, StringComparison.Ordinal))
+                {
+                    _selectedLayerFilter = AllLayersOption;
+                    OnPropertyChanged(nameof(SelectedLayerFilter));
+                }
+
+                bool listSame = LayerFilterOptions.Count == desiredLayers.Count;
+                if (listSame)
+                {
+                    for (int i = 0; i < desiredLayers.Count; i++)
+                    {
+                        if (!string.Equals(LayerFilterOptions[i], desiredLayers[i], StringComparison.Ordinal))
+                        {
+                            listSame = false;
+                            break;
+                        }
+                    }
+                }
+
+                if (!listSame)
+                {
+                    for (int i = LayerFilterOptions.Count - 1; i >= 1; i--)
+                    {
+                        LayerFilterOptions.RemoveAt(i);
+                    }
+                    for (int i = 1; i < desiredLayers.Count; i++)
+                    {
+                        LayerFilterOptions.Add(desiredLayers[i]);
+                    }
+                }
+
+                _selectedLayerFilter = targetLayer;
             }
-            else
+            finally
             {
-                _selectedLayerFilter = AllLayersOption;
+                _isUpdatingLayerFilterOptions = false;
             }
             OnPropertyChanged(nameof(SelectedLayerFilter));
+
+            // 清理已不在当前快照中的旧选中过滤句柄
+            if (_selectedFilterHandles.Count > 0)
+            {
+                var validHandles = new HashSet<string>(
+                    (_snapshot.Records ?? new List<PipeAttributeRecord>())
+                        .Where(r => r != null && !string.IsNullOrWhiteSpace(r.PipeHandle))
+                        .Select(r => r.PipeHandle),
+                    StringComparer.OrdinalIgnoreCase);
+                _selectedFilterHandles.RemoveWhere(h => !validHandles.Contains(h));
+            }
 
             RebuildFilteredTree(preserveSelectedHandle: preserveSelectedHandle);
         }
@@ -2153,19 +2390,43 @@ namespace process_pipeline.Forms
                 return SelectPipeByHandle(matchedRecords[0].PipeHandle, fromCadSelection: true);
             }
 
-            // 图面框选多条管线：同步多选左侧树并展示 <多种> 公共属性表（支持跨收起分组或未加载批次自动展开定位）
+            // 图面框选多条管线：同步更新选区过滤快照、多选左侧树并展示 <多种> 公共属性表（支持跨收起分组或未加载批次自动展开定位）
             var matchedHandles = new HashSet<string>(matchedRecords.Select(r => r.PipeHandle), StringComparer.OrdinalIgnoreCase);
-            int availableInCurrentFilter = matchedRecords.Count(r => FindGroupContainingHandle(r.PipeHandle) != null);
-
-            if (availableInCurrentFilter < matchedRecords.Count)
+            _selectedFilterHandles.Clear();
+            foreach (string h in matchedHandles)
             {
-                _selectedLayerFilter = AllLayersOption;
-                _searchKeyword = string.Empty;
-                OnPropertyChanged(nameof(SelectedLayerFilter));
-                OnPropertyChanged(nameof(SearchKeyword));
-                OnPropertyChanged(nameof(SearchPlaceholderVisibility));
-                OnPropertyChanged(nameof(ClearSearchVisibility));
+                _selectedFilterHandles.Add(h);
+            }
+
+            if (_isShowSelectedOnly)
+            {
+                // 仅显示选中模式下，按新选中的管线集合重筛列表；若当前图层/搜索条件隐藏了部分选中管线则自动放宽
                 RebuildFilteredTree();
+                int visibleMatchedCount = matchedRecords.Count(r => FindGroupContainingHandle(r.PipeHandle) != null);
+                if (visibleMatchedCount < matchedRecords.Count)
+                {
+                    _selectedLayerFilter = AllLayersOption;
+                    _searchKeyword = string.Empty;
+                    OnPropertyChanged(nameof(SelectedLayerFilter));
+                    OnPropertyChanged(nameof(SearchKeyword));
+                    OnPropertyChanged(nameof(SearchPlaceholderVisibility));
+                    OnPropertyChanged(nameof(ClearSearchVisibility));
+                    RebuildFilteredTree();
+                }
+            }
+            else
+            {
+                int availableInCurrentFilter = matchedRecords.Count(r => FindGroupContainingHandle(r.PipeHandle) != null);
+                if (availableInCurrentFilter < matchedRecords.Count)
+                {
+                    _selectedLayerFilter = AllLayersOption;
+                    _searchKeyword = string.Empty;
+                    OnPropertyChanged(nameof(SelectedLayerFilter));
+                    OnPropertyChanged(nameof(SearchKeyword));
+                    OnPropertyChanged(nameof(SearchPlaceholderVisibility));
+                    OnPropertyChanged(nameof(ClearSearchVisibility));
+                    RebuildFilteredTree();
+                }
             }
 
             var matchedNodes = new List<PipeAttrTreeNodeVm>();
@@ -2221,15 +2482,30 @@ namespace process_pipeline.Forms
                 return false;
 
             string targetHandle = pipeHandle.Trim();
+            bool existsInAll = _snapshot?.Records != null &&
+                _snapshot.Records.Any(r => r != null && string.Equals(r.PipeHandle, targetHandle, StringComparison.OrdinalIgnoreCase));
+            if (!existsInAll)
+                return false;
+
+            if (fromCadSelection)
+            {
+                _selectedFilterHandles.Clear();
+                _selectedFilterHandles.Add(targetHandle);
+                if (_isShowSelectedOnly)
+                {
+                    RebuildFilteredTree();
+                }
+            }
+            else if (_isShowSelectedOnly && !_selectedFilterHandles.Contains(targetHandle))
+            {
+                _selectedFilterHandles.Add(targetHandle);
+                RebuildFilteredTree();
+            }
+
             PipeAttrTreeNodeVm targetGroup = FindGroupContainingHandle(targetHandle);
 
             if (targetGroup == null)
             {
-                bool existsInAll = _snapshot?.Records != null &&
-                    _snapshot.Records.Any(r => r != null && string.Equals(r.PipeHandle, targetHandle, StringComparison.OrdinalIgnoreCase));
-                if (!existsInAll)
-                    return false;
-
                 // 自动放宽图层与搜索条件，确保目标管线可见
                 _selectedLayerFilter = AllLayersOption;
                 _searchKeyword = string.Empty;
@@ -2371,13 +2647,23 @@ namespace process_pipeline.Forms
 
             int total = allRecords.Count;
             int shown = filtered.Count;
-            PipeListHeaderText = shown == total
-                ? $"管线列表 ({total})"
-                : $"管线列表 ({shown}/{total})";
+            if (_isShowSelectedOnly)
+            {
+                PipeListHeaderText = $"已选管线 ({shown}/{total})";
+                StatusSummaryText = shown == 0
+                    ? (total == 0 ? "当前图纸未检测到目标管线" : "仅显示选中管线：当前未选中匹配管线")
+                    : $"已选{shown}条：待核查{pendingCheckNode.TotalRecordCount} · 待更新{pendingUpdateNode.TotalRecordCount} · 已更新{updatedNode.TotalRecordCount}";
+            }
+            else
+            {
+                PipeListHeaderText = shown == total
+                    ? $"管线列表 ({total})"
+                    : $"管线列表 ({shown}/{total})";
 
-            StatusSummaryText = shown == 0
-                ? (total == 0 ? "当前图纸未检测到目标管线" : $"筛选结果 0 / 共 {total} 条")
-                : $"共{shown}条：待核查{pendingCheckNode.TotalRecordCount} · 待更新{pendingUpdateNode.TotalRecordCount} · 已更新{updatedNode.TotalRecordCount}";
+                StatusSummaryText = shown == 0
+                    ? (total == 0 ? "当前图纸未检测到目标管线" : $"筛选结果 0 / 共 {total} 条")
+                    : $"共{shown}条：待核查{pendingCheckNode.TotalRecordCount} · 待更新{pendingUpdateNode.TotalRecordCount} · 已更新{updatedNode.TotalRecordCount}";
+            }
 
             // 恢复此前已展开的分组及其已加载批次数（非空分组才展开）
             if (prevExpandedLoadedCounts.Count > 0)
@@ -2397,8 +2683,12 @@ namespace process_pipeline.Forms
                 }
             }
 
-            // 关键字精确搜索命中较少（<= 50 条）时自动展开命中的非空分组，方便直接浏览搜索结果
-            if (!string.IsNullOrWhiteSpace(_searchKeyword) && shown > 0 && shown <= AutoExpandSearchThreshold)
+            // 在“仅显示选中管线”模式下自动展开非空分组直接罗列选中管线；
+            // 或关键字精确搜索命中较少（<= 50 条）时自动展开命中的非空分组，方便直接浏览
+            bool shouldAutoExpand =
+                (_isShowSelectedOnly && shown > 0 && shown <= Math.Max(AutoExpandSearchThreshold, TreePageSize)) ||
+                (!string.IsNullOrWhiteSpace(_searchKeyword) && shown > 0 && shown <= AutoExpandSearchThreshold);
+            if (shouldAutoExpand)
             {
                 foreach (var grp in TreeNodes)
                 {
@@ -2480,7 +2770,9 @@ namespace process_pipeline.Forms
                 }
                 else if (shown == 0)
                 {
-                    EmptyDetailHintText = "当前筛选条件下无匹配管线";
+                    EmptyDetailHintText = _isShowSelectedOnly
+                        ? "当前未选中任何管线\n请在图纸中点选或框选管线，或点击上方【显示所有管线】切回全量列表"
+                        : "当前筛选条件下无匹配管线";
                 }
                 else
                 {
@@ -2506,6 +2798,12 @@ namespace process_pipeline.Forms
         {
             if (rec == null)
                 return false;
+
+            if (_isShowSelectedOnly &&
+                (string.IsNullOrWhiteSpace(rec.PipeHandle) || !_selectedFilterHandles.Contains(rec.PipeHandle)))
+            {
+                return false;
+            }
 
             if (!string.IsNullOrWhiteSpace(_selectedLayerFilter) &&
                 !string.Equals(_selectedLayerFilter, AllLayersOption, StringComparison.OrdinalIgnoreCase))

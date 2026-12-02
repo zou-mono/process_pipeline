@@ -76,6 +76,7 @@ namespace Cad.Plugin
             RunCase("12.9-05 核查窗口与属性表双面板程序化选中屏蔽作用域隔离校验", TestDualPaletteProgrammaticSelectionIsolation);
             RunCase("12.9-06 分类字段三态映射（内存存编号/ws块显示中文/下拉编号-中文）与字段显示名配置持久化校验", TestCategoryCodeStorageCadLabelAndDisplayNamesConfig);
             RunCase("12.9-07 流向箭头四象限自动识别 LX（含反向选项A/多箭头冲突/缺失待核查）与全量核查联动校验", TestFlowArrowFourQuadrantLxMatchingAndFullCheckPipeline);
+            RunCase("12.9-08 工具栏图层下拉默认选中全部图层（无空项）与显示所有/仅显示选中管线切换校验", TestToolbarLayerComboNoBlankAndShowSelectedOnlyToggle);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -1825,6 +1826,130 @@ namespace Cad.Plugin
                     string v = r.GetField("LX")?.Value ?? string.Empty;
                     return string.IsNullOrEmpty(v) || v == "1" || v == "2" || v == "3" || v == "4";
                 }), "全部管线 LX 内部值均须为空或合法四方位编号 1/2/3/4");
+            }
+        }
+
+        private static void TestToolbarLayerComboNoBlankAndShowSelectedOnlyToggle()
+        {
+            // 1. 真实 WPF STA 验证：初次打开及反复刷新后图层 ComboBox 绝不为空白，选项无空项，且双切换按钮渲染正常
+            System.Exception wpfEx = null;
+            var staThread = new Thread(() =>
+            {
+                try
+                {
+                    var ctrl = new ucPipeAttributeWindow();
+                    var snap1 = CreateThreePipeTestSnapshot();
+                    snap1.AvailableLayers.Add("3-污水管-2025新建");
+                    snap1.AvailableLayers.Add(string.Empty);
+                    snap1.AvailableLayers.Add("   ");
+                    snap1.AvailableLayers.Add("全部图层");
+
+                    ctrl.LoadSnapshot(snap1);
+                    ctrl.Measure(new System.Windows.Size(430, 620));
+                    ctrl.Arrange(new System.Windows.Rect(0, 0, 430, 620));
+                    ctrl.UpdateLayout();
+
+                    var cmbLayer = ctrl.FindName("cmbLayerFilter") as System.Windows.Controls.ComboBox;
+                    var btnAll = ctrl.FindName("btnShowAllPipes") as System.Windows.Controls.Primitives.ToggleButton;
+                    var btnSel = ctrl.FindName("btnShowSelectedOnly") as System.Windows.Controls.Primitives.ToggleButton;
+
+                    AssertTrue(cmbLayer != null, "工具栏应存在 cmbLayerFilter 图层筛选下拉框");
+                    AssertTrue(btnAll != null && btnSel != null, "工具栏应存在显示所有管线与仅显示选中管线两个切换按钮");
+
+                    var items = cmbLayer.Items.Cast<object>().Select(x => x as string).ToList();
+                    AssertTrue(items.Count >= 3 && items.All(s => !string.IsNullOrWhiteSpace(s)),
+                        $"图层下拉选项不应包含空字符串，实际=[{string.Join(", ", items)}]");
+                    AssertTrue(items.Count(s => s == PipeAttributeWindowViewModel.AllLayersOption) == 1 &&
+                               items[0] == PipeAttributeWindowViewModel.AllLayersOption,
+                        "图层下拉首项应唯一为'全部图层'");
+                    AssertTrue(cmbLayer.SelectedIndex == 0 &&
+                               string.Equals(cmbLayer.SelectedItem as string, PipeAttributeWindowViewModel.AllLayersOption, StringComparison.Ordinal),
+                        $"初次加载后图层下拉框应明确选中'全部图层'而非空白，实际 SelectedIndex={cmbLayer.SelectedIndex}, SelectedItem='{cmbLayer.SelectedItem}'");
+
+                    // 选中具体图层后切换到不含该图层的新快照 -> 应自动回落到'全部图层'且绝不显示空白
+                    ctrl.ViewModel.SelectedLayerFilter = "3-污水管-现状";
+                    AssertTrue(string.Equals(cmbLayer.SelectedItem as string, "3-污水管-现状", StringComparison.Ordinal),
+                        "选择具体图层后 ComboBox 应同步显示该图层");
+
+                    var snap2 = CreateThreePipeTestSnapshot();
+                    snap2.AvailableLayers.Remove("3-污水管-现状");
+                    ctrl.LoadSnapshot(snap2);
+                    ctrl.UpdateLayout();
+                    AssertTrue(cmbLayer.SelectedIndex == 0 &&
+                               string.Equals(cmbLayer.SelectedItem as string, PipeAttributeWindowViewModel.AllLayersOption, StringComparison.Ordinal),
+                        $"原选中图层不存在后应回落至'全部图层'，实际 SelectedIndex={cmbLayer.SelectedIndex}, SelectedItem='{cmbLayer.SelectedItem}'");
+
+                    // 验证双模式切换按钮默认态与互斥单选页签行为
+                    AssertTrue(btnAll.IsChecked == true && btnSel.IsChecked == false,
+                        "默认应激活【显示所有管线】按钮，【仅显示选中管线】未激活");
+                    ctrl.ViewModel.IsShowAllPipes = false;
+                    AssertTrue(ctrl.ViewModel.IsShowAllPipes && !ctrl.ViewModel.IsShowSelectedOnly,
+                        "重复点击已激活的【显示所有管线】应保持激活状态");
+
+                    // 零选中切换至【仅显示选中管线】-> 列表为 0 并给出清晰提示
+                    ctrl.ViewModel.IsShowSelectedOnly = true;
+                    AssertTrue(!ctrl.ViewModel.IsShowAllPipes && ctrl.ViewModel.IsShowSelectedOnly,
+                        "切换至【仅显示选中管线】后按钮状态应互斥切换");
+                    AssertTrue(ctrl.ViewModel.TreeNodes.Sum(g => g.TotalRecordCount) == 0 &&
+                               ctrl.ViewModel.EmptyDetailHintText.Contains("当前未选中任何管线"),
+                        "无选中管线时切换至【仅显示选中管线】应显示 0 条及引导提示");
+                }
+                catch (System.Exception ex)
+                {
+                    wpfEx = ex;
+                }
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.Start();
+            staThread.Join();
+            if (wpfEx != null) throw wpfEx;
+
+            // 2. 真实样图 CAD 选中集与【仅显示选中管线】切换、自动展开与逐条浏览不丢快照校验
+            string newDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(newDwgPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                workDb.CloseInput(true);
+
+                var snap = PipeAttributeBasicLoader.LoadSnapshot(workDb, null, prevDwgPath);
+                AssertTrue(snap.Records.Count >= 10, "真实样图管线数应不少于 10 条");
+
+                var vm = new PipeAttributeWindowViewModel();
+                vm.LoadSnapshot(snap);
+
+                // 先模拟在图纸中框选 3 条管线，再点击【仅显示选中管线】快速罗列
+                var batch1 = snap.Records.Take(3).ToList();
+                bool synced1 = vm.SelectByCadObjectIds(batch1.Select(r => r.PipeId).ToList());
+                AssertTrue(synced1, "CAD 框选 3 条管线应同步成功");
+
+                vm.IsShowSelectedOnly = true;
+                int shownCount1 = vm.TreeNodes.Sum(g => g.TotalRecordCount);
+                AssertTrue(shownCount1 == 3 && vm.PipeListHeaderText.StartsWith("已选管线 (3/", StringComparison.Ordinal),
+                    $"切至【仅显示选中管线】后应仅列出 3 条选中管线，实际={shownCount1}, 标题='{vm.PipeListHeaderText}'");
+                AssertTrue(vm.TreeNodes.Where(g => g.TotalRecordCount > 0).All(g => g.IsExpanded),
+                    "切至【仅显示选中管线】后应自动展开含选中管线的分组方便直接浏览");
+
+                // 在仅选中列表中点击单条管线核对属性时，不能把 3 条选中快照冲掉缩小成 1 条
+                var firstVisibleLeaf = vm.TreeNodes.SelectMany(g => g.Children).First(c => c.Record != null);
+                vm.HandleTreeNodeClick(firstVisibleLeaf, ctrlPressed: false, shiftPressed: false, userInitiated: false);
+                AssertTrue(vm.TreeNodes.Sum(g => g.TotalRecordCount) == 3,
+                    "在【仅显示选中管线】模式下逐条点击核对时，选中快照集合应稳定保留全部 3 条");
+
+                // 在【仅显示选中管线】模式下于图纸重新框选新的 2 条管线 -> 列表实时刷新为新 2 条
+                var batch2 = snap.Records.Skip(5).Take(2).ToList();
+                bool synced2 = vm.SelectByCadObjectIds(batch2.Select(r => r.PipeId).ToList());
+                AssertTrue(synced2, "仅选中模式下重新框选新 2 条管线应同步成功");
+                int shownCount2 = vm.TreeNodes.Sum(g => g.TotalRecordCount);
+                var shownHandles2 = vm.TreeNodes.SelectMany(g => g.Children).Where(c => c.Record != null).Select(c => c.Record.PipeHandle).ToList();
+                AssertTrue(shownCount2 == 2 &&
+                           batch2.All(r => shownHandles2.Contains(r.PipeHandle, StringComparer.OrdinalIgnoreCase)),
+                    $"重新框选后仅选中列表应实时更新为新的 2 条管线，实际={shownCount2}");
+
+                // 切回【显示所有管线】-> 恢复全部管线
+                vm.IsShowAllPipes = true;
+                AssertTrue(vm.TreeNodes.Sum(g => g.TotalRecordCount) == snap.Records.Count,
+                    $"切回【显示所有管线】后应恢复全部 {snap.Records.Count} 条管线");
             }
         }
 
