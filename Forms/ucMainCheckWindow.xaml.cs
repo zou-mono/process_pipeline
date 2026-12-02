@@ -1167,6 +1167,7 @@ namespace process_pipeline.Forms
                 {
                     _compiledSearchQuery = FieldSearchQuery.Parse(_keyword, MainCheckSearchSchema);
                     OnPropertyChanged(nameof(ActiveSearchFuzzyHint));
+                    UpdateTreeCounts();
                     RefreshFilter();
                     if (!string.IsNullOrEmpty(_compiledSearchQuery.FuzzyHintSummary))
                     {
@@ -3288,10 +3289,15 @@ namespace process_pipeline.Forms
         }
 
         /// <summary>
-        /// 实时重算左侧导航树所有节点的数量角标（不销毁树节点，保持展开与选中状态）。
+        /// 实时重算左侧导航树所有节点的数量角标（不销毁树节点，保持选中状态；搜索激活时同步显示 命中/总数、高亮命中节点并自动展开含命中的父节点）。
         /// </summary>
         public void UpdateTreeCounts()
         {
+            bool hasActiveSearch = _compiledSearchQuery != null && _compiledSearchQuery.HasActiveClauses;
+            List<PipeRowVm> matchedRows = hasActiveSearch
+                ? Rows.Where(FilterRowByKeyword).ToList()
+                : null;
+
             foreach (TreeNodeVm topNode in TreeNodes)
             {
                 if (topNode.FilterKind == TreeFilterKind.RuleCategory)
@@ -3302,45 +3308,124 @@ namespace process_pipeline.Forms
                         .ToList();
 
                     int totalRuleCount = ruleRows.Count;
-                    int activeRuleCount = ruleRows.Count(r => (r.SourceIssue?.Status ?? IssueReviewStatus.Pending) != IssueReviewStatus.Resolved);
-                    topNode.CountText = $"({activeRuleCount}/{totalRuleCount})";
-
-                    foreach (TreeNodeVm statusChild in topNode.Children)
+                    if (!hasActiveSearch)
                     {
-                        if (statusChild.FilterKind == TreeFilterKind.RuleStatus && statusChild.StatusFilter.HasValue)
+                        int activeRuleCount = ruleRows.Count(r => (r.SourceIssue?.Status ?? IssueReviewStatus.Pending) != IssueReviewStatus.Resolved);
+                        topNode.CountText = $"({activeRuleCount}/{totalRuleCount})";
+                        topNode.ApplySearchState(hasActiveSearch: false, matchedCount: 0);
+
+                        foreach (TreeNodeVm statusChild in topNode.Children)
                         {
-                            int cnt = ruleRows.Count(r => (r.SourceIssue?.Status ?? IssueReviewStatus.Pending) == statusChild.StatusFilter.Value);
-                            statusChild.CountText = $"({cnt})";
+                            if (statusChild.FilterKind == TreeFilterKind.RuleStatus && statusChild.StatusFilter.HasValue)
+                            {
+                                int cnt = ruleRows.Count(r => (r.SourceIssue?.Status ?? IssueReviewStatus.Pending) == statusChild.StatusFilter.Value);
+                                statusChild.CountText = $"({cnt})";
+                                statusChild.ApplySearchState(hasActiveSearch: false, matchedCount: 0);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        var matchedRuleRows = matchedRows
+                            .Where(r => string.Equals(r.RuleName, ruleName, StringComparison.OrdinalIgnoreCase))
+                            .ToList();
+                        int matchedRuleCount = matchedRuleRows.Count;
+                        topNode.CountText = $"({matchedRuleCount}/{totalRuleCount})";
+                        topNode.ApplySearchState(hasActiveSearch: true, matchedCount: matchedRuleCount);
+                        if (matchedRuleCount > 0)
+                        {
+                            topNode.IsExpanded = true;
+                        }
+
+                        foreach (TreeNodeVm statusChild in topNode.Children)
+                        {
+                            if (statusChild.FilterKind == TreeFilterKind.RuleStatus && statusChild.StatusFilter.HasValue)
+                            {
+                                int totalStatusCnt = ruleRows.Count(r => (r.SourceIssue?.Status ?? IssueReviewStatus.Pending) == statusChild.StatusFilter.Value);
+                                int matchedStatusCnt = matchedRuleRows.Count(r => (r.SourceIssue?.Status ?? IssueReviewStatus.Pending) == statusChild.StatusFilter.Value);
+                                statusChild.CountText = $"({matchedStatusCnt}/{totalStatusCnt})";
+                                statusChild.ApplySearchState(hasActiveSearch: true, matchedCount: matchedStatusCnt);
+                            }
                         }
                     }
                 }
                 else if (topNode.FilterKind == TreeFilterKind.LayerRoot)
                 {
                     int totalLayerActive = Rows.Count(r => (r.SourceIssue?.Status ?? IssueReviewStatus.Pending) != IssueReviewStatus.Resolved);
-                    topNode.CountText = $"({totalLayerActive})";
-
-                    foreach (TreeNodeVm child in topNode.Children)
+                    if (!hasActiveSearch)
                     {
-                        if (child.FilterKind == TreeFilterKind.DataSourceCategory)
-                        {
-                            var dsRows = Rows
-                                .Where(r => string.Equals(r.DataSourceName, child.DataSourceFilter, StringComparison.OrdinalIgnoreCase))
-                                .ToList();
-                            child.CountText = $"({dsRows.Count})";
+                        topNode.CountText = $"({totalLayerActive})";
+                        topNode.ApplySearchState(hasActiveSearch: false, matchedCount: 0);
 
-                            foreach (TreeNodeVm layerChild in child.Children)
+                        foreach (TreeNodeVm child in topNode.Children)
+                        {
+                            if (child.FilterKind == TreeFilterKind.DataSourceCategory)
                             {
-                                if (layerChild.FilterKind == TreeFilterKind.LayerItem)
+                                var dsRows = Rows
+                                    .Where(r => string.Equals(r.DataSourceName, child.DataSourceFilter, StringComparison.OrdinalIgnoreCase))
+                                    .ToList();
+                                child.CountText = $"({dsRows.Count})";
+                                child.ApplySearchState(hasActiveSearch: false, matchedCount: 0);
+
+                                foreach (TreeNodeVm layerChild in child.Children)
                                 {
-                                    int cnt = dsRows.Count(r => string.Equals(r.Type, layerChild.LayerFilter, StringComparison.OrdinalIgnoreCase));
-                                    layerChild.CountText = $"({cnt})";
+                                    if (layerChild.FilterKind == TreeFilterKind.LayerItem)
+                                    {
+                                        int cnt = dsRows.Count(r => string.Equals(r.Type, layerChild.LayerFilter, StringComparison.OrdinalIgnoreCase));
+                                        layerChild.CountText = $"({cnt})";
+                                        layerChild.ApplySearchState(hasActiveSearch: false, matchedCount: 0);
+                                    }
                                 }
                             }
+                            else if (child.FilterKind == TreeFilterKind.LayerItem)
+                            {
+                                int cnt = Rows.Count(r => string.Equals(r.Type, child.LayerFilter, StringComparison.OrdinalIgnoreCase));
+                                child.CountText = $"({cnt})";
+                                child.ApplySearchState(hasActiveSearch: false, matchedCount: 0);
+                            }
                         }
-                        else if (child.FilterKind == TreeFilterKind.LayerItem)
+                    }
+                    else
+                    {
+                        int matchedLayerActive = matchedRows.Count(r => (r.SourceIssue?.Status ?? IssueReviewStatus.Pending) != IssueReviewStatus.Resolved);
+                        topNode.CountText = $"({matchedLayerActive}/{totalLayerActive})";
+                        topNode.ApplySearchState(hasActiveSearch: true, matchedCount: matchedLayerActive);
+
+                        foreach (TreeNodeVm child in topNode.Children)
                         {
-                            int cnt = Rows.Count(r => string.Equals(r.Type, child.LayerFilter, StringComparison.OrdinalIgnoreCase));
-                            child.CountText = $"({cnt})";
+                            if (child.FilterKind == TreeFilterKind.DataSourceCategory)
+                            {
+                                var dsRows = Rows
+                                    .Where(r => string.Equals(r.DataSourceName, child.DataSourceFilter, StringComparison.OrdinalIgnoreCase))
+                                    .ToList();
+                                var matchedDsRows = matchedRows
+                                    .Where(r => string.Equals(r.DataSourceName, child.DataSourceFilter, StringComparison.OrdinalIgnoreCase))
+                                    .ToList();
+                                child.CountText = $"({matchedDsRows.Count}/{dsRows.Count})";
+                                child.ApplySearchState(hasActiveSearch: true, matchedCount: matchedDsRows.Count);
+                                if (matchedDsRows.Count > 0 && topNode.IsExpanded)
+                                {
+                                    child.IsExpanded = true;
+                                }
+
+                                foreach (TreeNodeVm layerChild in child.Children)
+                                {
+                                    if (layerChild.FilterKind == TreeFilterKind.LayerItem)
+                                    {
+                                        int totalCnt = dsRows.Count(r => string.Equals(r.Type, layerChild.LayerFilter, StringComparison.OrdinalIgnoreCase));
+                                        int matchedCnt = matchedDsRows.Count(r => string.Equals(r.Type, layerChild.LayerFilter, StringComparison.OrdinalIgnoreCase));
+                                        layerChild.CountText = $"({matchedCnt}/{totalCnt})";
+                                        layerChild.ApplySearchState(hasActiveSearch: true, matchedCount: matchedCnt);
+                                    }
+                                }
+                            }
+                            else if (child.FilterKind == TreeFilterKind.LayerItem)
+                            {
+                                int totalCnt = Rows.Count(r => string.Equals(r.Type, child.LayerFilter, StringComparison.OrdinalIgnoreCase));
+                                int matchedCnt = matchedRows.Count(r => string.Equals(r.Type, child.LayerFilter, StringComparison.OrdinalIgnoreCase));
+                                child.CountText = $"({matchedCnt}/{totalCnt})";
+                                child.ApplySearchState(hasActiveSearch: true, matchedCount: matchedCnt);
+                            }
                         }
                     }
                 }
@@ -7161,6 +7246,71 @@ namespace process_pipeline.Forms
         private Brush _statusBrush;
         private bool _isExpanded = true;
         private bool _isSelected;
+        private bool _hasSearchHit;
+        private bool _isDimmedBySearch;
+        private int _searchHitCount;
+
+        private static readonly Brush DarkSearchHitBrush = CreateFrozenBrush(Color.FromRgb(0x38, 0xBD, 0xF8));
+        private static readonly Brush LightSearchHitBrush = CreateFrozenBrush(Color.FromRgb(0x00, 0x78, 0xD7));
+
+        private static Brush CreateFrozenBrush(Color c)
+        {
+            var b = new SolidColorBrush(c);
+            b.Freeze();
+            return b;
+        }
+
+        public bool HasSearchHit
+        {
+            get => _hasSearchHit;
+            private set
+            {
+                if (_hasSearchHit != value)
+                {
+                    _hasSearchHit = value;
+                    OnPropertyChanged();
+                    OnPropertyChanged(nameof(SearchHitBadgeVisibility));
+                    OnPropertyChanged(nameof(NodeFontWeight));
+                    OnPropertyChanged(nameof(CountOpacity));
+                    OnPropertyChanged(nameof(SearchHitBrush));
+                }
+            }
+        }
+
+        public bool IsDimmedBySearch
+        {
+            get => _isDimmedBySearch;
+            private set
+            {
+                if (_isDimmedBySearch != value)
+                {
+                    _isDimmedBySearch = value;
+                    OnPropertyChanged();
+                    OnPropertyChanged(nameof(NodeOpacity));
+                }
+            }
+        }
+
+        public int SearchHitCount => _searchHitCount;
+
+        public Brush SearchHitBrush =>
+            !string.Equals(CadThemes.CadThemeName(), "Light", StringComparison.OrdinalIgnoreCase)
+                ? DarkSearchHitBrush
+                : LightSearchHitBrush;
+
+        public System.Windows.Visibility SearchHitBadgeVisibility =>
+            _hasSearchHit ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+
+        public FontWeight NodeFontWeight => _hasSearchHit ? FontWeights.SemiBold : FontWeights.Normal;
+        public double NodeOpacity => _isDimmedBySearch ? 0.48 : 1.0;
+        public double CountOpacity => _hasSearchHit ? 1.0 : 0.75;
+
+        public void ApplySearchState(bool hasActiveSearch, int matchedCount)
+        {
+            _searchHitCount = hasActiveSearch ? matchedCount : 0;
+            HasSearchHit = hasActiveSearch && matchedCount > 0;
+            IsDimmedBySearch = hasActiveSearch && matchedCount == 0;
+        }
 
         public string Name
         {

@@ -2745,7 +2745,30 @@ namespace process_pipeline.Forms
             CurrentAttributeRows.Clear();
 
             var allRecords = _snapshot?.Records ?? new List<PipeAttributeRecord>();
-            var filtered = allRecords.Where(MatchesFilter).ToList();
+            bool hasActiveSearch = _compiledSearchQuery != null && _compiledSearchQuery.HasActiveClauses;
+
+            int basePendingCheckTotal = 0;
+            int basePendingUpdateTotal = 0;
+            int baseUpdatedTotal = 0;
+            var filtered = new List<PipeAttributeRecord>();
+
+            foreach (var rec in allRecords)
+            {
+                if (!MatchesNonSearchScope(rec))
+                    continue;
+
+                switch (rec.GroupState)
+                {
+                    case PipeAttributeGroupState.PendingCheck: basePendingCheckTotal++; break;
+                    case PipeAttributeGroupState.PendingUpdate: basePendingUpdateTotal++; break;
+                    case PipeAttributeGroupState.Updated: baseUpdatedTotal++; break;
+                }
+
+                if (!hasActiveSearch || _compiledSearchQuery.IsMatch(rec))
+                {
+                    filtered.Add(rec);
+                }
+            }
 
             var pendingCheckRecords = new List<PipeAttributeRecord>();
             var pendingUpdateRecords = new List<PipeAttributeRecord>();
@@ -2772,9 +2795,9 @@ namespace process_pipeline.Forms
             var updatedNode = PipeAttrTreeNodeVm.CreateGroupNode("已更新", PipeAttributeGroupState.Updated, OnGroupExpandedChanged);
 
             // 默认全部收拢，仅挂载全量筛选后的数据列表与 1 个轻量占位子节点，零叶子节点实例化
-            pendingCheckNode.SetBackingRecords(pendingCheckRecords);
-            pendingUpdateNode.SetBackingRecords(pendingUpdateRecords);
-            updatedNode.SetBackingRecords(updatedRecords);
+            pendingCheckNode.SetBackingRecords(pendingCheckRecords, hasActiveSearch, basePendingCheckTotal);
+            pendingUpdateNode.SetBackingRecords(pendingUpdateRecords, hasActiveSearch, basePendingUpdateTotal);
+            updatedNode.SetBackingRecords(updatedRecords, hasActiveSearch, baseUpdatedTotal);
 
             TreeNodes.Add(pendingCheckNode);
             TreeNodes.Add(pendingUpdateNode);
@@ -2950,7 +2973,7 @@ namespace process_pipeline.Forms
             return matched;
         }
 
-        private bool MatchesFilter(PipeAttributeRecord rec)
+        private bool MatchesNonSearchScope(PipeAttributeRecord rec)
         {
             if (rec == null)
                 return false;
@@ -2967,6 +2990,14 @@ namespace process_pipeline.Forms
                 if (!string.Equals(rec.LayerName, _selectedLayerFilter, StringComparison.OrdinalIgnoreCase))
                     return false;
             }
+
+            return true;
+        }
+
+        private bool MatchesFilter(PipeAttributeRecord rec)
+        {
+            if (!MatchesNonSearchScope(rec))
+                return false;
 
             if (_compiledSearchQuery != null && _compiledSearchQuery.HasActiveClauses)
             {
@@ -3024,6 +3055,60 @@ namespace process_pipeline.Forms
         public string NodeToolTip { get; private set; }
         public FontStyle TitleFontStyle => IsLoadMoreSentinel ? FontStyles.Italic : FontStyles.Normal;
         public double TitleOpacity => IsLoadMoreSentinel ? 0.78 : 1.0;
+
+        private bool _hasSearchHit;
+        private bool _isDimmedBySearch;
+
+        private static readonly Brush DarkSearchHitBrush = CreateFrozenBrush(Color.FromRgb(0x38, 0xBD, 0xF8));
+        private static readonly Brush LightSearchHitBrush = CreateFrozenBrush(Color.FromRgb(0x00, 0x78, 0xD7));
+
+        private static Brush CreateFrozenBrush(Color c)
+        {
+            var b = new SolidColorBrush(c);
+            b.Freeze();
+            return b;
+        }
+
+        public bool HasSearchHit
+        {
+            get => _hasSearchHit;
+            private set
+            {
+                if (_hasSearchHit != value)
+                {
+                    _hasSearchHit = value;
+                    OnPropertyChanged();
+                    OnPropertyChanged(nameof(SearchHitBadgeVisibility));
+                    OnPropertyChanged(nameof(NodeFontWeight));
+                    OnPropertyChanged(nameof(CountOpacity));
+                    OnPropertyChanged(nameof(SearchHitBrush));
+                }
+            }
+        }
+
+        public bool IsDimmedBySearch
+        {
+            get => _isDimmedBySearch;
+            private set
+            {
+                if (_isDimmedBySearch != value)
+                {
+                    _isDimmedBySearch = value;
+                    OnPropertyChanged();
+                    OnPropertyChanged(nameof(NodeOpacity));
+                }
+            }
+        }
+
+        public Brush SearchHitBrush =>
+            !string.Equals(CadThemes.CadThemeName(), "Light", StringComparison.OrdinalIgnoreCase)
+                ? DarkSearchHitBrush
+                : LightSearchHitBrush;
+
+        public Visibility SearchHitBadgeVisibility => HasSearchHit ? Visibility.Visible : Visibility.Collapsed;
+        public FontWeight NodeFontWeight => HasSearchHit ? FontWeights.SemiBold : FontWeights.Normal;
+        public double NodeOpacity => IsDimmedBySearch ? 0.48 : 1.0;
+        public double CountOpacity => HasSearchHit ? 1.0 : 0.72;
 
         /// <summary>
         /// 分组节点对应的全量筛选后记录集合（无论分组是否展开、加载了多少批，批量操作与计数均基于全量集合）。
@@ -3103,7 +3188,7 @@ namespace process_pipeline.Forms
             }
         }
 
-        public void SetBackingRecords(List<PipeAttributeRecord> records)
+        public void SetBackingRecords(List<PipeAttributeRecord> records, bool isSearchActive = false, int baseTotalBeforeSearch = -1)
         {
             if (!IsGroupHeader)
                 return;
@@ -3121,7 +3206,19 @@ namespace process_pipeline.Forms
             {
                 Children.Add(CreatePlaceholderNode(this));
             }
-            UpdateCount();
+
+            if (isSearchActive && baseTotalBeforeSearch >= 0)
+            {
+                CountText = $"({_backingRecords.Count}/{baseTotalBeforeSearch})";
+                HasSearchHit = _backingRecords.Count > 0;
+                IsDimmedBySearch = _backingRecords.Count == 0;
+            }
+            else
+            {
+                HasSearchHit = false;
+                IsDimmedBySearch = false;
+                UpdateCount();
+            }
         }
 
         public bool ContainsBackingHandle(string pipeHandle)

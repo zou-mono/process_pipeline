@@ -1113,18 +1113,41 @@
                     Style="{StaticResource TreeViewStyle}">
             <TreeView.ItemTemplate>
               <HierarchicalDataTemplate ItemsSource="{Binding Children}">
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,1">
+                <StackPanel Orientation="Horizontal"
+                            VerticalAlignment="Center"
+                            Margin="0,1"
+                            Opacity="{Binding NodeOpacity}">
                   <Ellipse Width="8"
                            Height="8"
                            Fill="{Binding StatusBrush}"
                            Visibility="{Binding DotVisibility}"
                            VerticalAlignment="Center"
                            Margin="0,0,6,0"/>
-                  <TextBlock Text="{Binding Name}" VerticalAlignment="Center" />
+                  <TextBlock Text="{Binding Name}"
+                             FontWeight="{Binding NodeFontWeight}"
+                             VerticalAlignment="Center" />
                   <TextBlock Text="{Binding CountText}"
+                             FontWeight="{Binding NodeFontWeight}"
+                             Opacity="{Binding CountOpacity}"
                              VerticalAlignment="Center"
-                             Margin="5,0,0,0"
-                             Opacity="0.75" />
+                             Margin="5,0,0,0">
+                    <TextBlock.Style>
+                      <Style TargetType="TextBlock">
+                        <Style.Triggers>
+                          <DataTrigger Binding="{Binding HasSearchHit}" Value="True">
+                            <Setter Property="Foreground" Value="{Binding SearchHitBrush}"/>
+                          </DataTrigger>
+                        </Style.Triggers>
+                      </Style>
+                    </TextBlock.Style>
+                  </TextBlock>
+                  <Ellipse Width="6"
+                           Height="6"
+                           Margin="5,0,0,0"
+                           VerticalAlignment="Center"
+                           Fill="{Binding SearchHitBrush}"
+                           Visibility="{Binding SearchHitBadgeVisibility}"
+                           ToolTip="该分类节点下存在当前搜索条件的命中记录"/>
                 </StackPanel>
               </HierarchicalDataTemplate>
             </TreeView.ItemTemplate>

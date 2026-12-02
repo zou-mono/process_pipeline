@@ -2174,6 +2174,16 @@ namespace Cad.Plugin
                     AssertTrue(ctrl.ViewModel.SearchHistoryItems.Count == 1 && ctrl.ViewModel.SearchHistoryItems[0] == "管经=600",
                         "提交搜索后应写入内存历史记录");
 
+                    // 验证左侧分组节点同样展示青蓝 (命中/总数) 角标、高亮提示点与零命中置暗（与主核查窗口视觉一致）
+                    var attrHitGroup = ctrl.ViewModel.TreeNodes.First(g => g.TotalRecordCount > 0);
+                    var attrZeroGroup = ctrl.ViewModel.TreeNodes.First(g => g.TotalRecordCount == 0);
+                    AssertTrue(attrHitGroup.HasSearchHit &&
+                               attrHitGroup.SearchHitBadgeVisibility == System.Windows.Visibility.Visible &&
+                               attrHitGroup.CountText.Contains("/"),
+                        $"属性面板左侧命中分组应展示 (命中/总数) 与高亮圆点，实际 CountText='{attrHitGroup.CountText}', HasSearchHit={attrHitGroup.HasSearchHit}");
+                    AssertTrue(!attrZeroGroup.HasSearchHit && attrZeroGroup.IsDimmedBySearch && attrZeroGroup.CountText.Contains("/"),
+                        $"属性面板左侧零命中分组应置暗并展示 (0/总数)，实际 CountText='{attrZeroGroup.CountText}', Dimmed={attrZeroGroup.IsDimmedBySearch}");
+
                     var leaf = ctrl.ViewModel.TreeNodes.SelectMany(g => g.Children).FirstOrDefault(c => c.Record != null);
                     AssertTrue(leaf != null, "表达式 '管经=600' 应命中至少 1 条管线并自动展开");
                     ctrl.ViewModel.HandleTreeNodeClick(leaf, false, false, userInitiated: true);
@@ -2310,6 +2320,60 @@ namespace Cad.Plugin
                     vm.RecordSearchHistory();
                     AssertTrue(vm.SearchHistoryItems.Count == 2 && vm.SearchHistoryItems[0] == "壮态=待复核" && vm.SearchHistoryItems[1] == "状态=待核查 图层~现状",
                         "主核查窗口应复用 SearchHistoryBuffer 维护最近 10 条内存搜索历史");
+
+                    // 4. 左侧 TreeView 搜索命中计数 (命中/总数)、高亮标记、零命中置暗与自动展开联动校验
+                    vm.UpdateFromIssueItems(new[]
+                    {
+                        new process_pipeline.Models.CheckIssueItem
+                        {
+                            IssueId = "FlowArrow:105:0", RuleId = "FlowArrow", RuleName = "流向箭头核查",
+                            TargetHandle = "105", LayerName = "3-污水管-现状", DataSourceName = "新版数据",
+                            Type = process_pipeline.Utils.ProblemType.DirectionConflict, Status = process_pipeline.Models.IssueReviewStatus.Pending,
+                            Description = "管线和箭头方向不一致", Remark = "管线和箭头方向不一致"
+                        },
+                        new process_pipeline.Models.CheckIssueItem
+                        {
+                            IssueId = "FlowArrow:106:0", RuleId = "FlowArrow", RuleName = "流向箭头核查",
+                            TargetHandle = "106", LayerName = "3-污水管-现状", DataSourceName = "新版数据",
+                            Type = process_pipeline.Utils.ProblemType.DirectionConflict, Status = process_pipeline.Models.IssueReviewStatus.Pending,
+                            Description = "管线和箭头方向不一致", Remark = "管线和箭头方向不一致"
+                        },
+                        new process_pipeline.Models.CheckIssueItem
+                        {
+                            IssueId = "CheckPlan:139:0", RuleId = "CheckPlan", RuleName = "新版数据核查",
+                            TargetHandle = "139", LayerName = "3-污水管-2025新建", DataSourceName = "新版数据",
+                            Type = process_pipeline.Utils.ProblemType.NoAdjacentItems, Status = process_pipeline.Models.IssueReviewStatus.Pending,
+                            Description = "颜色与图层规则冲突", Remark = "颜色与图层规则冲突"
+                        }
+                    }, isIncremental: false);
+                    vm.Keyword = string.Empty;
+
+                    var flowNode = vm.TreeNodes.First(n => n.RuleNameFilter == "流向箭头核查");
+                    var planNode = vm.TreeNodes.First(n => n.RuleNameFilter == "新版数据核查");
+                    planNode.IsExpanded = false;
+
+                    // 搜索 105：流向箭头核查应更新为 (1/2) 且高亮，其待核查子节点为 (1/2) 且高亮；新版数据核查应为 (0/1) 且置暗
+                    vm.Keyword = "105";
+                    mainWin.UpdateLayout();
+                    var flowPendingNode = flowNode.Children.First(c => c.StatusFilter == process_pipeline.Models.IssueReviewStatus.Pending);
+                    AssertTrue(flowNode.CountText == "(1/2)" && flowNode.HasSearchHit && flowNode.SearchHitBadgeVisibility == System.Windows.Visibility.Visible,
+                        $"搜索 '105' 后流向箭头核查节点应显示 (1/2) 并高亮，实际 CountText='{flowNode.CountText}', HasSearchHit={flowNode.HasSearchHit}");
+                    AssertTrue(flowPendingNode.CountText == "(1/2)" && flowPendingNode.HasSearchHit,
+                        $"搜索 '105' 后流向箭头核查->待核查应显示 (1/2) 并高亮，实际 CountText='{flowPendingNode.CountText}', HasSearchHit={flowPendingNode.HasSearchHit}");
+                    AssertTrue(planNode.CountText == "(0/1)" && !planNode.HasSearchHit && planNode.IsDimmedBySearch,
+                        $"搜索 '105' 后无命中的新版数据核查节点应显示 (0/1) 并置暗，实际 CountText='{planNode.CountText}', Dimmed={planNode.IsDimmedBySearch}");
+
+                    // 搜索 139：原本收拢的新版数据核查节点应自动展开并显示 (1/1) 高亮
+                    vm.Keyword = "139";
+                    AssertTrue(planNode.CountText == "(1/1)" && planNode.HasSearchHit && planNode.IsExpanded,
+                        $"搜索 '139' 后新版数据核查节点应显示 (1/1)、高亮并自动展开，实际 CountText='{planNode.CountText}', Expanded={planNode.IsExpanded}");
+
+                    // 清空搜索：计数与高亮全部还原
+                    vm.Keyword = string.Empty;
+                    AssertTrue(flowNode.CountText == "(2/2)" && !flowNode.HasSearchHit && !flowNode.IsDimmedBySearch &&
+                               flowPendingNode.CountText == "(2)" && !flowPendingNode.HasSearchHit,
+                        $"清空搜索后左侧树计数与高亮应还原，实际 flow='{flowNode.CountText}', pending='{flowPendingNode.CountText}'");
+
                     mainWin.DataContext = null;
                 }
                 catch (System.Exception ex)
