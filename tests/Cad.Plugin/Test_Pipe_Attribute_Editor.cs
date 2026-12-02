@@ -452,27 +452,70 @@ namespace Cad.Plugin
 
         private static void TestTreeCtrlShiftMultiSelect()
         {
-            var vm = new PipeAttributeWindowViewModel();
-            vm.LoadSnapshot(CreateThreePipeTestSnapshot());
-            vm.TreeNodes[1].IsExpanded = true;
+            System.Exception threadException = null;
+            var staThread = new Thread(() =>
+            {
+                try
+                {
+                    var control = new ucPipeAttributeWindow();
+                    var vm = control.ViewModel;
+                    vm.LocateInCadHook = (_, __) => { };
+                    control.LoadSnapshot(CreateThreePipeTestSnapshot());
+                    vm.TreeNodes[1].IsExpanded = true;
 
-            var leaves = vm.TreeNodes[1].Children;
-            AssertTrue(leaves.Count == 3, "待更新组应包含 3 条管线");
+                    // 真实触发布局与 TreeViewItem 容器生成，验证原生 TreeViewItem.Focus() 绝不会冲掉 Ctrl/Shift 多选与右键多选
+                    control.Measure(new System.Windows.Size(430, 620));
+                    control.Arrange(new System.Windows.Rect(0, 0, 430, 620));
+                    control.UpdateLayout();
 
-            // 单选 101
-            vm.HandleTreeNodeClick(leaves[0], ctrlPressed: false, shiftPressed: false, userInitiated: false);
-            AssertTrue(vm.SelectedPipeNodes.Count == 1 && vm.SelectedPipeNodes[0].Record.PipeHandle == "101", "单选应仅选中 101");
+                    var leaves = vm.TreeNodes[1].Children;
+                    AssertTrue(leaves.Count == 3, "待更新组应包含 3 条管线");
 
-            // Ctrl 加选 103
-            vm.HandleTreeNodeClick(leaves[2], ctrlPressed: true, shiftPressed: false, userInitiated: false);
-            AssertTrue(vm.SelectedPipeNodes.Count == 2 && leaves[0].IsMultiSelected && leaves[2].IsMultiSelected && !leaves[1].IsMultiSelected,
-                "Ctrl 加选后应同时选中 101 与 103");
+                    var tvi0 = control.GetTreeViewItemContainer(leaves[0]);
+                    var tvi2 = control.GetTreeViewItemContainer(leaves[2]);
+                    AssertTrue(tvi0 != null && tvi2 != null, "应成功生成真实 WPF TreeViewItem 容器");
 
-            // Shift 从 101 到 103 范围全选
-            vm.HandleTreeNodeClick(leaves[0], ctrlPressed: false, shiftPressed: false, userInitiated: false);
-            vm.HandleTreeNodeClick(leaves[2], ctrlPressed: false, shiftPressed: true, userInitiated: false);
-            AssertTrue(vm.SelectedPipeNodes.Count == 3 && leaves.All(l => l.IsMultiSelected),
-                "Shift 范围选应选中全部 3 条管线");
+                    // 1. 单选 101（走真实 Focus + Click 路径）
+                    control.HandleTreeItemLeftClick(tvi0, leaves[0], ctrlPressed: false, shiftPressed: false);
+                    AssertTrue(vm.SelectedPipeNodes.Count == 1 && vm.SelectedPipeNodes[0].Record.PipeHandle == "101", "单选应仅选中 101");
+
+                    // 2. Ctrl 加选 103 -> 101 与 103 均保持选中，不会因 Focus() 同步触发 SelectedItemChanged 而被清掉或反选
+                    control.HandleTreeItemLeftClick(tvi2, leaves[2], ctrlPressed: true, shiftPressed: false);
+                    AssertTrue(vm.SelectedPipeNodes.Count == 2 && leaves[0].IsMultiSelected && leaves[2].IsMultiSelected && !leaves[1].IsMultiSelected,
+                        "Ctrl 加选后应同时选中 101 与 103");
+
+                    // 3. 对已多选的 101 点击右键 -> 应保留 2 条多选集合不被 Focus() 冲掉
+                    control.HandleTreeItemRightClick(tvi0, leaves[0]);
+                    AssertTrue(vm.SelectedPipeNodes.Count == 2 && leaves[0].IsMultiSelected && leaves[2].IsMultiSelected,
+                        "右键点击已多选节点时应保持当前多选集合不被清空");
+
+                    // 4. 再次 Ctrl 点击 103 取消选中 -> 103 应彻底取消高亮 (IsSelected=false & IsMultiSelected=false)，仅剩 101
+                    control.HandleTreeItemLeftClick(tvi2, leaves[2], ctrlPressed: true, shiftPressed: false);
+                    AssertTrue(vm.SelectedPipeNodes.Count == 1 && leaves[0].IsMultiSelected && !leaves[2].IsMultiSelected && !leaves[2].IsSelected,
+                        "Ctrl 再次点击已选节点应干净取消该节点选中与高亮");
+
+                    // 5. Shift 从 101 到 103 范围全选（锚点不被 Focus() 覆盖）
+                    control.HandleTreeItemLeftClick(tvi0, leaves[0], ctrlPressed: false, shiftPressed: false);
+                    control.HandleTreeItemLeftClick(tvi2, leaves[2], ctrlPressed: false, shiftPressed: true);
+                    AssertTrue(vm.SelectedPipeNodes.Count == 3 && leaves.All(l => l.IsMultiSelected),
+                        "Shift 范围选应选中全部 3 条管线");
+
+                    // 6. 验证超长节点点击与 BringIntoView 绝不触发左侧树自动横向滚动（水平偏移保持 0）
+                    leaves[0].Record.SummarySuffix = "这是一段用于测试横向不自动滚动的超长状态提示文本_0123456789_ABCDEFG";
+                    tvi0.BringIntoView();
+                    control.UpdateLayout();
+                    double hOffset = control.GetTreeScrollViewerHorizontalOffset();
+                    AssertTrue(Math.Abs(hOffset) < 0.1, $"左侧树点击与 BringIntoView 不应自动横向滚动，实际 HorizontalOffset={hOffset}");
+                }
+                catch (System.Exception ex)
+                {
+                    threadException = ex;
+                }
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.Start();
+            staThread.Join();
+            if (threadException != null) throw threadException;
         }
 
         private static void TestMultiSelectBatchEditAndEnumSuggestions()
@@ -583,6 +626,7 @@ namespace Cad.Plugin
                 bool ok = vm.ExecuteUpsertSelectedBlocks();
                 AssertTrue(ok, "强制生成 ws 块应成功执行");
                 AssertTrue(targetRec.HasBoundBlock, "强制建块后管线应绑定有效 ws 块句柄");
+                AssertTrue(vm.TreeNodes[0].IsExpanded, "强制生成 ws 块后原本展开的【待核查】顶层分组应保持展开状态");
 
                 // 严格校验管线原图层未被改动
                 string layerAfter = ReadEntityLayerFromDb(workDb, targetRec.PipeId);
@@ -946,8 +990,9 @@ namespace Cad.Plugin
                 var typeRow = vm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "TYPE", StringComparison.OrdinalIgnoreCase));
                 typeRow.EditValue = "球墨铸铁";
 
-                // 模拟外部刷新
+                // 模拟外部刷新：刷新后原本展开的【待更新】顶层分组应保持展开状态，且手填值不被覆盖
                 vm.RefreshCurrentDatabase();
+                AssertTrue(vm.TreeNodes[1].IsExpanded, "刷新后原本展开的【待更新】顶层分组应保持展开状态");
                 vm.SelectPipeByHandle(handle, fromCadSelection: true);
                 var typeRowAfterRefresh = vm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "TYPE", StringComparison.OrdinalIgnoreCase));
                 AssertTrue(typeRowAfterRefresh.RawValue == "球墨铸铁" && typeRowAfterRefresh.CanResetToAuto,

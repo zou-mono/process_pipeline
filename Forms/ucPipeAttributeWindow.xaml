@@ -38,6 +38,7 @@
         <Setter Property="ItemContainerStyle">
           <Setter.Value>
             <Style TargetType="TreeViewItem">
+              <EventSetter Event="RequestBringIntoView" Handler="TreeViewItem_RequestBringIntoView"/>
               <Setter Property="Foreground" Value="{DynamicResource Brush.DataGrid.Text.Foreground}"/>
               <Setter Property="Background" Value="Transparent"/>
               <Setter Property="BorderBrush" Value="Transparent"/>

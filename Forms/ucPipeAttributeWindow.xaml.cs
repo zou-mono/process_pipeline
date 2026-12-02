@@ -32,6 +32,8 @@ namespace process_pipeline.Forms
     {
         private readonly PipeAttributeWindowViewModel _vm = new PipeAttributeWindowViewModel();
         private bool _isUserKeyboardNavigatingTree;
+        private bool _isHandlingMouseTreeSelect;
+        private bool _isAdjustingTreeBringIntoView;
         private bool _isLoadingTreeBatch;
         private TextBox _activeInlineTextBox;
         private ComboBox _activeInlineComboBox;
@@ -61,7 +63,7 @@ namespace process_pipeline.Forms
 
         private void TreeView_SelectedItemChanged(object sender, RoutedPropertyChangedEventArgs<object> e)
         {
-            if (_vm.IsHandlingMultiSelectClick)
+            if (_vm.IsHandlingMultiSelectClick || _isHandlingMouseTreeSelect)
                 return;
 
             var newNode = e.NewValue as PipeAttrTreeNodeVm;
@@ -123,8 +125,7 @@ namespace process_pipeline.Forms
 
                 bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control;
                 bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
-                item.Focus();
-                _vm.HandleTreeNodeClick(node, ctrl, shift, userInitiated: true);
+                HandleTreeItemLeftClick(item, node, ctrl, shift);
                 e.Handled = true;
             }
         }
@@ -142,12 +143,61 @@ namespace process_pipeline.Forms
                 if (node.IsPlaceholder || node.IsLoadMoreSentinel)
                     return;
 
-                item.Focus();
+                HandleTreeItemRightClick(item, node);
+            }
+        }
+
+        /// <summary>
+        /// 统一处理 TreeViewItem 左键点击：先屏蔽原生 Focus() 引发的同步 SelectedItemChanged，再执行 Ctrl/Shift 多选逻辑。
+        /// </summary>
+        public void HandleTreeItemLeftClick(TreeViewItem item, PipeAttrTreeNodeVm node, bool ctrlPressed, bool shiftPressed)
+        {
+            _isHandlingMouseTreeSelect = true;
+            try
+            {
+                item?.Focus();
+                _vm.HandleTreeNodeClick(node, ctrlPressed, shiftPressed, userInitiated: true);
+            }
+            finally
+            {
+                _isHandlingMouseTreeSelect = false;
+            }
+        }
+
+        /// <summary>
+        /// 统一处理 TreeViewItem 右键点击：若目标节点已处于多选集合中，仅聚焦不清空当前多选状态。
+        /// </summary>
+        public void HandleTreeItemRightClick(TreeViewItem item, PipeAttrTreeNodeVm node)
+        {
+            _isHandlingMouseTreeSelect = true;
+            try
+            {
+                item?.Focus();
                 if (!node.IsMultiSelected)
                 {
                     _vm.HandleTreeNodeClick(node, ctrlPressed: false, shiftPressed: false, userInitiated: false);
                 }
             }
+            finally
+            {
+                _isHandlingMouseTreeSelect = false;
+            }
+        }
+
+        /// <summary>
+        /// 获取指定树节点对应的 WPF TreeViewItem 容器（用于界面定位及 WPF 交互回归测试）。
+        /// </summary>
+        public TreeViewItem GetTreeViewItemContainer(PipeAttrTreeNodeVm node)
+        {
+            return FindTreeViewItemContainer(tvPipes, node);
+        }
+
+        /// <summary>
+        /// 获取左侧管线树当前水平滚动偏移量（用于验证点击/定位绝不触发自动横向滚动）。
+        /// </summary>
+        public double GetTreeScrollViewerHorizontalOffset()
+        {
+            return FindVisualChild<ScrollViewer>(tvPipes)?.HorizontalOffset ?? 0.0;
         }
 
         private void TreeView_ContextMenuOpening(object sender, ContextMenuEventArgs e)
@@ -165,6 +215,53 @@ namespace process_pipeline.Forms
             {
                 _vm.LocateSelectedPipe(forceZoom: true);
                 e.Handled = true;
+            }
+        }
+
+        private void TreeViewItem_RequestBringIntoView(object sender, RequestBringIntoViewEventArgs e)
+        {
+            if (_isAdjustingTreeBringIntoView || !(sender is TreeViewItem tvi) || tvPipes == null)
+                return;
+
+            // 拦截 WPF 默认按整行宽度自动横向滚动的行为：
+            // 仅以当前水平视口内 1px 宽目标区域请求滚动，保留纵向自动滚动，横向默认始终贴左且完全由用户手动控制
+            var sv = FindVisualChild<ScrollViewer>(tvPipes);
+            double savedHorizontalOffset = sv?.HorizontalOffset ?? 0.0;
+
+            e.Handled = true;
+            _isAdjustingTreeBringIntoView = true;
+            try
+            {
+                double targetX = 0.0;
+                if (sv != null && savedHorizontalOffset > 0.0)
+                {
+                    try
+                    {
+                        Point posInViewport = tvi.TranslatePoint(new Point(0, 0), sv);
+                        double maxX = Math.Max(0.0, tvi.ActualWidth - 1.0);
+                        targetX = Math.Max(0.0, Math.Min(maxX, -posInViewport.X + 2.0));
+                    }
+                    catch
+                    {
+                        targetX = 0.0;
+                    }
+                }
+
+                double targetHeight = tvi.ActualHeight > 0.0 ? Math.Min(tvi.ActualHeight, 26.0) : 22.0;
+                tvi.BringIntoView(new Rect(targetX, 0.0, 1.0, targetHeight));
+
+                if (sv != null && Math.Abs(sv.HorizontalOffset - savedHorizontalOffset) > 0.1)
+                {
+                    sv.ScrollToHorizontalOffset(savedHorizontalOffset);
+                }
+            }
+            catch
+            {
+                // 忽略布局尚未稳定时的坐标换算异常
+            }
+            finally
+            {
+                _isAdjustingTreeBringIntoView = false;
             }
         }
 
@@ -1160,20 +1257,31 @@ namespace process_pipeline.Forms
 
                 if (ctrlPressed)
                 {
+                    foreach (var g in TreeNodes)
+                    {
+                        g.IsSelected = false;
+                    }
+
                     if (_selectedPipeNodes.Contains(node))
                     {
                         _selectedPipeNodes.Remove(node);
                         node.IsMultiSelected = false;
                         node.IsSelected = false;
+                        var fallbackSelected = _selectedPipeNodes.LastOrDefault();
+                        if (fallbackSelected != null)
+                        {
+                            fallbackSelected.IsSelected = true;
+                        }
+                        SelectedTreeNode = fallbackSelected;
                     }
                     else
                     {
                         _selectedPipeNodes.Add(node);
                         node.IsMultiSelected = true;
                         node.IsSelected = true;
+                        SelectedTreeNode = node;
                     }
                     _selectionAnchorNode = node;
-                    SelectedTreeNode = _selectedPipeNodes.LastOrDefault();
                 }
                 else if (shiftPressed && _selectionAnchorNode != null && _selectionAnchorNode.IsPipeLeaf)
                 {
@@ -2002,6 +2110,37 @@ namespace process_pipeline.Forms
 
         private void RebuildFilteredTree(bool preserveSelectedHandle = false)
         {
+            // 在建块、刷新或跨窗口联动时保留用户当前的分组展开状态、已加载批次数与选中上下文，避免操作后突然全部收拢
+            var prevExpandedLoadedCounts = new Dictionary<PipeAttributeGroupState, int>();
+            var prevSelectedPipeHandles = new List<string>();
+            PipeAttributeGroupState? prevSelectedGroupState = null;
+
+            if (preserveSelectedHandle)
+            {
+                foreach (var grp in TreeNodes)
+                {
+                    if (grp.IsGroupHeader && grp.IsExpanded)
+                    {
+                        prevExpandedLoadedCounts[grp.GroupState] = Math.Max(TreePageSize, grp.LoadedCount);
+                    }
+                }
+
+                if (_selectedPipeNodes.Count > 0)
+                {
+                    foreach (var n in _selectedPipeNodes)
+                    {
+                        if (n.Record != null && !string.IsNullOrWhiteSpace(n.Record.PipeHandle))
+                        {
+                            prevSelectedPipeHandles.Add(n.Record.PipeHandle);
+                        }
+                    }
+                }
+                else if (_selectedTreeNode != null && _selectedTreeNode.IsGroupHeader)
+                {
+                    prevSelectedGroupState = _selectedTreeNode.GroupState;
+                }
+            }
+
             string prevSelectedHandle = preserveSelectedHandle ? _selectedTreeNode?.Record?.PipeHandle : null;
 
             _selectedPipeNodes.Clear();
@@ -2056,6 +2195,24 @@ namespace process_pipeline.Forms
                 ? (total == 0 ? "当前图纸未检测到目标管线" : $"筛选结果 0 / 共 {total} 条")
                 : $"共{shown}条：待核查{pendingCheckNode.TotalRecordCount} · 待更新{pendingUpdateNode.TotalRecordCount} · 已更新{updatedNode.TotalRecordCount}";
 
+            // 恢复此前已展开的分组及其已加载批次数（非空分组才展开）
+            if (prevExpandedLoadedCounts.Count > 0)
+            {
+                foreach (var grp in TreeNodes)
+                {
+                    if (prevExpandedLoadedCounts.TryGetValue(grp.GroupState, out int prevLoaded) && grp.TotalRecordCount > 0)
+                    {
+                        grp.IsExpanded = true;
+                        int targetLoaded = Math.Min(prevLoaded, grp.TotalRecordCount);
+                        while (grp.LoadedCount < targetLoaded && grp.HasMoreRecords)
+                        {
+                            if (grp.LoadNextBatch(TreePageSize) <= 0)
+                                break;
+                        }
+                    }
+                }
+            }
+
             // 关键字精确搜索命中较少（<= 50 条）时自动展开命中的非空分组，方便直接浏览搜索结果
             if (!string.IsNullOrWhiteSpace(_searchKeyword) && shown > 0 && shown <= AutoExpandSearchThreshold)
             {
@@ -2068,20 +2225,67 @@ namespace process_pipeline.Forms
                 }
             }
 
-            PipeAttrTreeNodeVm restoredLeaf = null;
-            if (!string.IsNullOrEmpty(prevSelectedHandle))
+            // 恢复此前选中的单条/多条管线或一级分组节点
+            var restoredLeaves = new List<PipeAttrTreeNodeVm>();
+            if (prevSelectedPipeHandles.Count > 0)
+            {
+                foreach (string h in prevSelectedPipeHandles)
+                {
+                    var targetGroup = FindGroupContainingHandle(h);
+                    if (targetGroup != null)
+                    {
+                        // 仅当目标分组已展开或原单选句柄仍在树中时，确保目标节点实例化并恢复选中
+                        var leaf = targetGroup.EnsureRecordMaterialized(h, TreePageSize);
+                        if (leaf != null)
+                        {
+                            restoredLeaves.Add(leaf);
+                        }
+                    }
+                }
+            }
+            else if (!string.IsNullOrEmpty(prevSelectedHandle))
             {
                 var targetGroup = FindGroupContainingHandle(prevSelectedHandle);
-                if (targetGroup != null)
+                var leaf = targetGroup?.EnsureRecordMaterialized(prevSelectedHandle, TreePageSize);
+                if (leaf != null)
                 {
-                    restoredLeaf = targetGroup.EnsureRecordMaterialized(prevSelectedHandle, TreePageSize);
+                    restoredLeaves.Add(leaf);
                 }
             }
 
-            if (restoredLeaf != null)
+            if (restoredLeaves.Count == 1)
             {
-                restoredLeaf.IsSelected = true;
-                OnTreeSelectionChanged(restoredLeaf, userInitiated: false);
+                restoredLeaves[0].IsSelected = true;
+                OnTreeSelectionChanged(restoredLeaves[0], userInitiated: false);
+            }
+            else if (restoredLeaves.Count > 1)
+            {
+                _isHandlingMultiSelectClick = true;
+                try
+                {
+                    foreach (var leaf in restoredLeaves)
+                    {
+                        leaf.IsMultiSelected = true;
+                        _selectedPipeNodes.Add(leaf);
+                    }
+                    restoredLeaves[0].IsSelected = true;
+                    _selectionAnchorNode = restoredLeaves[0];
+                    SelectedTreeNode = restoredLeaves[0];
+                    RebuildAttributeRowsForSelection();
+                }
+                finally
+                {
+                    _isHandlingMultiSelectClick = false;
+                }
+            }
+            else if (prevSelectedGroupState.HasValue)
+            {
+                var grpNode = TreeNodes.FirstOrDefault(g => g.GroupState == prevSelectedGroupState.Value);
+                if (grpNode != null)
+                {
+                    grpNode.IsSelected = true;
+                    OnTreeSelectionChanged(grpNode, userInitiated: false);
+                }
             }
             else
             {
