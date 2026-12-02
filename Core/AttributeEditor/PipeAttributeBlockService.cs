@@ -394,6 +394,8 @@ namespace process_pipeline.Core.AttributeEditor
                                     tr, br, attrDict, fieldStateMap, beforeSnap, beforeAttColors);
                                 br.Color = PipeAttributeColorCodec.ToCadColor(rollupState);
                                 PipeAttributeStateXDataCodec.WriteFieldStates(targetDb, tr, br, fieldStateMap);
+                                br.RecordGraphicsModified(true);
+                                targetDb.TransactionManager.QueueForGraphicsFlush();
 
                                 tr.Commit();
 
@@ -440,6 +442,8 @@ namespace process_pipeline.Core.AttributeEditor
                                     trColor, newBr, attrDict, fieldStateMap, null, null);
                                 newBr.Color = PipeAttributeColorCodec.ToCadColor(rollupState);
                                 PipeAttributeStateXDataCodec.WriteFieldStates(targetDb, trColor, newBr, fieldStateMap);
+                                newBr.RecordGraphicsModified(true);
+                                targetDb.TransactionManager.QueueForGraphicsFlush();
                             }
                             trColor.Commit();
                         }
@@ -532,6 +536,8 @@ namespace process_pipeline.Core.AttributeEditor
                                 }
                                 RestoreBlockAttributesAndColorsInTransaction(tr, br, receipt.AttributesBefore, receipt.AttributeColorsBefore);
                                 PipeAttributeStateXDataCodec.WriteFieldStates(targetDb, tr, br, receipt.PriorFieldStates);
+                                br.RecordGraphicsModified(true);
+                                targetDb.TransactionManager.QueueForGraphicsFlush();
                             }
                         }
 
@@ -677,6 +683,8 @@ namespace process_pipeline.Core.AttributeEditor
                     {
                         attRef.Color = PipeAttributeColorCodec.ToCadColor(fieldState);
                     }
+
+                    attRef.RecordGraphicsModified(true);
                 }
             }
         }
@@ -706,7 +714,38 @@ namespace process_pipeline.Core.AttributeEditor
                     {
                         attRef.Color = oldColor;
                     }
+
+                    attRef.RecordGraphicsModified(true);
                 }
+            }
+        }
+
+        /// <summary>
+        /// 立即冲刷当前活动 AutoCAD 文档的图形队列并强制重绘视口，
+        /// 解决从非模态 WPF 侧边栏修改 ws 属性块文字或颜色后图面延迟数秒才刷新的问题。
+        /// </summary>
+        public static void FlushActiveDocumentGraphics(Database targetDb)
+        {
+            if (targetDb == null || targetDb.IsDisposed || ConfigManager.IsHeadlessOrSuppressedUi)
+                return;
+
+            try
+            {
+                var doc = Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager?.MdiActiveDocument;
+                if (doc == null || doc.IsDisposed || doc.Database == null || !WorkbenchXrefManager.IsSameDatabase(doc.Database, targetDb))
+                    return;
+
+                using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(targetDb))
+                {
+                    doc.TransactionManager.QueueForGraphicsFlush();
+                    doc.TransactionManager.FlushGraphics();
+                    doc.Editor?.UpdateScreen();
+                    Autodesk.AutoCAD.ApplicationServices.Application.UpdateScreen();
+                }
+            }
+            catch
+            {
+                // 忽略无视口或无界面模式下的重绘异常
             }
         }
 
@@ -806,13 +845,16 @@ namespace process_pipeline.Core.AttributeEditor
                                             rec.AttributeColorsBefore[tag] = attRef.Color;
                                         }
                                         attRef.Color = byLayer;
+                                        attRef.RecordGraphicsModified(true);
                                     }
                                 }
 
+                                br.RecordGraphicsModified(true);
                                 receipts.Add(rec);
                             }
                         }
 
+                        targetDb.TransactionManager.QueueForGraphicsFlush();
                         tr.Commit();
                     }
                 }
@@ -871,12 +913,16 @@ namespace process_pipeline.Core.AttributeEditor
                                             oldColor != null)
                                         {
                                             attRef.Color = oldColor;
+                                            attRef.RecordGraphicsModified(true);
                                         }
                                     }
                                 }
+
+                                br.RecordGraphicsModified(true);
                             }
                         }
 
+                        targetDb.TransactionManager.QueueForGraphicsFlush();
                         tr.Commit();
                     }
                 }
@@ -936,12 +982,14 @@ namespace process_pipeline.Core.AttributeEditor
         public void Execute()
         {
             _receipts = PipeAttributeBlockService.ResetBlockColorsToByLayer(_db, _blockIds);
+            PipeAttributeBlockService.FlushActiveDocumentGraphics(_db);
             _afterChangedCallback?.Invoke();
         }
 
         public void Undo()
         {
             PipeAttributeBlockService.RestoreBlockColorsFromReceipts(_db, _receipts);
+            PipeAttributeBlockService.FlushActiveDocumentGraphics(_db);
             _afterChangedCallback?.Invoke();
         }
     }
@@ -1033,6 +1081,7 @@ namespace process_pipeline.Core.AttributeEditor
                     _explicitTemplateDwgPath);
                 _receipts.Add(receipt);
             }
+            PipeAttributeBlockService.FlushActiveDocumentGraphics(_db);
             _afterChangedCallback?.Invoke();
         }
 
@@ -1062,6 +1111,7 @@ namespace process_pipeline.Core.AttributeEditor
                     }
                 }
             }
+            PipeAttributeBlockService.FlushActiveDocumentGraphics(_db);
             _afterChangedCallback?.Invoke();
         }
     }
