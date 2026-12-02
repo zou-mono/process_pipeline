@@ -79,6 +79,7 @@ namespace Cad.Plugin
             RunCase("12.9-08 工具栏图层下拉默认选中全部图层（无空项）与显示所有/仅显示选中管线切换校验", TestToolbarLayerComboNoBlankAndShowSelectedOnlyToggle);
             RunCase("12.9-09 搜索分类中文大量命中自动展开分批加载、排除固定英文Tag误命中与空格多词交集校验", TestSearchCategoryChineseAutoExpandAndMultiTokenFilter);
             RunCase("12.10-01 通用结构化搜索引擎（表达式/同义词/拼音首字母与编辑距离容错/性能基准）与内存历史缓冲校验", TestStructuredSearchEngineAndHistoryBuffer);
+            RunCase("12.10-02 属性面板通用搜索历史控件 WPF STA 冒烟、表达式筛选、命中单元格高亮与最近10条历史校验", TestPipeAttributeSearchHighlightAndHistoryUi);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -2140,6 +2141,103 @@ namespace Cad.Plugin
             Logger.Info($"[12.10-01] 2000 条管线容错组合表达式查询耗时={sw.ElapsedMilliseconds}ms，命中={matchedCount} 条，容错提示='{benchQuery.FuzzyHintSummary}'");
             AssertTrue(matchedCount == 1000 && sw.ElapsedMilliseconds < 100,
                 $"2000 条管线组合查询应精准命中 1000 条且耗时 < 100ms，实际命中={matchedCount}, 耗时={sw.ElapsedMilliseconds}ms");
+        }
+
+        private static void TestPipeAttributeSearchHighlightAndHistoryUi()
+        {
+            // 1. 真实 WPF STA 视觉树冒烟：验证 SearchHistoryBox 与命中高亮绑定无资源缺失
+            System.Exception wpfEx = null;
+            var staThread = new Thread(() =>
+            {
+                try
+                {
+                    var ctrl = new ucPipeAttributeWindow();
+                    var snap = CreateThreePipeTestSnapshot();
+                    ctrl.LoadSnapshot(snap);
+                    ctrl.Measure(new System.Windows.Size(430, 620));
+                    ctrl.Arrange(new System.Windows.Rect(0, 0, 430, 620));
+                    ctrl.UpdateLayout();
+
+                    var searchBox = ctrl.FindName("txtSearchBox") as process_pipeline.Forms.Controls.SearchHistoryBox;
+                    AssertTrue(searchBox != null && searchBox.PlaceholderText == "搜索句柄 / 属性...",
+                        "属性面板应复用 SearchHistoryBox 控件并保留原占位文案 '搜索句柄 / 属性...'");
+
+                    // 使用错别字字段表达式检索并选中命中管线，验证右侧仅命中字段带高亮边框
+                    ctrl.ViewModel.SearchKeyword = "管经=600";
+                    ctrl.ViewModel.RecordSearchHistory();
+                    ctrl.UpdateLayout();
+
+                    AssertTrue(ctrl.ViewModel.ActiveSearchFuzzyHint.Contains("管经"),
+                        $"容错查询 '管经=600' 应生成状态栏容错提示，实际='{ctrl.ViewModel.ActiveSearchFuzzyHint}'");
+                    AssertTrue(ctrl.ViewModel.SearchHistoryItems.Count == 1 && ctrl.ViewModel.SearchHistoryItems[0] == "管经=600",
+                        "提交搜索后应写入内存历史记录");
+
+                    var leaf = ctrl.ViewModel.TreeNodes.SelectMany(g => g.Children).FirstOrDefault(c => c.Record != null);
+                    AssertTrue(leaf != null, "表达式 '管经=600' 应命中至少 1 条管线并自动展开");
+                    ctrl.ViewModel.HandleTreeNodeClick(leaf, false, false, userInitiated: true);
+                    ctrl.UpdateLayout();
+
+                    var widthRow = ctrl.ViewModel.CurrentAttributeRows.First(r => r.Tag == "WIDTH");
+                    var lenRow = ctrl.ViewModel.CurrentAttributeRows.First(r => r.Tag == "LEN");
+                    AssertTrue(widthRow.IsSearchMatched &&
+                               widthRow.SearchMatchIndicatorVisibility == System.Windows.Visibility.Visible &&
+                               widthRow.SearchHighlightBorderThickness.Left > 0,
+                        "命中字段 WIDTH 应展示高亮标记与边框");
+                    AssertTrue(!lenRow.IsSearchMatched && lenRow.SearchMatchIndicatorVisibility == System.Windows.Visibility.Collapsed,
+                        "未命中字段 LEN 不应展示搜索高亮");
+
+                    // 清空搜索 -> 高亮立即清除
+                    ctrl.ViewModel.SearchKeyword = string.Empty;
+                    ctrl.ViewModel.HandleTreeNodeClick(
+                        ctrl.ViewModel.TreeNodes[1].EnsureRecordMaterialized(leaf.Record.PipeHandle, 100),
+                        false, false, userInitiated: false);
+                    AssertTrue(ctrl.ViewModel.CurrentAttributeRows.All(r => !r.IsSearchMatched),
+                        "清空搜索关键字后全部字段高亮标记应立即消失");
+                }
+                catch (System.Exception ex)
+                {
+                    wpfEx = ex;
+                }
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.Start();
+            staThread.Join();
+            if (wpfEx != null) throw wpfEx;
+
+            // 2. 真实样图验证表达式筛选（SJLY=3、管径>=600、LX=空、点击命中项自动记历史）
+            string newDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(newDwgPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                workDb.CloseInput(true);
+
+                var session = DocumentSessionManager.GetOrCreateSession(workDb);
+                session.ClearAll();
+                var snap = PipeAttributeAggregator.BuildAggregatedSnapshot(workDb, session, explicitPreviousDwgPath: prevDwgPath);
+
+                var vm = new PipeAttributeWindowViewModel();
+                vm.LoadSnapshot(snap);
+
+                vm.SearchKeyword = "SJLY=3";
+                int byCode = vm.TreeNodes.Sum(g => g.TotalRecordCount);
+                vm.SearchKeyword = "数据来源=新增入库";
+                int byChinese = vm.TreeNodes.Sum(g => g.TotalRecordCount);
+                AssertTrue(byCode > 50 && byCode == byChinese,
+                    $"'SJLY=3' ({byCode}) 与 '数据来源=新增入库' ({byChinese}) 结果应完全一致");
+
+                vm.SearchKeyword = "LX=空";
+                int emptyLxCount = vm.TreeNodes.Sum(g => g.TotalRecordCount);
+                int expectedEmptyLx = snap.Records.Count(r => string.IsNullOrWhiteSpace(r.GetField("LX")?.Value));
+                AssertTrue(emptyLxCount == expectedEmptyLx && emptyLxCount > 0,
+                    $"'LX=空' 应精准筛出 {expectedEmptyLx} 条缺流向管线，实际={emptyLxCount}");
+
+                // 点击命中管线应自动将该查询写入最近 10 条内存历史
+                var hitLeaf = vm.TreeNodes.SelectMany(g => g.Children).First(c => c.Record != null);
+                vm.HandleTreeNodeClick(hitLeaf, false, false, userInitiated: true);
+                AssertTrue(vm.SearchHistoryItems.Contains("LX=空"),
+                    "在搜索结果中点击管线应自动记录当前搜索到内存历史");
+            }
         }
 
         private static string ResolveDataFilePath(string fileName)

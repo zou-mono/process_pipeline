@@ -1,0 +1,182 @@
+<UserControl x:Class="process_pipeline.Forms.Controls.SearchHistoryBox"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Name="Self"
+             SnapsToDevicePixels="True"
+             UseLayoutRounding="True">
+  <UserControl.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.MergedDictionaries>
+        <ResourceDictionary Source="/process_pipeline;component/Themes/App.xaml"/>
+      </ResourceDictionary.MergedDictionaries>
+
+      <Style x:Key="SearchHistoryListBoxItemStyle" TargetType="ListBoxItem">
+        <Setter Property="Padding" Value="6,3"/>
+        <Setter Property="FontSize" Value="11.5"/>
+        <Setter Property="Foreground" Value="{DynamicResource Brush.DataGrid.Text.Foreground}"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="ListBoxItem">
+              <Border x:Name="ItemBorder"
+                      Background="{TemplateBinding Background}"
+                      Padding="{TemplateBinding Padding}"
+                      SnapsToDevicePixels="True">
+                <ContentPresenter VerticalAlignment="Center"/>
+              </Border>
+              <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                  <Setter TargetName="ItemBorder" Property="Background" Value="{DynamicResource Brush.ToolBar.Button.HoverBackground}"/>
+                </Trigger>
+                <Trigger Property="IsSelected" Value="True">
+                  <Setter TargetName="ItemBorder" Property="Background" Value="{DynamicResource Brush.ToolBar.Button.PressedBackground}"/>
+                </Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
+    </ResourceDictionary>
+  </UserControl.Resources>
+
+  <Grid>
+    <Border x:Name="RootBorder"
+            Height="20"
+            Background="{DynamicResource Brush.TextBox.Background}"
+            BorderBrush="{DynamicResource Brush.TextBox.Border}"
+            BorderThickness="1"
+            Padding="4,0,0,0"
+            VerticalAlignment="Center"
+            SnapsToDevicePixels="True">
+      <Grid>
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="Auto"/>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="Auto"/>
+          <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+
+        <ContentControl Grid.Column="0"
+                        Template="{StaticResource IconTemplate.SearchFilter}"
+                        Width="14"
+                        Height="14"
+                        VerticalAlignment="Center"
+                        Margin="0,0,4,0"
+                        Focusable="False"/>
+
+        <Grid Grid.Column="1" VerticalAlignment="Center">
+          <TextBox x:Name="PART_TextBox"
+                   FontSize="11.5"
+                   BorderThickness="0"
+                   Background="Transparent"
+                   Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}"
+                   CaretBrush="{DynamicResource Brush.DataGrid.Text.Foreground}"
+                   VerticalContentAlignment="Center"
+                   Text="{Binding Text, ElementName=Self, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, Delay=150}"
+                   TextChanged="PART_TextBox_TextChanged"
+                   PreviewKeyDown="PART_TextBox_PreviewKeyDown"
+                   LostKeyboardFocus="PART_TextBox_LostKeyboardFocus"/>
+          <TextBlock x:Name="PART_Placeholder"
+                     Text="{Binding PlaceholderText, ElementName=Self}"
+                     FontSize="11"
+                     Foreground="{DynamicResource Brush.Palette.TextInactive}"
+                     VerticalAlignment="Center"
+                     Margin="2,0,0,0"
+                     IsHitTestVisible="False"/>
+        </Grid>
+
+        <Button x:Name="PART_ClearButton"
+                Grid.Column="2"
+                Content="×"
+                Width="16"
+                Height="16"
+                FontSize="11"
+                Padding="0"
+                BorderThickness="0"
+                Background="Transparent"
+                Foreground="{DynamicResource Brush.Palette.TextInactive}"
+                Cursor="Hand"
+                Focusable="False"
+                Visibility="Collapsed"
+                Click="PART_ClearButton_Click"
+                ToolTip="清除搜索关键字"/>
+
+        <ToggleButton x:Name="PART_HistoryToggle"
+                      Grid.Column="3"
+                      Width="16"
+                      Height="18"
+                      Focusable="False"
+                      Cursor="Hand"
+                      ToolTip="最近 10 条搜索记录"
+                      IsChecked="{Binding IsOpen, ElementName=PART_HistoryPopup, Mode=TwoWay}">
+          <ToggleButton.Template>
+            <ControlTemplate TargetType="ToggleButton">
+              <Border x:Name="DropBg"
+                      Background="Transparent"
+                      BorderBrush="{DynamicResource Brush.ComboBox.Border}"
+                      BorderThickness="1,0,0,0"
+                      SnapsToDevicePixels="True">
+                <Path HorizontalAlignment="Center"
+                      VerticalAlignment="Center"
+                      Data="M 0,0 L 3.5,4 L 7,0 Z"
+                      Fill="{DynamicResource Brush.ComboBox.Arrow}"/>
+              </Border>
+              <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                  <Setter TargetName="DropBg" Property="Background" Value="{DynamicResource Brush.ToolBar.Button.HoverBackground}"/>
+                </Trigger>
+                <Trigger Property="IsChecked" Value="True">
+                  <Setter TargetName="DropBg" Property="Background" Value="{DynamicResource Brush.ToolBar.Button.PressedBackground}"/>
+                </Trigger>
+              </ControlTemplate.Triggers>
+            </ControlTemplate>
+          </ToggleButton.Template>
+        </ToggleButton>
+      </Grid>
+    </Border>
+
+    <Popup x:Name="PART_HistoryPopup"
+           Placement="Bottom"
+           PlacementTarget="{Binding ElementName=RootBorder}"
+           StaysOpen="False"
+           AllowsTransparency="True"
+           Focusable="False"
+           Opened="PART_HistoryPopup_Opened">
+      <Border Background="{DynamicResource Brush.ComboBox.PopupBackground}"
+              BorderBrush="{DynamicResource Brush.ComboBox.PopupBorder}"
+              BorderThickness="1"
+              MinWidth="{Binding ActualWidth, ElementName=RootBorder}"
+              MaxWidth="360"
+              MaxHeight="240"
+              Padding="1"
+              SnapsToDevicePixels="True">
+        <Grid>
+          <ListBox x:Name="PART_HistoryList"
+                   ItemsSource="{Binding HistoryItems, ElementName=Self}"
+                   Background="Transparent"
+                   BorderThickness="0"
+                   ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                   ItemContainerStyle="{StaticResource SearchHistoryListBoxItemStyle}"
+                   PreviewMouseLeftButtonUp="PART_HistoryList_PreviewMouseLeftButtonUp">
+            <ListBox.ItemTemplate>
+              <DataTemplate>
+                <TextBlock Text="{Binding}" TextTrimming="CharacterEllipsis"/>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+          <TextBlock x:Name="PART_EmptyHistoryText"
+                     Text="暂无搜索历史"
+                     FontSize="11"
+                     Padding="8,6"
+                     Foreground="{DynamicResource Brush.Palette.TextInactive}"
+                     HorizontalAlignment="Center"
+                     Visibility="Collapsed"/>
+        </Grid>
+      </Border>
+    </Popup>
+  </Grid>
+</UserControl>

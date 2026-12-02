@@ -5,6 +5,7 @@
              xmlns:d="http://schemas.microsoft.com/expression/blend/d/2008"
              xmlns:i="http://schemas.microsoft.com/xaml/behaviors"
              xmlns:core="clr-namespace:process_pipeline.Core"
+             xmlns:controls="clr-namespace:process_pipeline.Forms.Controls"
              mc:Ignorable="d"
              d:DesignHeight="620" d:DesignWidth="430"
              Background="{DynamicResource Brush.Palette.ContainerBackground}"
@@ -497,58 +498,16 @@
                   SelectedItem="{Binding SelectedLayerFilter, Mode=TwoWay}"
                   ToolTip="按图层筛选&#x0a;按管线所在图层快速过滤左侧管线编号树。"/>
 
-        <!-- 关键字搜索框 -->
-        <Border Grid.Column="7"
-                Height="20"
-                Background="{DynamicResource Brush.TextBox.Background}"
-                BorderBrush="{DynamicResource Brush.TextBox.Border}"
-                BorderThickness="1"
-                Padding="4,0,2,0"
-                VerticalAlignment="Center"
-                ToolTip="关键字筛选&#x0a;输入管线句柄、图层名或任意属性值关键字，实时过滤左侧管线树。">
-          <Grid>
-            <Grid.ColumnDefinitions>
-              <ColumnDefinition Width="Auto"/>
-              <ColumnDefinition Width="*"/>
-              <ColumnDefinition Width="Auto"/>
-            </Grid.ColumnDefinitions>
-            <ContentControl Grid.Column="0"
-                            Template="{StaticResource IconTemplate.SearchFilter}"
-                            Width="14" Height="14"
-                            VerticalAlignment="Center"
-                            Margin="0,0,4,0"
-                            Focusable="False"/>
-            <Grid Grid.Column="1" VerticalAlignment="Center">
-              <TextBox x:Name="txtSearch"
-                       FontSize="11.5"
-                       BorderThickness="0"
-                       Background="Transparent"
-                       Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}"
-                       CaretBrush="{DynamicResource Brush.DataGrid.Text.Foreground}"
-                       VerticalContentAlignment="Center"
-                       Text="{Binding SearchKeyword, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
-              <TextBlock Text="搜索句柄 / 属性..."
-                         FontSize="11"
-                         Foreground="{DynamicResource Brush.Palette.TextInactive}"
-                         VerticalAlignment="Center"
-                         Margin="2,0,0,0"
-                         IsHitTestVisible="False"
-                         Visibility="{Binding SearchPlaceholderVisibility}"/>
-            </Grid>
-            <Button Grid.Column="2"
-                    Content="×"
-                    Width="16" Height="16"
-                    FontSize="11"
-                    Padding="0"
-                    BorderThickness="0"
-                    Background="Transparent"
-                    Foreground="{DynamicResource Brush.Palette.TextInactive}"
-                    Cursor="Hand"
-                    Visibility="{Binding ClearSearchVisibility}"
-                    Command="{Binding ClearSearchCommand}"
-                    ToolTip="清除搜索关键字"/>
-          </Grid>
-        </Border>
+        <!-- 关键字与结构化表达式搜索框（复用通用历史下拉搜索控件，保留原占位与提示文案） -->
+        <controls:SearchHistoryBox x:Name="txtSearchBox"
+                                   Grid.Column="7"
+                                   VerticalAlignment="Center"
+                                   Text="{Binding SearchKeyword, Mode=TwoWay}"
+                                   PlaceholderText="搜索句柄 / 属性..."
+                                   HistoryItems="{Binding SearchHistoryItems}"
+                                   CommitCommand="{Binding CommitSearchHistoryCommand}"
+                                   ClearCommand="{Binding ClearSearchCommand}"
+                                   ToolTip="关键字筛选&#x0a;输入管线句柄、图层名或任意属性值关键字，实时过滤左侧管线树。"/>
       </Grid>
     </Border>
 
@@ -727,26 +686,44 @@
               <DataGridTemplateColumn Header="属性名" Width="126" MinWidth="88" IsReadOnly="True">
                 <DataGridTemplateColumn.CellTemplate>
                   <DataTemplate>
-                    <TextBlock Text="{Binding DisplayName}"
-                               Margin="6,0,4,0"
+                    <Grid Margin="6,0,4,0">
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                      </Grid.ColumnDefinitions>
+                      <TextBlock Grid.Column="0"
+                                 Text="{Binding DisplayName}"
+                                 VerticalAlignment="Center"
+                                 TextTrimming="CharacterEllipsis"/>
+                      <Ellipse Grid.Column="1"
+                               Width="6"
+                               Height="6"
+                               Margin="4,0,0,0"
                                VerticalAlignment="Center"
-                               TextTrimming="CharacterEllipsis"/>
+                               Fill="{Binding SearchHighlightBorderBrush}"
+                               Visibility="{Binding SearchMatchIndicatorVisibility}"
+                               ToolTip="当前搜索条件命中该字段"/>
+                    </Grid>
                   </DataTemplate>
                 </DataGridTemplateColumn.CellTemplate>
               </DataGridTemplateColumn>
               <DataGridTemplateColumn Header="属性值" Width="*" MinWidth="80" IsReadOnly="False">
                 <DataGridTemplateColumn.CellTemplate>
                   <DataTemplate>
-                    <Border Background="{Binding CellBackgroundBrush}"
-                            BorderBrush="{Binding AccentBrush}"
-                            BorderThickness="3,0,0,0"
-                            Padding="5,0,4,0"
-                            Height="22">
-                      <TextBlock Text="{Binding DisplayValue}"
-                                 Foreground="{Binding ValueForegroundBrush}"
-                                 FontStyle="{Binding ValueFontStyle}"
-                                 VerticalAlignment="Center"
-                                 TextTrimming="CharacterEllipsis"/>
+                    <Border BorderBrush="{Binding SearchHighlightBorderBrush}"
+                            BorderThickness="{Binding SearchHighlightBorderThickness}"
+                            Height="22"
+                            SnapsToDevicePixels="True">
+                      <Border Background="{Binding CellBackgroundBrush}"
+                              BorderBrush="{Binding AccentBrush}"
+                              BorderThickness="3,0,0,0"
+                              Padding="5,0,4,0">
+                        <TextBlock Text="{Binding DisplayValue}"
+                                   Foreground="{Binding ValueForegroundBrush}"
+                                   FontStyle="{Binding ValueFontStyle}"
+                                   VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis"/>
+                      </Border>
                     </Border>
                   </DataTemplate>
                 </DataGridTemplateColumn.CellTemplate>

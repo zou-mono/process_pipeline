@@ -16,6 +16,7 @@ using process_pipeline.Core;
 using process_pipeline.Core.AttributeEditor;
 using process_pipeline.Core.Config;
 using process_pipeline.Core.Maintenance;
+using process_pipeline.Core.Search;
 using process_pipeline.Models;
 using process_pipeline.Themes;
 using process_pipeline.Utils;
@@ -49,6 +50,28 @@ namespace process_pipeline.Forms
             CadThemes.ApplyCadTheme(this);
             DataContext = _vm;
             _vm.RequestBringNodeIntoView += OnRequestBringNodeIntoView;
+            _vm.RequestScrollAttributeRowIntoView += OnRequestScrollAttributeRowIntoView;
+        }
+
+        private void OnRequestScrollAttributeRowIntoView(PipeAttrFieldRowVm row)
+        {
+            if (row == null || dgAttributes == null)
+                return;
+
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                try
+                {
+                    if (dgAttributes.Items.Contains(row))
+                    {
+                        dgAttributes.ScrollIntoView(row);
+                    }
+                }
+                catch
+                {
+                    // 忽略无界面或视觉树未就绪时的滚动异常
+                }
+            }), System.Windows.Threading.DispatcherPriority.Loaded);
         }
 
         public void LoadFromDatabase(Database db, Database explicitTemplateDb = null, string explicitTemplateDwgPath = null)
@@ -887,6 +910,9 @@ namespace process_pipeline.Forms
         private bool _isShowSelectedOnly;
         private readonly HashSet<string> _selectedFilterHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private string _searchKeyword = string.Empty;
+        private FieldSearchSchema _searchSchema;
+        private FieldSearchQuery _compiledSearchQuery;
+        private readonly SearchHistoryBuffer _searchHistory = new SearchHistoryBuffer(SearchHistoryBuffer.DefaultMaxCount);
         private PipeAttrTreeNodeVm _selectedTreeNode;
         private PipeAttrTreeNodeVm _selectionAnchorNode;
         private readonly List<PipeAttrTreeNodeVm> _selectedPipeNodes = new List<PipeAttrTreeNodeVm>();
@@ -933,6 +959,7 @@ namespace process_pipeline.Forms
         private Visibility _emptyDetailHintVisibility = Visibility.Visible;
 
         public event Action<PipeAttrTreeNodeVm> RequestBringNodeIntoView;
+        public event Action<PipeAttrFieldRowVm> RequestScrollAttributeRowIntoView;
 
         /// <summary>
         /// 当用户在右侧属性表提交字段修改后触发（供里程碑 12.4 策略 A 接入已有 ws 块即时写回）。
@@ -949,11 +976,13 @@ namespace process_pipeline.Forms
         public Action<PipeAttributeRecord, bool> LocateInCadHook { get; set; }
 
         public ObservableCollection<string> LayerFilterOptions { get; } = new ObservableCollection<string> { AllLayersOption };
+        public ObservableCollection<string> SearchHistoryItems => _searchHistory.Items;
         public ObservableCollection<PipeAttrTreeNodeVm> TreeNodes { get; } = new ObservableCollection<PipeAttrTreeNodeVm>();
         public ObservableCollection<PipeAttrFieldRowVm> CurrentAttributeRows { get; } = new ObservableCollection<PipeAttrFieldRowVm>();
 
         public ICommand RefreshCommand { get; }
         public ICommand ClearSearchCommand { get; }
+        public ICommand CommitSearchHistoryCommand { get; }
         public ICommand LocateSelectedPipeCommand { get; }
         public ICommand ToggleAutoZoomCommand { get; }
         public ICommand CadSelectionChangedCommand { get; }
@@ -966,8 +995,12 @@ namespace process_pipeline.Forms
 
         public PipeAttributeWindowViewModel()
         {
+            _searchSchema = BuildPipeAttributeSearchSchema(null);
+            _compiledSearchQuery = FieldSearchQuery.Parse(string.Empty, _searchSchema);
+
             RefreshCommand = new RelayCommand(_ => RefreshCurrentDatabase());
             ClearSearchCommand = new RelayCommand(_ => SearchKeyword = string.Empty);
+            CommitSearchHistoryCommand = new RelayCommand(p => RecordSearchHistory(p as string ?? _searchKeyword));
             LocateSelectedPipeCommand = new RelayCommand(_ => LocateSelectedPipe(forceZoom: true), _ => HasSinglePipeSelection);
             ToggleAutoZoomCommand = new RelayCommand(_ => AutoZoomOnSelect = !AutoZoomOnSelect);
             CadSelectionChangedCommand = new RelayCommand(_ => OnCadImpliedSelectionChanged());
@@ -1255,11 +1288,82 @@ namespace process_pipeline.Forms
                 string next = value ?? string.Empty;
                 if (SetField(ref _searchKeyword, next))
                 {
+                    RecompileSearchQuery();
                     OnPropertyChanged(nameof(SearchPlaceholderVisibility));
                     OnPropertyChanged(nameof(ClearSearchVisibility));
                     RebuildFilteredTree();
                 }
             }
+        }
+
+        public string ActiveSearchFuzzyHint => _compiledSearchQuery?.FuzzyHintSummary ?? string.Empty;
+
+        public void RecordSearchHistory(string query = null)
+        {
+            _searchHistory.Record(query ?? _searchKeyword);
+        }
+
+        private void RecompileSearchQuery()
+        {
+            if (_searchSchema == null)
+            {
+                _searchSchema = BuildPipeAttributeSearchSchema(_snapshot?.FieldSchemas);
+            }
+            _compiledSearchQuery = FieldSearchQuery.Parse(_searchKeyword, _searchSchema);
+            OnPropertyChanged(nameof(ActiveSearchFuzzyHint));
+        }
+
+        private static FieldSearchSchema BuildPipeAttributeSearchSchema(IReadOnlyList<PipeAttributeFieldSchema> fieldSchemas)
+        {
+            var defs = new List<FieldSearchFieldDefinition>
+            {
+                new FieldSearchFieldDefinition("__HANDLE__", "句柄", new[] { "HANDLE", "编号", "ID", "管线句柄" }, includeInFreeText: true, isHighlightable: false),
+                new FieldSearchFieldDefinition("__LAYER__", "图层", new[] { "LAYER", "图层名" }, includeInFreeText: true, isHighlightable: false),
+                new FieldSearchFieldDefinition("__BLOCK__", "块句柄", new[] { "BLOCK", "属性块句柄" }, includeInFreeText: true, isHighlightable: false),
+                new FieldSearchFieldDefinition("__GROUP__", "状态", new[] { "GROUP", "分组", "状态分类" }, includeInFreeText: false, isHighlightable: false),
+                new FieldSearchFieldDefinition("__SUMMARY__", "状态摘要", new[] { "SUMMARY", "缺项", "冲突" }, includeInFreeText: true, isHighlightable: false)
+            };
+
+            var extraAliasesByTag = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["WIDTH"] = new[] { "口径", "DN", "管径" },
+                ["HEITH"] = new[] { "断面高度", "高" },
+                ["YWIDTH"] = new[] { "原管径", "原口径" },
+                ["YHEITH"] = new[] { "原断面高度" },
+                ["LEN"] = new[] { "管长", "长度" },
+                ["TYPE"] = new[] { "管材", "管线类型" },
+                ["LX"] = new[] { "方向", "水流方向" },
+                ["PD"] = new[] { "管坡" },
+                ["GHZT"] = new[] { "规划", "建设状态" },
+                ["SJLY"] = new[] { "来源" },
+                ["BZRQ"] = new[] { "日期" },
+                ["BZH"] = new[] { "说明" }
+            };
+
+            var effectiveSchemas = fieldSchemas != null && fieldSchemas.Count > 0
+                ? fieldSchemas
+                : PipeAttributeSchemaReader.CreateDefaultSchemas();
+
+            foreach (var fs in effectiveSchemas)
+            {
+                if (fs == null || string.IsNullOrWhiteSpace(fs.Tag))
+                    continue;
+
+                string tag = fs.Tag.Trim();
+                string rawDisplay = PipeAttributeSchemaReader.GetChineseDisplayName(tag);
+                extraAliasesByTag.TryGetValue(tag, out string[] extras);
+                var catMap = PipeAttributeSchemaReader.GetCategoryDictionary(tag);
+
+                defs.Add(new FieldSearchFieldDefinition(
+                    key: tag,
+                    displayName: rawDisplay,
+                    extraAliases: extras,
+                    includeInFreeText: true,
+                    isHighlightable: true,
+                    categoryCodeToLabel: catMap));
+            }
+
+            return new FieldSearchSchema(defs);
         }
 
         public Visibility SearchPlaceholderVisibility =>
@@ -1358,6 +1462,8 @@ namespace process_pipeline.Forms
         public void LoadSnapshot(PipeAttributeSnapshot snapshot, bool preserveSelectedHandle = false)
         {
             _snapshot = snapshot ?? new PipeAttributeSnapshot();
+            _searchSchema = BuildPipeAttributeSearchSchema(_snapshot.FieldSchemas);
+            RecompileSearchQuery();
 
             string prevLayer = string.IsNullOrWhiteSpace(_selectedLayerFilter) ? AllLayersOption : _selectedLayerFilter;
             var desiredLayers = new List<string> { AllLayersOption };
@@ -1540,6 +1646,11 @@ namespace process_pipeline.Forms
                 if (!node.IsPipeLeaf)
                     return;
 
+                if (userInitiated && !string.IsNullOrWhiteSpace(_searchKeyword))
+                {
+                    RecordSearchHistory(_searchKeyword);
+                }
+
                 if (ctrlPressed)
                 {
                     foreach (var g in TreeNodes)
@@ -1684,12 +1795,24 @@ namespace process_pipeline.Forms
                     return;
                 }
 
+                var matchedFieldKeys = ComputeMatchedFieldKeys(new[] { rec });
+                PipeAttrFieldRowVm firstMatchedRow = null;
                 foreach (var field in rec.Fields.OrderBy(f => f.OrderIndex))
                 {
-                    CurrentAttributeRows.Add(PipeAttrFieldRowVm.ForSingle(field, ApplyFieldEdit));
+                    bool isSearchMatched = matchedFieldKeys.Contains(field.Tag);
+                    var rowVm = PipeAttrFieldRowVm.ForSingle(field, ApplyFieldEdit, isSearchMatched);
+                    CurrentAttributeRows.Add(rowVm);
+                    if (isSearchMatched && firstMatchedRow == null)
+                    {
+                        firstMatchedRow = rowVm;
+                    }
                 }
                 EmptyDetailHintVisibility = Visibility.Collapsed;
                 UpdateStatusSummaryText();
+                if (firstMatchedRow != null)
+                {
+                    RequestScrollAttributeRowIntoView?.Invoke(firstMatchedRow);
+                }
                 return;
             }
 
@@ -1699,6 +1822,8 @@ namespace process_pipeline.Forms
                 .Select(n => n.Record)
                 .ToList();
 
+            var multiMatchedKeys = ComputeMatchedFieldKeys(selectedRecords);
+            PipeAttrFieldRowVm firstMultiMatchedRow = null;
             var schemas = _snapshot?.FieldSchemas ?? PipeAttributeSchemaReader.CreateDefaultSchemas();
             foreach (var schema in schemas.OrderBy(s => s.OrderIndex))
             {
@@ -1709,10 +1834,20 @@ namespace process_pipeline.Forms
                 if (entries.Count == 0)
                     continue;
 
-                CurrentAttributeRows.Add(PipeAttrFieldRowVm.ForMulti(schema, entries, ApplyFieldEdit));
+                bool isSearchMatched = multiMatchedKeys.Contains(schema.Tag);
+                var rowVm = PipeAttrFieldRowVm.ForMulti(schema, entries, ApplyFieldEdit, isSearchMatched);
+                CurrentAttributeRows.Add(rowVm);
+                if (isSearchMatched && firstMultiMatchedRow == null)
+                {
+                    firstMultiMatchedRow = rowVm;
+                }
             }
 
             EmptyDetailHintVisibility = CurrentAttributeRows.Count > 0 ? Visibility.Collapsed : Visibility.Visible;
+            if (firstMultiMatchedRow != null)
+            {
+                RequestScrollAttributeRowIntoView?.Invoke(firstMultiMatchedRow);
+            }
             UpdateStatusSummaryText();
         }
 
@@ -2647,12 +2782,16 @@ namespace process_pipeline.Forms
 
             int total = allRecords.Count;
             int shown = filtered.Count;
+            string fuzzySuffix = _compiledSearchQuery != null && !string.IsNullOrEmpty(_compiledSearchQuery.FuzzyHintSummary)
+                ? $" | {_compiledSearchQuery.FuzzyHintSummary}"
+                : string.Empty;
+
             if (_isShowSelectedOnly)
             {
                 PipeListHeaderText = $"已选管线 ({shown}/{total})";
-                StatusSummaryText = shown == 0
+                StatusSummaryText = (shown == 0
                     ? (total == 0 ? "当前图纸未检测到目标管线" : "仅显示选中管线：当前未选中匹配管线")
-                    : $"已选{shown}条：待核查{pendingCheckNode.TotalRecordCount} · 待更新{pendingUpdateNode.TotalRecordCount} · 已更新{updatedNode.TotalRecordCount}";
+                    : $"已选{shown}条：待核查{pendingCheckNode.TotalRecordCount} · 待更新{pendingUpdateNode.TotalRecordCount} · 已更新{updatedNode.TotalRecordCount}") + fuzzySuffix;
             }
             else
             {
@@ -2660,9 +2799,9 @@ namespace process_pipeline.Forms
                     ? $"管线列表 ({total})"
                     : $"管线列表 ({shown}/{total})";
 
-                StatusSummaryText = shown == 0
+                StatusSummaryText = (shown == 0
                     ? (total == 0 ? "当前图纸未检测到目标管线" : $"筛选结果 0 / 共 {total} 条")
-                    : $"共{shown}条：待核查{pendingCheckNode.TotalRecordCount} · 待更新{pendingUpdateNode.TotalRecordCount} · 已更新{updatedNode.TotalRecordCount}";
+                    : $"共{shown}条：待核查{pendingCheckNode.TotalRecordCount} · 待更新{pendingUpdateNode.TotalRecordCount} · 已更新{updatedNode.TotalRecordCount}") + fuzzySuffix;
             }
 
             // 恢复此前已展开的分组及其已加载批次数（非空分组才展开）
@@ -2794,6 +2933,23 @@ namespace process_pipeline.Forms
             }
         }
 
+        private HashSet<string> ComputeMatchedFieldKeys(IReadOnlyList<PipeAttributeRecord> records)
+        {
+            var matched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (_compiledSearchQuery == null || !_compiledSearchQuery.HasActiveClauses || records == null || records.Count == 0)
+                return matched;
+
+            for (int i = 0; i < records.Count; i++)
+            {
+                var rec = records[i];
+                if (rec != null)
+                {
+                    _compiledSearchQuery.IsMatch(rec, matched);
+                }
+            }
+            return matched;
+        }
+
         private bool MatchesFilter(PipeAttributeRecord rec)
         {
             if (rec == null)
@@ -2812,59 +2968,12 @@ namespace process_pipeline.Forms
                     return false;
             }
 
-            if (!string.IsNullOrWhiteSpace(_searchKeyword))
+            if (_compiledSearchQuery != null && _compiledSearchQuery.HasActiveClauses)
             {
-                string[] tokens = _searchKeyword.Split(new[] { ' ', '\t', '　' }, StringSplitOptions.RemoveEmptyEntries);
-                foreach (string kw in tokens)
-                {
-                    if (!MatchesSingleSearchToken(rec, kw))
-                        return false;
-                }
+                return _compiledSearchQuery.IsMatch(rec);
             }
 
             return true;
-        }
-
-        private static bool MatchesSingleSearchToken(PipeAttributeRecord rec, string kw)
-        {
-            if (rec == null || string.IsNullOrEmpty(kw))
-                return true;
-
-            if ((rec.PipeHandle != null && rec.PipeHandle.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0) ||
-                (rec.LayerName != null && rec.LayerName.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0) ||
-                (rec.BlockHandle != null && rec.BlockHandle.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0) ||
-                (rec.SummarySuffix != null && rec.SummarySuffix.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0))
-            {
-                return true;
-            }
-
-            if (rec.Fields == null)
-                return false;
-
-            // 仅匹配属性真实值与分类显示中文（不匹配固定英文属性代号 Tag，避免输入单字母/列名时全量误命中）
-            return rec.Fields.Any(f =>
-            {
-                if (f == null)
-                    return false;
-
-                if (!string.IsNullOrEmpty(f.Value) &&
-                    f.Value.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    return true;
-                }
-
-                if (PipeAttributeSchemaReader.IsCategoryField(f.Tag))
-                {
-                    string uiText = PipeAttributeSchemaReader.FormatForUiDisplay(f.Tag, f.Value);
-                    if (!string.IsNullOrEmpty(uiText) &&
-                        uiText.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        return true;
-                    }
-                }
-
-                return false;
-            });
         }
 
         public event PropertyChangedEventHandler PropertyChanged;
@@ -3245,7 +3354,26 @@ namespace process_pipeline.Forms
         public string SourceHandle { get; private set; }
         public string PreviousValue { get; private set; }
         public bool CanResetToAuto { get; private set; }
+        public bool IsSearchMatched { get; private set; }
         public IReadOnlyList<string> EnumSuggestions { get; private set; }
+
+        private static readonly Brush DarkSearchHighlightBrush = CreateFrozenBrush(Color.FromRgb(0x38, 0xBD, 0xF8));
+        private static readonly Brush LightSearchHighlightBrush = CreateFrozenBrush(Color.FromRgb(0x00, 0x78, 0xD7));
+
+        private static Brush CreateFrozenBrush(Color c)
+        {
+            var b = new SolidColorBrush(c);
+            b.Freeze();
+            return b;
+        }
+
+        public Visibility SearchMatchIndicatorVisibility => IsSearchMatched ? Visibility.Visible : Visibility.Collapsed;
+        public Thickness SearchHighlightBorderThickness => IsSearchMatched ? new Thickness(1.5) : new Thickness(0);
+        public Brush SearchHighlightBorderBrush => IsSearchMatched
+            ? (!string.Equals(CadThemes.CadThemeName(), "Light", StringComparison.OrdinalIgnoreCase)
+                ? DarkSearchHighlightBrush
+                : LightSearchHighlightBrush)
+            : Brushes.Transparent;
 
         public bool HasEnumSuggestions => EnumSuggestions != null && EnumSuggestions.Count > 0;
         public Visibility ComboEditorVisibility => HasEnumSuggestions ? Visibility.Visible : Visibility.Collapsed;
@@ -3347,7 +3475,10 @@ namespace process_pipeline.Forms
             }
         }
 
-        public static PipeAttrFieldRowVm ForSingle(PipeAttributeFieldEntry entry, Action<string, string> commitCallback)
+        public static PipeAttrFieldRowVm ForSingle(
+            PipeAttributeFieldEntry entry,
+            Action<string, string> commitCallback,
+            bool isSearchMatched = false)
         {
             if (entry == null) throw new ArgumentNullException(nameof(entry));
             string raw = PipeAttributeSchemaReader.NormalizeToStoredCode(entry.Tag, entry.Value);
@@ -3365,6 +3496,7 @@ namespace process_pipeline.Forms
                 SourceHandle = entry.SourceHandle ?? string.Empty,
                 PreviousValue = entry.PreviousValue ?? string.Empty,
                 CanResetToAuto = entry.IsManuallyEdited,
+                IsSearchMatched = isSearchMatched,
                 EnumSuggestions = PipeAttributeSchemaReader.GetFieldSuggestions(entry.Tag)
             };
         }
@@ -3372,7 +3504,8 @@ namespace process_pipeline.Forms
         public static PipeAttrFieldRowVm ForMulti(
             PipeAttributeFieldSchema schema,
             IReadOnlyList<PipeAttributeFieldEntry> entries,
-            Action<string, string> commitCallback)
+            Action<string, string> commitCallback,
+            bool isSearchMatched = false)
         {
             var distinctVals = entries
                 .Select(e => PipeAttributeSchemaReader.NormalizeToStoredCode(schema.Tag, e.Value))
@@ -3408,6 +3541,7 @@ namespace process_pipeline.Forms
                 SourceHandle = string.Empty,
                 PreviousValue = string.Empty,
                 CanResetToAuto = entries.Any(e => e.IsManuallyEdited),
+                IsSearchMatched = isSearchMatched,
                 EnumSuggestions = PipeAttributeSchemaReader.GetFieldSuggestions(schema.Tag)
             };
         }

@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using Autodesk.AutoCAD.DatabaseServices;
 using process_pipeline.Core.Config;
+using process_pipeline.Core.Search;
 using process_pipeline.Geometry;
 
 namespace process_pipeline.Core.AttributeEditor
@@ -97,7 +98,7 @@ namespace process_pipeline.Core.AttributeEditor
     /// <summary>
     /// 单条新版管线的全量属性台账记录。
     /// </summary>
-    public sealed class PipeAttributeRecord
+    public sealed class PipeAttributeRecord : ISearchableRecord
     {
         public ObjectId PipeId { get; set; } = ObjectId.Null;
         public string PipeHandle { get; set; } = string.Empty;
@@ -120,8 +121,56 @@ namespace process_pipeline.Core.AttributeEditor
             if (string.IsNullOrWhiteSpace(tag) || Fields == null)
                 return null;
 
-            return Fields.FirstOrDefault(f =>
-                f != null && string.Equals(f.Tag, tag.Trim(), StringComparison.OrdinalIgnoreCase));
+            string trimmed = tag.Trim();
+            for (int i = 0; i < Fields.Count; i++)
+            {
+                var f = Fields[i];
+                if (f != null && string.Equals(f.Tag, trimmed, StringComparison.OrdinalIgnoreCase))
+                    return f;
+            }
+            return null;
+        }
+
+        public string GetSearchRawValue(string fieldKey)
+        {
+            if (string.IsNullOrEmpty(fieldKey))
+                return string.Empty;
+
+            if (string.Equals(fieldKey, "__HANDLE__", StringComparison.Ordinal))
+                return PipeHandle ?? string.Empty;
+            if (string.Equals(fieldKey, "__LAYER__", StringComparison.Ordinal))
+                return LayerName ?? string.Empty;
+            if (string.Equals(fieldKey, "__BLOCK__", StringComparison.Ordinal))
+                return BlockHandle ?? string.Empty;
+            if (string.Equals(fieldKey, "__GROUP__", StringComparison.Ordinal))
+            {
+                switch (GroupState)
+                {
+                    case PipeAttributeGroupState.PendingCheck: return "待核查";
+                    case PipeAttributeGroupState.PendingUpdate: return "待更新";
+                    default: return "已更新";
+                }
+            }
+            if (string.Equals(fieldKey, "__SUMMARY__", StringComparison.Ordinal))
+                return SummarySuffix ?? string.Empty;
+
+            var entry = GetField(fieldKey);
+            return entry?.Value ?? string.Empty;
+        }
+
+        public string GetSearchDisplayValue(string fieldKey)
+        {
+            if (string.IsNullOrEmpty(fieldKey) || fieldKey.StartsWith("__", StringComparison.Ordinal))
+                return null;
+
+            if (!PipeAttributeSchemaReader.IsCategoryField(fieldKey))
+                return null;
+
+            var entry = GetField(fieldKey);
+            if (entry == null || string.IsNullOrEmpty(entry.Value))
+                return null;
+
+            return PipeAttributeSchemaReader.FormatForUiDisplay(fieldKey, entry.Value);
         }
     }
 
@@ -322,6 +371,36 @@ namespace process_pipeline.Core.AttributeEditor
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// 获取字段纯中文显示名称（不含尾部英文代号括号，优先读取 Config.json）。
+        /// </summary>
+        public static string GetChineseDisplayName(string tag)
+        {
+            string normalized = (tag ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(normalized))
+                return string.Empty;
+
+            var configuredNames = ConfigManager.Current?.Maintenance?.AttributeFieldDisplayNames;
+            if (configuredNames != null)
+            {
+                foreach (var kv in configuredNames)
+                {
+                    if (string.Equals(kv.Key?.Trim(), normalized, StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(kv.Value))
+                    {
+                        return kv.Value.Trim();
+                    }
+                }
+            }
+
+            if (DefaultChineseDisplayNames.TryGetValue(normalized, out string known) && !string.IsNullOrWhiteSpace(known))
+            {
+                return known;
+            }
+
+            return normalized;
         }
 
         public static string FormatDisplayLabel(string tag, string prompt = null)
