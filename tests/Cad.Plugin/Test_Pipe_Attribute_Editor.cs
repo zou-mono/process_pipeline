@@ -299,7 +299,11 @@ namespace Cad.Plugin
                     };
 
                     vm.LoadSnapshot(snapshot);
-                    AssertTrue(locatedCalls.Count == 0, "初始加载自动选中首行时不应主动跳转用户 CAD 视口");
+                    // 真实触发 WPF TreeView 布局与容器生成，验证异步 SelectedItemChanged 绝不会在打开 PIPEATTR 时误跳转 CAD 视图
+                    control.Measure(new System.Windows.Size(430, 620));
+                    control.Arrange(new System.Windows.Rect(0, 0, 430, 620));
+                    control.UpdateLayout();
+                    AssertTrue(locatedCalls.Count == 0, "初始加载及 WPF 容器生成后不应主动跳转用户 CAD 视口");
                     AssertTrue(vm.AutoZoomOnSelect, "点击编号自动定位开关应默认开启");
 
                     // 模拟用户点击节点 106 -> 应触发 zoom = true

@@ -407,6 +407,7 @@
                     SelectedItemChanged="TreeView_SelectedItemChanged"
                     PreviewMouseLeftButtonDown="TreeView_PreviewMouseLeftButtonDown"
                     PreviewMouseRightButtonDown="TreeView_PreviewMouseRightButtonDown"
+                    PreviewKeyDown="TreeView_PreviewKeyDown"
                     MouseDoubleClick="TreeView_MouseDoubleClick"
                     Style="{StaticResource AttrTreeViewStyle}">
             <TreeView.ContextMenu>

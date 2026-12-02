@@ -31,6 +31,7 @@ namespace process_pipeline.Forms
     public partial class ucPipeAttributeWindow : UserControl
     {
         private readonly PipeAttributeWindowViewModel _vm = new PipeAttributeWindowViewModel();
+        private bool _isUserKeyboardNavigatingTree;
 
         public PipeAttributeWindowViewModel ViewModel => _vm;
 
@@ -57,7 +58,22 @@ namespace process_pipeline.Forms
             if (_vm.IsHandlingMultiSelectClick)
                 return;
 
-            _vm.OnTreeSelectionChanged(e.NewValue as PipeAttrTreeNodeVm, userInitiated: true);
+            // 仅键盘方向键导航触发 SelectedItemChanged 时视为用户主动操作；
+            // 初次打开 PIPEATTR、刷新、筛选或程序化同步产生的异步 SelectedItemChanged 绝不自动跳转 CAD 视图
+            _vm.OnTreeSelectionChanged(e.NewValue as PipeAttrTreeNodeVm, userInitiated: _isUserKeyboardNavigatingTree);
+        }
+
+        private void TreeView_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Up || e.Key == Key.Down || e.Key == Key.Left || e.Key == Key.Right ||
+                e.Key == Key.Home || e.Key == Key.End || e.Key == Key.PageUp || e.Key == Key.PageDown)
+            {
+                _isUserKeyboardNavigatingTree = true;
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _isUserKeyboardNavigatingTree = false;
+                }), System.Windows.Threading.DispatcherPriority.Input);
+            }
         }
 
         private void TreeView_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -75,12 +91,9 @@ namespace process_pipeline.Forms
             {
                 bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control;
                 bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
-                if (ctrl || shift || _vm.SelectedPipeNodes.Count > 1)
-                {
-                    item.Focus();
-                    _vm.HandleTreeNodeClick(node, ctrl, shift, userInitiated: true);
-                    e.Handled = true;
-                }
+                item.Focus();
+                _vm.HandleTreeNodeClick(node, ctrl, shift, userInitiated: true);
+                e.Handled = true;
             }
         }
 
