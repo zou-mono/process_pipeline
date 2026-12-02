@@ -176,7 +176,7 @@ namespace process_pipeline.Core.AttributeEditor
                 string inheritedVal = null;
                 if (inheritedMap != null && inheritedMap.TryGetValue(tag, out string rawInherited))
                 {
-                    inheritedVal = rawInherited?.Trim() ?? string.Empty;
+                    inheritedVal = PipeAttributeSchemaReader.NormalizeToStoredCode(tag, rawInherited);
                 }
 
                 // 推导“新版数据自动匹配 / 业务规则推荐值”
@@ -190,6 +190,10 @@ namespace process_pipeline.Core.AttributeEditor
                     out string newAutoVal,
                     out string newSourceHandle,
                     out string newSourceDesc);
+                if (hasNewAuto)
+                {
+                    newAutoVal = PipeAttributeSchemaReader.NormalizeToStoredCode(tag, newAutoVal);
+                }
 
                 string autoValue;
                 PipeAttributeFieldState autoState;
@@ -254,9 +258,11 @@ namespace process_pipeline.Core.AttributeEditor
                 {
                     autoValue = !string.IsNullOrEmpty(inheritedVal)
                         ? inheritedVal
-                        : (string.Equals(tag, "SHAPE_TYPE", StringComparison.OrdinalIgnoreCase) ? "LINE" : "0");
+                        : (string.Equals(tag, "SHAPE_TYPE", StringComparison.OrdinalIgnoreCase)
+                            ? "LINE"
+                            : (string.Equals(tag, "TYPE", StringComparison.OrdinalIgnoreCase) ? "1" : "0"));
                     autoState = PipeAttributeFieldState.DefaultPending;
-                    autoSummary = $"未匹配到新版或上版有效值，已填默认占位值（{autoValue}）待补全";
+                    autoSummary = $"未匹配到新版或上版有效值，已填默认占位值（{PipeAttributeSchemaReader.FormatForUiDisplay(tag, autoValue)}）待补全";
                 }
 
                 // 保存自动推荐快照，支持后续一键“恢复该字段为自动匹配值”
@@ -267,7 +273,7 @@ namespace process_pipeline.Core.AttributeEditor
                 // 应用最终展示值（优先级：会话手工编辑 > 图纸已有块且无新更新 > 自动推荐值）
                 if (manualOverrides != null && manualOverrides.TryGetValue(tag, out string manualVal))
                 {
-                    field.Value = manualVal ?? string.Empty;
+                    field.Value = PipeAttributeSchemaReader.NormalizeToStoredCode(tag, manualVal);
                     field.IsManuallyEdited = true;
                     field.SourceHandle = autoSourceHandle;
                     if (isRequired && IsMissingRequiredValue(tag, field.Value))
@@ -278,7 +284,9 @@ namespace process_pipeline.Core.AttributeEditor
                     else
                     {
                         field.State = PipeAttributeFieldState.AutoMatched;
-                        field.SourceSummary = $"人工编辑值：\"{field.Value}\"（原自动值：{(string.IsNullOrEmpty(autoValue) ? "空" : autoValue)}）";
+                        string dispCur = PipeAttributeSchemaReader.FormatForUiDisplay(tag, field.Value);
+                        string dispAuto = string.IsNullOrEmpty(autoValue) ? "空" : PipeAttributeSchemaReader.FormatForUiDisplay(tag, autoValue);
+                        field.SourceSummary = $"人工编辑值：\"{dispCur}\"（原自动值：{dispAuto}）";
                     }
                     manualCount++;
                 }
@@ -298,7 +306,7 @@ namespace process_pipeline.Core.AttributeEditor
 
                 if (existingBlockVals != null &&
                     existingBlockVals.TryGetValue(tag, out string blkVal) &&
-                    !string.Equals(blkVal?.Trim() ?? string.Empty, field.Value?.Trim() ?? string.Empty, StringComparison.Ordinal))
+                    !ValuesEquivalent(tag, blkVal, field.Value))
                 {
                     diffFromBlockCount++;
                 }
@@ -415,27 +423,16 @@ namespace process_pipeline.Core.AttributeEditor
                     return false;
 
                 case "LX":
-                    if (planInfo?.IsFlowDirectionConsistent.HasValue == true)
+                    if (planInfo != null && planInfo.HasHomologousPreviousMatch && !string.IsNullOrWhiteSpace(inheritedVal))
                     {
-                        value = planInfo.IsFlowDirectionConsistent.Value ? "0" : "1";
-                        sourceHandle = planInfo.MatchedArrowHandle ?? string.Empty;
-                        sourceDesc = string.IsNullOrWhiteSpace(planInfo.MatchedArrowHandle)
-                            ? "来源：CHKFLOW 流向箭头核查"
-                            : $"来源：流向箭头 [{planInfo.MatchedArrowHandle}]";
-                        return true;
-                    }
-                    if (planInfo != null && planInfo.HasHomologousPreviousMatch)
-                    {
-                        value = !string.IsNullOrWhiteSpace(inheritedVal)
-                            ? inheritedVal
-                            : (planInfo.IsSameDirectionAsHomologousPrevious ? "0" : "1");
+                        value = PipeAttributeSchemaReader.NormalizeToStoredCode("LX", inheritedVal);
                         sourceHandle = planInfo.HomologousPreviousBlockHandle ?? string.Empty;
                         sourceDesc = "来源：上版同源流向继承";
                         return true;
                     }
-                    // 新版独立绘制且无反向冲突时，按管线绘制方向（顺向=0）自动填充基础流向
-                    value = "0";
-                    sourceDesc = "来源：按管线起终点绘制方向默认顺向";
+                    // CHKFLOW 自动判定四方位流向将在下一阶段任务接入；当前暂填默认分类编号 1（自西向东）
+                    value = "1";
+                    sourceDesc = "来源：默认流向编号（待后续接入 CHKFLOW 自动匹配）";
                     return true;
 
                 case "GHZT":
@@ -567,8 +564,8 @@ namespace process_pipeline.Core.AttributeEditor
 
         private static bool ValuesEquivalent(string tag, string a, string b)
         {
-            string sa = (a ?? string.Empty).Trim();
-            string sb = (b ?? string.Empty).Trim();
+            string sa = PipeAttributeSchemaReader.NormalizeToStoredCode(tag, a);
+            string sb = PipeAttributeSchemaReader.NormalizeToStoredCode(tag, b);
             if (string.Equals(sa, sb, StringComparison.OrdinalIgnoreCase))
                 return true;
 

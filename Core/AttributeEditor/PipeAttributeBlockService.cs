@@ -621,7 +621,9 @@ namespace process_pipeline.Core.AttributeEditor
                 {
                     if (field == null || string.IsNullOrWhiteSpace(field.Tag))
                         continue;
-                    dict[field.Tag.Trim()] = field.Value ?? string.Empty;
+                    string tag = field.Tag.Trim();
+                    // 内部存编号，写入 CAD 图面 ws 属性块时转换为对应中文显示文本（如 SJLY "3" → "新增入库"）
+                    dict[tag] = PipeAttributeSchemaReader.FormatForCadBlock(tag, field.Value);
                 }
             }
             return dict;
@@ -1055,7 +1057,7 @@ namespace process_pipeline.Core.AttributeEditor
                         {
                             var f = matched.GetField(kv.Key);
                             if (f != null)
-                                f.Value = kv.Value;
+                                f.Value = PipeAttributeSchemaReader.NormalizeToStoredCode(kv.Key, kv.Value);
                         }
                     }
                 }

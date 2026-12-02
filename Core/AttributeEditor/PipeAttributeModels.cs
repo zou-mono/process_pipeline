@@ -147,31 +147,13 @@ namespace process_pipeline.Core.AttributeEditor
             new Dictionary<string, List<PipeAttributeFieldSchema>>(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
-        /// 19 项标准 ws 字段的中文对照名称表（保留英文 Tag 便于工程核对）。
+        /// 19 项标准 ws 字段的内置默认中文对照名称表（优先读取 Config.json 中 Maintenance.AttributeFieldDisplayNames）。
         /// </summary>
-        private static readonly Dictionary<string, string> ChineseDisplayNames =
-            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["QSBG"] = "起始标高 (QSBG)",
-                ["MDBG"] = "末端标高 (MDBG)",
-                ["QSMS"] = "起始埋深 (QSMS)",
-                ["MDMS"] = "末端埋深 (MDMS)",
-                ["PD"] = "坡度 (PD)",
-                ["LEN"] = "管长 (LEN)",
-                ["TYPE"] = "管材 (TYPE)",
-                ["GHZT"] = "规划状态 (GHZT)",
-                ["WIDTH"] = "管径 (WIDTH)",
-                ["HEITH"] = "断面高度 (HEITH)",
-                ["YWIDTH"] = "原管径 (YWIDTH)",
-                ["YHEITH"] = "原断面高度 (YHEITH)",
-                ["LX"] = "流向 (LX)",
-                ["SJLY"] = "数据来源 (SJLY)",
-                ["BZRQ"] = "编制日期 (BZRQ)",
-                ["BZH"] = "备注 (BZH)",
-                ["QSDM"] = "起始地面高 (QSDM)",
-                ["MDDM"] = "末端地面高 (MDDM)",
-                ["SHAPE_TYPE"] = "图形类型 (SHAPE_TYPE)"
-            };
+        private static readonly Dictionary<string, string> DefaultChineseDisplayNames =
+            MaintenanceRuleSettings.CreateDefaultAttributeFieldDisplayNames();
+
+        private static readonly Dictionary<string, Dictionary<string, string>> DefaultCategoryDictionaries =
+            MaintenanceRuleSettings.CreateDefaultAttributeFieldCategories();
 
         /// <summary>
         /// 当图纸与上版模板均未加载 ws 块定义时的 19 字段默认顺序（严格对齐 Data/上版数据.dwg ws 块定义原序）。
@@ -192,26 +174,153 @@ namespace process_pipeline.Core.AttributeEditor
                 "WIDTH", "LEN", "GHZT", "SJLY", "LX"
             };
 
+        private static readonly string[] ShapeTypeSuggestions = { "LINE" };
+
         /// <summary>
-        /// 规范枚举型字段的下拉候选值列表（支持下拉选择同时允许用户自由录入）。
+        /// 获取指定字段（如 TYPE / GHZT / LX / SJLY）的分类字典（内部编号 → 中文名）；非分类字段返回 null。
         /// </summary>
-        private static readonly Dictionary<string, IReadOnlyList<string>> FieldEnumSuggestions =
-            new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase)
+        public static IReadOnlyDictionary<string, string> GetCategoryDictionary(string tag)
+        {
+            if (string.IsNullOrWhiteSpace(tag))
+                return null;
+
+            string key = tag.Trim();
+            var configured = ConfigManager.Current?.Maintenance?.AttributeFieldCategories;
+            if (configured != null)
             {
-                ["GHZT"] = new[] { "规划新建", "规划改建", "待补测现状管" },
-                ["SJLY"] = new[] { "1", "2", "3" },
-                ["LX"] = new[] { "0", "1" },
-                ["TYPE"] = new[] { "HDPE", "钢筋混凝土", "混凝土", "球墨铸铁", "PE", "UPVC", "钢管" },
-                ["SHAPE_TYPE"] = new[] { "LINE" }
-            };
+                foreach (var kv in configured)
+                {
+                    if (string.Equals(kv.Key?.Trim(), key, StringComparison.OrdinalIgnoreCase) &&
+                        kv.Value != null && kv.Value.Count > 0)
+                    {
+                        return kv.Value;
+                    }
+                }
+            }
+
+            return DefaultCategoryDictionaries.TryGetValue(key, out var defMap) ? defMap : null;
+        }
+
+        public static bool IsCategoryField(string tag)
+        {
+            return GetCategoryDictionary(tag) != null;
+        }
+
+        /// <summary>
+        /// 将外部输入（编号 "3"、中文名 "新增入库" 或下拉展示文本 "3 - 新增入库"）统一归一化为内部存储编号（"3"）。
+        /// 若为非分类字段或历史自由文本（如上版专项规划名称），原样保留。
+        /// </summary>
+        public static string NormalizeToStoredCode(string tag, string rawValue)
+        {
+            string trimmed = (rawValue ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(trimmed))
+                return string.Empty;
+
+            var map = GetCategoryDictionary(tag);
+            if (map == null || map.Count == 0)
+                return trimmed;
+
+            // 1. 直接命中编号
+            foreach (var kv in map)
+            {
+                if (string.Equals(kv.Key?.Trim(), trimmed, StringComparison.OrdinalIgnoreCase))
+                    return kv.Key.Trim();
+            }
+
+            // 2. 命中下拉格式 "编号 - 中文名"
+            int sepIdx = trimmed.IndexOf(" - ", StringComparison.Ordinal);
+            if (sepIdx > 0)
+            {
+                string codePart = trimmed.Substring(0, sepIdx).Trim();
+                foreach (var kv in map)
+                {
+                    if (string.Equals(kv.Key?.Trim(), codePart, StringComparison.OrdinalIgnoreCase))
+                        return kv.Key.Trim();
+                }
+            }
+
+            // 3. 命中中文显示名（例如从 CAD ws 块读回 "新增入库" / "规划新建" / "污水管渠" / "自西向东"）
+            foreach (var kv in map)
+            {
+                if (string.Equals(kv.Value?.Trim(), trimmed, StringComparison.OrdinalIgnoreCase))
+                    return kv.Key.Trim();
+            }
+
+            return trimmed;
+        }
+
+        /// <summary>
+        /// 将内部存储值转换为写入 CAD 图面 ws 属性块的中文显示文本（如 SJLY "3" → "新增入库"）。
+        /// </summary>
+        public static string FormatForCadBlock(string tag, string storedValue)
+        {
+            string trimmed = (storedValue ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(trimmed))
+                return string.Empty;
+
+            var map = GetCategoryDictionary(tag);
+            if (map == null || map.Count == 0)
+                return trimmed;
+
+            string code = NormalizeToStoredCode(tag, trimmed);
+            foreach (var kv in map)
+            {
+                if (string.Equals(kv.Key?.Trim(), code, StringComparison.OrdinalIgnoreCase))
+                    return kv.Value?.Trim() ?? code;
+            }
+
+            return trimmed;
+        }
+
+        /// <summary>
+        /// 将内部存储值转换为属性表单元格与下拉框的展示文本（如 SJLY "3" → "3 - 新增入库"）。
+        /// </summary>
+        public static string FormatForUiDisplay(string tag, string storedValue)
+        {
+            string trimmed = (storedValue ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(trimmed))
+                return string.Empty;
+
+            var map = GetCategoryDictionary(tag);
+            if (map == null || map.Count == 0)
+                return trimmed;
+
+            string code = NormalizeToStoredCode(tag, trimmed);
+            foreach (var kv in map)
+            {
+                if (string.Equals(kv.Key?.Trim(), code, StringComparison.OrdinalIgnoreCase))
+                    return $"{kv.Key.Trim()} - {kv.Value?.Trim()}";
+            }
+
+            return trimmed;
+        }
 
         public static IReadOnlyList<string> GetFieldSuggestions(string tag)
         {
-            if (!string.IsNullOrWhiteSpace(tag) &&
-                FieldEnumSuggestions.TryGetValue(tag.Trim(), out var list))
+            if (string.IsNullOrWhiteSpace(tag))
+                return null;
+
+            string key = tag.Trim();
+            var map = GetCategoryDictionary(key);
+            if (map != null && map.Count > 0)
             {
-                return list;
+                return map
+                    .Where(kv => !string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                    .OrderBy(kv =>
+                    {
+                        if (int.TryParse(kv.Key.Trim(), out int num))
+                            return (0, num, kv.Key.Trim());
+                        return (1, int.MaxValue, kv.Key.Trim());
+                    })
+                    .Select(kv => $"{kv.Key.Trim()} - {kv.Value.Trim()}")
+                    .ToList();
             }
+
+            if (string.Equals(key, "SHAPE_TYPE", StringComparison.OrdinalIgnoreCase))
+            {
+                return ShapeTypeSuggestions;
+            }
+
             return null;
         }
 
@@ -221,8 +330,23 @@ namespace process_pipeline.Core.AttributeEditor
             if (string.IsNullOrEmpty(normalized))
                 return string.Empty;
 
-            if (ChineseDisplayNames.TryGetValue(normalized, out string known))
-                return known;
+            var configuredNames = ConfigManager.Current?.Maintenance?.AttributeFieldDisplayNames;
+            if (configuredNames != null)
+            {
+                foreach (var kv in configuredNames)
+                {
+                    if (string.Equals(kv.Key?.Trim(), normalized, StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(kv.Value))
+                    {
+                        return $"{kv.Value.Trim()} ({normalized})";
+                    }
+                }
+            }
+
+            if (DefaultChineseDisplayNames.TryGetValue(normalized, out string known) && !string.IsNullOrWhiteSpace(known))
+            {
+                return $"{known} ({normalized})";
+            }
 
             string cleanPrompt = (prompt ?? string.Empty).Trim().TrimEnd(':', '：');
             if (!string.IsNullOrEmpty(cleanPrompt) &&
@@ -580,7 +704,8 @@ namespace process_pipeline.Core.AttributeEditor
                 if (hasBlock &&
                     existingBlockValues.TryGetValue(schema.Tag, out string blockVal))
                 {
-                    value = blockVal?.Trim() ?? string.Empty;
+                    // 分类字段从 CAD ws 块中文文本读入时自动归一化为内部编号存储
+                    value = PipeAttributeSchemaReader.NormalizeToStoredCode(schema.Tag, blockVal);
                     PipeAttributeFieldState savedState = PipeAttributeFieldState.Inherited;
                     bool hasPersisted = persistedStates != null &&
                                         persistedStates.TryGetValue(schema.Tag, out savedState);

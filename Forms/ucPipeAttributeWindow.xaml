@@ -246,6 +246,105 @@
         </Style.Triggers>
       </Style>
 
+      <!-- 属性表可编辑下拉框样式（支持从分类列表单选，也支持在输入框内自由录入，失焦即生效） -->
+      <Style x:Key="AttrEditableComboBoxStyle" TargetType="ComboBox">
+        <Setter Property="Height" Value="22"/>
+        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="IsEditable" Value="True"/>
+        <Setter Property="IsTextSearchEnabled" Value="False"/>
+        <Setter Property="StaysOpenOnEdit" Value="True"/>
+        <Setter Property="Background" Value="{DynamicResource Brush.TextBox.Background}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource Brush.TextBox.FocusBorder}"/>
+        <Setter Property="Foreground" Value="{DynamicResource Brush.DataGrid.Text.Foreground}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="ItemContainerStyle" Value="{StaticResource CadComboBoxItemStyle}"/>
+        <Setter Property="SnapsToDevicePixels" Value="True"/>
+        <Setter Property="UseLayoutRounding" Value="True"/>
+        <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Auto"/>
+        <Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Auto"/>
+        <Setter Property="Template">
+          <Setter.Value>
+            <ControlTemplate TargetType="ComboBox">
+              <Grid SnapsToDevicePixels="True" UseLayoutRounding="True">
+                <Border Background="{TemplateBinding Background}"
+                        BorderBrush="{TemplateBinding BorderBrush}"
+                        BorderThickness="{TemplateBinding BorderThickness}"
+                        SnapsToDevicePixels="True">
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*"/>
+                      <ColumnDefinition Width="18"/>
+                    </Grid.ColumnDefinitions>
+
+                    <TextBox x:Name="PART_EditableTextBox"
+                             Grid.Column="0"
+                             BorderThickness="0"
+                             Background="Transparent"
+                             Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}"
+                             CaretBrush="{DynamicResource Brush.DataGrid.Text.Foreground}"
+                             Padding="4,0,2,0"
+                             VerticalContentAlignment="Center"
+                             Focusable="True"/>
+
+                    <ToggleButton x:Name="ToggleButton"
+                                  Grid.Column="1"
+                                  Focusable="False"
+                                  IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                  ClickMode="Press">
+                      <ToggleButton.Template>
+                        <ControlTemplate TargetType="ToggleButton">
+                          <Border x:Name="ArrowBox"
+                                  BorderBrush="{DynamicResource Brush.ComboBox.Border}"
+                                  BorderThickness="1,0,0,0"
+                                  Background="{DynamicResource Brush.ComboBox.Background}"
+                                  SnapsToDevicePixels="True">
+                            <Path x:Name="Arrow"
+                                  HorizontalAlignment="Center"
+                                  VerticalAlignment="Center"
+                                  Data="M 0,0 L 3.5,4 L 7,0 Z"
+                                  Fill="{DynamicResource Brush.ComboBox.Arrow}"/>
+                          </Border>
+                          <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                              <Setter TargetName="ArrowBox" Property="Background" Value="{DynamicResource Brush.ComboBox.HoverBackground}"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                              <Setter TargetName="ArrowBox" Property="Background" Value="{DynamicResource Brush.ComboBox.ActiveBackground}"/>
+                            </Trigger>
+                          </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                      </ToggleButton.Template>
+                    </ToggleButton>
+                  </Grid>
+                </Border>
+
+                <Popup x:Name="Popup"
+                       Placement="Bottom"
+                       IsOpen="{TemplateBinding IsDropDownOpen}"
+                       AllowsTransparency="True"
+                       Focusable="False"
+                       PopupAnimation="Fade">
+                  <Grid x:Name="DropDown"
+                        SnapsToDevicePixels="True"
+                        MinWidth="{TemplateBinding ActualWidth}"
+                        MaxHeight="{TemplateBinding MaxDropDownHeight}">
+                    <Border x:Name="DropDownBorder"
+                            Background="{DynamicResource Brush.ComboBox.PopupBackground}"
+                            BorderBrush="{DynamicResource Brush.ComboBox.PopupBorder}"
+                            BorderThickness="1"
+                            Padding="1">
+                      <ScrollViewer SnapsToDevicePixels="True">
+                        <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Contained"/>
+                      </ScrollViewer>
+                    </Border>
+                  </Grid>
+                </Popup>
+              </Grid>
+            </ControlTemplate>
+          </Setter.Value>
+        </Setter>
+      </Style>
+
       <Style x:Key="AttrDataGridCellStyle" TargetType="DataGridCell">
         <Setter Property="Padding" Value="0"/>
         <Setter Property="BorderThickness" Value="0"/>
@@ -586,16 +685,13 @@
                                Loaded="InlineEditor_Loaded"
                                PreviewKeyDown="InlineTextBox_PreviewKeyDown"
                                LostKeyboardFocus="InlineTextBox_LostKeyboardFocus"/>
-                      <ComboBox SelectedItem="{Binding SelectedEnumOption, Mode=OneWay}"
-                                ItemsSource="{Binding EnumSuggestions}"
+                      <ComboBox ItemsSource="{Binding EnumSuggestions}"
+                                Text="{Binding EditDisplayText, Mode=OneWay}"
                                 Visibility="{Binding ComboEditorVisibility}"
-                                Style="{StaticResource CadComboBoxStyle}"
-                                FontSize="12"
-                                Height="22"
-                                VerticalContentAlignment="Center"
+                                Style="{StaticResource AttrEditableComboBoxStyle}"
                                 Loaded="InlineEditor_Loaded"
                                 SelectionChanged="InlineCombo_SelectionChanged"
-                                DropDownClosed="InlineCombo_DropDownClosed"
+                                PreviewKeyDown="InlineCombo_PreviewKeyDown"
                                 LostKeyboardFocus="InlineCombo_LostKeyboardFocus"/>
                     </Grid>
                   </DataTemplate>

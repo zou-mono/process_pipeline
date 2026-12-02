@@ -351,7 +351,7 @@ namespace process_pipeline.Forms
                      !IsDescendantOf(clicked, _activeInlineComboBox) &&
                      !IsInsideComboBoxPopup(clicked))
             {
-                CloseAndCommitInlineComboBox(_activeInlineComboBox);
+                CommitActiveInlineComboBox(_activeInlineComboBox, _activeInlineComboBox.Text);
             }
         }
 
@@ -359,20 +359,22 @@ namespace process_pipeline.Forms
         {
             var dep = e.OriginalSource as DependencyObject;
 
-            // 若当前点击位于正在编辑的输入框或下拉框内部，直接放行编辑交互
+            // 若当前点击位于正在编辑的文本框、可编辑下拉框或其弹出列表内部，绝对不抢焦点，直接放行原生交互
             if (_activeInlineTextBox != null && IsDescendantOf(dep, _activeInlineTextBox))
                 return;
-            if (_activeInlineComboBox != null && (IsDescendantOf(dep, _activeInlineComboBox) || IsInsideComboBoxPopup(dep)))
+            if (IsInsideComboBoxPopup(dep))
+                return;
+            if (_activeInlineComboBox != null && IsDescendantOf(dep, _activeInlineComboBox))
                 return;
 
-            // 先提交任何尚未结束的内联编辑（点击属性表空白处或切到其他单元格时立即生效）
+            // 先提交尚未结束的内联编辑（点击属性表空白处或切到其他单元格时立即生效）
             if (_activeInlineTextBox != null)
             {
                 CommitActiveInlineTextBox(_activeInlineTextBox);
             }
             else if (_activeInlineComboBox != null)
             {
-                CloseAndCommitInlineComboBox(_activeInlineComboBox);
+                CommitActiveInlineComboBox(_activeInlineComboBox, _activeInlineComboBox.Text);
             }
 
             // 查找是否点在具体单元格上
@@ -390,7 +392,7 @@ namespace process_pipeline.Forms
             if (hasMultiRowModifiers)
                 return;
 
-            // 单击“属性值”列即直接进入编辑态（下拉字段单击直接弹出选项，文本字段单击直接可输入）
+            // 单击“属性值”列即直接进入编辑态（分类字段弹出可自由录入的下拉列表，文本字段直接可输入）
             if (cell.Column != null && !cell.Column.IsReadOnly && !cell.IsEditing)
             {
                 var row = FindVisualAncestor<DataGridRow>(cell);
@@ -415,7 +417,7 @@ namespace process_pipeline.Forms
             }
             else if (_activeInlineComboBox != null)
             {
-                CloseAndCommitInlineComboBox(_activeInlineComboBox);
+                CommitActiveInlineComboBox(_activeInlineComboBox, _activeInlineComboBox.Text);
             }
 
             var row = FindVisualAncestor<DataGridRow>(e.OriginalSource as DependencyObject);
@@ -467,16 +469,29 @@ namespace process_pipeline.Forms
             {
                 _activeInlineComboBox = cb;
                 _activeInlineTextBox = null;
+                _isCancelingInlineEdit = false;
                 _isComboInitializing = true;
-                cb.Focus();
+
+                cb.ApplyTemplate();
+                var editTb = cb.Template?.FindName("PART_EditableTextBox", cb) as TextBox;
+                if (editTb != null)
+                {
+                    editTb.Focus();
+                    editTb.SelectAll();
+                }
+                else
+                {
+                    cb.Focus();
+                }
+
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
                     _isComboInitializing = false;
-                    if (cb.IsLoaded && cb.Visibility == Visibility.Visible)
+                    if (cb.IsLoaded && cb.Visibility == Visibility.Visible && ReferenceEquals(_activeInlineComboBox, cb))
                     {
                         cb.IsDropDownOpen = true;
                     }
-                }), System.Windows.Threading.DispatcherPriority.Input);
+                }), System.Windows.Threading.DispatcherPriority.Background);
             }
         }
 
@@ -520,35 +535,57 @@ namespace process_pipeline.Forms
 
         private void InlineCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (_isComboInitializing || _isCommittingInlineEdit)
+            if (_isComboInitializing || _isCommittingInlineEdit || _isCancelingInlineEdit)
                 return;
 
             if (sender is ComboBox cb && cb.Visibility == Visibility.Visible && cb.SelectedItem is string chosen)
             {
-                CommitInlineComboChoice(cb, chosen);
+                CommitActiveInlineComboBox(cb, chosen);
             }
         }
 
-        private void InlineCombo_DropDownClosed(object sender, EventArgs e)
+        private void InlineCombo_PreviewKeyDown(object sender, KeyEventArgs e)
         {
-            if (_isComboInitializing || _isCommittingInlineEdit)
+            if (!(sender is ComboBox cb))
                 return;
 
-            if (sender is ComboBox cb)
+            if (e.Key == Key.Enter)
             {
-                CloseAndCommitInlineComboBox(cb);
+                CommitActiveInlineComboBox(cb, cb.Text);
+                e.Handled = true;
+            }
+            else if (e.Key == Key.Escape)
+            {
+                _isCancelingInlineEdit = true;
+                _activeInlineComboBox = null;
+                try
+                {
+                    cb.IsDropDownOpen = false;
+                    dgAttributes.CancelEdit(DataGridEditingUnit.Cell);
+                    dgAttributes.CancelEdit(DataGridEditingUnit.Row);
+                }
+                finally
+                {
+                    _isCancelingInlineEdit = false;
+                }
+                e.Handled = true;
             }
         }
 
         private void InlineCombo_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
         {
-            if (_isComboInitializing || _isCommittingInlineEdit)
+            if (_isComboInitializing || _isCommittingInlineEdit || _isCancelingInlineEdit)
                 return;
 
-            if (sender is ComboBox cb && !cb.IsDropDownOpen)
-            {
-                CloseAndCommitInlineComboBox(cb);
-            }
+            if (!(sender is ComboBox cb))
+                return;
+
+            // 焦点仍在可编辑下拉框内部（例如文本框与弹出列表项之间切换）时不提交，仅在焦点真正离开下拉框时提交生效
+            var newFocusDep = e.NewFocus as DependencyObject;
+            if (cb.IsKeyboardFocusWithin || IsDescendantOf(newFocusDep, cb) || IsInsideComboBoxPopup(newFocusDep))
+                return;
+
+            CommitActiveInlineComboBox(cb, cb.Text);
         }
 
         private void CommitActiveInlineTextBox(TextBox tb)
@@ -582,7 +619,7 @@ namespace process_pipeline.Forms
             }
         }
 
-        private void CommitInlineComboChoice(ComboBox cb, string chosen)
+        private void CommitActiveInlineComboBox(ComboBox cb, string finalText)
         {
             if (_isCommittingInlineEdit || cb == null)
                 return;
@@ -590,6 +627,7 @@ namespace process_pipeline.Forms
             _isCommittingInlineEdit = true;
             try
             {
+                string valueToCommit = finalText ?? cb.Text ?? string.Empty;
                 var rowVm = cb.DataContext as PipeAttrFieldRowVm;
                 _activeInlineComboBox = null;
                 cb.IsDropDownOpen = false;
@@ -599,7 +637,7 @@ namespace process_pipeline.Forms
 
                 if (rowVm != null)
                 {
-                    rowVm.EditValue = chosen ?? string.Empty;
+                    rowVm.EditValue = valueToCommit;
                 }
             }
             catch
@@ -612,34 +650,32 @@ namespace process_pipeline.Forms
             }
         }
 
-        private void CloseAndCommitInlineComboBox(ComboBox cb)
+        private static DependencyObject GetParentSafe(DependencyObject dep)
         {
-            if (_isCommittingInlineEdit || cb == null)
-                return;
+            if (dep == null)
+                return null;
 
-            string chosen = cb.SelectedItem as string;
-            if (chosen != null)
+            if (dep is Visual || dep is System.Windows.Media.Media3D.Visual3D)
             {
-                CommitInlineComboChoice(cb, chosen);
-                return;
+                DependencyObject visualParent = VisualTreeHelper.GetParent(dep);
+                if (visualParent != null)
+                    return visualParent;
             }
 
-            _isCommittingInlineEdit = true;
-            try
+            if (dep is ContentElement ce)
             {
-                _activeInlineComboBox = null;
-                cb.IsDropDownOpen = false;
-                dgAttributes.CommitEdit(DataGridEditingUnit.Cell, true);
-                dgAttributes.CommitEdit(DataGridEditingUnit.Row, true);
+                DependencyObject contentParent = ContentOperations.GetParent(ce);
+                if (contentParent != null)
+                    return contentParent;
+                return LogicalTreeHelper.GetParent(ce);
             }
-            catch
+
+            if (dep is FrameworkElement fe)
             {
-                // Ignore
+                return fe.Parent;
             }
-            finally
-            {
-                _isCommittingInlineEdit = false;
-            }
+
+            return null;
         }
 
         private static T FindVisualAncestor<T>(DependencyObject dep) where T : DependencyObject
@@ -648,7 +684,7 @@ namespace process_pipeline.Forms
             {
                 if (dep is T typed)
                     return typed;
-                dep = VisualTreeHelper.GetParent(dep);
+                dep = GetParentSafe(dep);
             }
             return null;
         }
@@ -663,14 +699,26 @@ namespace process_pipeline.Forms
             {
                 if (ReferenceEquals(cur, ancestor))
                     return true;
-                cur = VisualTreeHelper.GetParent(cur);
+                cur = GetParentSafe(cur);
             }
             return false;
         }
 
         private static bool IsInsideComboBoxPopup(DependencyObject dep)
         {
-            return FindVisualAncestor<ComboBoxItem>(dep) != null;
+            DependencyObject cur = dep;
+            while (cur != null)
+            {
+                if (cur is ComboBoxItem)
+                    return true;
+                if (cur is FrameworkElement fe && string.Equals(fe.Name, "DropDownBorder", StringComparison.Ordinal))
+                    return true;
+                if (cur.GetType().Name.IndexOf("PopupRoot", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+
+                cur = GetParentSafe(cur);
+            }
+            return false;
         }
 
         private List<PipeAttrFieldRowVm> GetSelectedAttributeRows()
@@ -1443,6 +1491,10 @@ namespace process_pipeline.Forms
             if (string.Equals(trimmedVal, PipeAttrFieldRowVm.MultipleValuesPlaceholder, StringComparison.Ordinal))
                 return;
 
+            // 分类字段统一归一化为内部编号存储（如 "3 - 新增入库" 或 "新增入库" -> "3"），非分类字段原样保留
+            string storedVal = PipeAttributeSchemaReader.NormalizeToStoredCode(tag, trimmedVal);
+            string displayVal = PipeAttributeSchemaReader.FormatForUiDisplay(tag, storedVal);
+
             var affectedRecords = new List<PipeAttributeRecord>();
             foreach (var node in _selectedPipeNodes)
             {
@@ -1451,17 +1503,17 @@ namespace process_pipeline.Forms
                 if (field == null)
                     continue;
 
-                if (string.Equals(field.Value ?? string.Empty, trimmedVal, StringComparison.Ordinal))
+                if (string.Equals(field.Value ?? string.Empty, storedVal, StringComparison.Ordinal))
                     continue;
 
-                field.Value = trimmedVal;
+                field.Value = storedVal;
                 field.IsManuallyEdited = true;
-                RecordManualEdit(rec.PipeHandle, tag, trimmedVal);
-                field.SourceSummary = string.IsNullOrEmpty(trimmedVal)
+                RecordManualEdit(rec.PipeHandle, tag, storedVal);
+                field.SourceSummary = string.IsNullOrEmpty(storedVal)
                     ? "人工清空该字段"
-                    : $"人工编辑为 \"{trimmedVal}\"";
+                    : $"人工编辑为 \"{displayVal}\"";
 
-                if (field.IsRequired && IsMissingRequiredFieldValue(tag, trimmedVal))
+                if (field.IsRequired && IsMissingRequiredFieldValue(tag, storedVal))
                 {
                     field.State = PipeAttributeFieldState.MissingOrConflict;
                 }
@@ -1489,12 +1541,12 @@ namespace process_pipeline.Forms
                             targetDb,
                             boundRecords,
                             description: boundRecords.Count == 1
-                                ? $"同步更新管线 [{boundRecords[0].PipeHandle}] 属性 {tag}={trimmedVal}"
-                                : $"批量同步更新 {boundRecords.Count} 条管线属性 {tag}={trimmedVal}",
+                                ? $"同步更新管线 [{boundRecords[0].PipeHandle}] 属性 {tag}={displayVal}"
+                                : $"批量同步更新 {boundRecords.Count} 条管线属性 {tag}={displayVal}",
                             explicitTemplateDb: _explicitTemplateDb,
                             explicitTemplateDwgPath: _explicitTemplateDwgPath);
                         session.UndoRedoManager.ExecuteOperation(op);
-                        syncStatusMessage = $"已实时更新 {boundRecords.Count} 个图纸 ws 属性块（{tag}={trimmedVal}）";
+                        syncStatusMessage = $"已实时更新 {boundRecords.Count} 个图纸 ws 属性块（{tag}={displayVal}）";
                     }
                     catch (Exception ex)
                     {
@@ -1529,7 +1581,7 @@ namespace process_pipeline.Forms
                     StatusSummaryText = syncStatusMessage;
                 }
 
-                FieldValueCommitted?.Invoke(affectedRecords, tag, trimmedVal);
+                FieldValueCommitted?.Invoke(affectedRecords, tag, storedVal);
             }
         }
 
@@ -2474,8 +2526,21 @@ namespace process_pipeline.Forms
                 if (!match && rec.Fields != null)
                 {
                     match = rec.Fields.Any(f =>
-                        (f.Value != null && f.Value.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0) ||
-                        (f.Tag != null && f.Tag.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0));
+                    {
+                        if (f == null) return false;
+                        if ((f.Value != null && f.Value.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                            (f.Tag != null && f.Tag.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0))
+                            return true;
+
+                        if (PipeAttributeSchemaReader.IsCategoryField(f.Tag))
+                        {
+                            string uiText = PipeAttributeSchemaReader.FormatForUiDisplay(f.Tag, f.Value);
+                            if (!string.IsNullOrEmpty(uiText) &&
+                                uiText.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0)
+                                return true;
+                        }
+                        return false;
+                    });
                 }
 
                 if (!match)
@@ -2869,6 +2934,19 @@ namespace process_pipeline.Forms
         public Visibility ComboEditorVisibility => HasEnumSuggestions ? Visibility.Visible : Visibility.Collapsed;
         public Visibility TextEditorVisibility => HasEnumSuggestions ? Visibility.Collapsed : Visibility.Visible;
 
+        /// <summary>
+        /// 可编辑下拉框进入编辑态时的初始文本（缺项为空便于直接输入，分类项显示“编号 - 中文名”）。
+        /// </summary>
+        public string EditDisplayText
+        {
+            get
+            {
+                if (IsMultipleValues)
+                    return MultipleValuesPlaceholder;
+                return PipeAttributeSchemaReader.FormatForUiDisplay(Tag, _editValue);
+            }
+        }
+
         public string DisplayValue
         {
             get
@@ -2877,7 +2955,7 @@ namespace process_pipeline.Forms
                     return MultipleValuesPlaceholder;
                 if (string.IsNullOrEmpty(RawValue) && State == PipeAttributeFieldState.MissingOrConflict)
                     return "[待填写]";
-                return RawValue;
+                return PipeAttributeSchemaReader.FormatForUiDisplay(Tag, RawValue);
             }
         }
 
@@ -2887,26 +2965,31 @@ namespace process_pipeline.Forms
             set
             {
                 string next = value ?? string.Empty;
-                if (string.Equals(_editValue, next, StringComparison.Ordinal))
+                string normalizedNext = PipeAttributeSchemaReader.NormalizeToStoredCode(Tag, next);
+                string normalizedCur = PipeAttributeSchemaReader.NormalizeToStoredCode(Tag, _editValue);
+                if (string.Equals(normalizedCur, normalizedNext, StringComparison.Ordinal))
                     return;
 
-                _editValue = next;
+                _editValue = normalizedNext;
                 OnPropertyChanged();
+                OnPropertyChanged(nameof(EditDisplayText));
                 OnPropertyChanged(nameof(SelectedEnumOption));
-                _commitCallback?.Invoke(Tag, next);
+                _commitCallback?.Invoke(Tag, normalizedNext);
             }
         }
 
         /// <summary>
-        /// 下拉框当前选中项（与 CadComboBoxStyle 绑定，单击选中即直接填入并触发提交）。
+        /// 下拉框当前选中项（与 AttrCellComboBoxStyle 绑定，单击选中 "编号 - 中文名" 即写入内部编号并触发提交）。
         /// </summary>
         public string SelectedEnumOption
         {
             get
             {
-                if (EnumSuggestions == null || string.IsNullOrEmpty(_editValue))
+                if (IsMultipleValues || EnumSuggestions == null || string.IsNullOrEmpty(_editValue))
                     return null;
+                string formatted = PipeAttributeSchemaReader.FormatForUiDisplay(Tag, _editValue);
                 return EnumSuggestions.FirstOrDefault(opt =>
+                    string.Equals(opt, formatted, StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(opt, _editValue, StringComparison.OrdinalIgnoreCase));
             }
             set
@@ -2931,12 +3014,14 @@ namespace process_pipeline.Forms
             get
             {
                 string stateLabel = PipeAttributeVisualPalette.GetStateDisplayName(State);
-                string valueText = IsMultipleValues ? MultipleValuesPlaceholder : (string.IsNullOrEmpty(RawValue) ? "(空)" : RawValue);
+                string formattedCurrent = PipeAttributeSchemaReader.FormatForUiDisplay(Tag, RawValue);
+                string formattedPrev = PipeAttributeSchemaReader.FormatForUiDisplay(Tag, PreviousValue);
+                string valueText = IsMultipleValues ? MultipleValuesPlaceholder : (string.IsNullOrEmpty(formattedCurrent) ? "(空)" : formattedCurrent);
                 string summary = !string.IsNullOrWhiteSpace(SourceSummary) ? SourceSummary : "无额外说明";
                 string diffLine = !IsMultipleValues &&
                                   !string.IsNullOrWhiteSpace(PreviousValue) &&
                                   !string.Equals(PreviousValue, RawValue, StringComparison.OrdinalIgnoreCase)
-                    ? $"\n上版原值：{PreviousValue} → 当前值：{valueText}"
+                    ? $"\n上版原值：{formattedPrev} → 当前值：{valueText}"
                     : $"\n当前值：{valueText}";
                 string guide = State == PipeAttributeFieldState.MissingOrConflict
                     ? "单击单元格直接输入或下拉选择（焦点离开自动生效），或在核查视图关联文字标注"
@@ -2948,7 +3033,7 @@ namespace process_pipeline.Forms
         public static PipeAttrFieldRowVm ForSingle(PipeAttributeFieldEntry entry, Action<string, string> commitCallback)
         {
             if (entry == null) throw new ArgumentNullException(nameof(entry));
-            string raw = entry.Value ?? string.Empty;
+            string raw = PipeAttributeSchemaReader.NormalizeToStoredCode(entry.Tag, entry.Value);
             return new PipeAttrFieldRowVm(commitCallback)
             {
                 Entry = entry,
@@ -2973,7 +3058,7 @@ namespace process_pipeline.Forms
             Action<string, string> commitCallback)
         {
             var distinctVals = entries
-                .Select(e => e.Value ?? string.Empty)
+                .Select(e => PipeAttributeSchemaReader.NormalizeToStoredCode(schema.Tag, e.Value))
                 .Distinct(StringComparer.Ordinal)
                 .ToList();
 
@@ -3033,8 +3118,7 @@ namespace process_pipeline.Forms
             if (rows == null)
                 return string.Empty;
 
-            return string.Join(Environment.NewLine, rows.Where(r => r != null).Select(r =>
-                r.IsMultipleValues ? PipeAttrFieldRowVm.MultipleValuesPlaceholder : (r.RawValue ?? string.Empty)));
+            return string.Join(Environment.NewLine, rows.Where(r => r != null).Select(FormatCopyValue));
         }
 
         public static string FormatRows(IEnumerable<PipeAttrFieldRowVm> rows)
@@ -3043,10 +3127,14 @@ namespace process_pipeline.Forms
                 return string.Empty;
 
             return string.Join(Environment.NewLine, rows.Where(r => r != null).Select(r =>
-            {
-                string val = r.IsMultipleValues ? PipeAttrFieldRowVm.MultipleValuesPlaceholder : (r.RawValue ?? string.Empty);
-                return $"{r.DisplayName}\t{val}";
-            }));
+                $"{r.DisplayName}\t{FormatCopyValue(r)}"));
+        }
+
+        private static string FormatCopyValue(PipeAttrFieldRowVm r)
+        {
+            if (r.IsMultipleValues)
+                return PipeAttrFieldRowVm.MultipleValuesPlaceholder;
+            return PipeAttributeSchemaReader.FormatForUiDisplay(r.Tag, r.RawValue);
         }
 
         public static void TryCopyToClipboard(string text)

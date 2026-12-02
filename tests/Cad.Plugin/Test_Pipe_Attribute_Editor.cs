@@ -72,6 +72,7 @@ namespace Cad.Plugin
             RunCase("12.9-03 真实样图父节点批量建块全量覆盖（不受默认收拢与单批条数截断）校验", TestParentGroupFullBatchTargetUnderPaging);
             RunCase("12.9-04 改值补全与重置自动匹配后左侧树三态分组即时流转回流校验", TestGroupStateReflowOnEditAndResetToAuto);
             RunCase("12.9-05 核查窗口与属性表双面板程序化选中屏蔽作用域隔离校验", TestDualPaletteProgrammaticSelectionIsolation);
+            RunCase("12.9-06 分类字段三态映射（内存存编号/ws块显示中文/下拉编号-中文）与字段显示名配置持久化校验", TestCategoryCodeStorageCadLabelAndDisplayNamesConfig);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -538,12 +539,12 @@ namespace Cad.Plugin
             AssertTrue(widthRow.IsMultipleValues && widthRow.DisplayValue == PipeAttrFieldRowVm.MultipleValuesPlaceholder,
                 "不同管径多选时应显示 <多种>");
             AssertTrue(!typeRow.IsMultipleValues && typeRow.DisplayValue == "HDPE",
-                "相同管材多选时应直接显示公共值 HDPE");
-            AssertTrue(ghztRow.HasEnumSuggestions && ghztRow.EnumSuggestions.Contains("规划新建"),
-                "GHZT 应提供标准枚举下拉候选");
-            ghztRow.SelectedEnumOption = "规划改建";
-            AssertTrue(leaves[0].Record.GetField("GHZT").Value == "规划改建" && leaves[1].Record.GetField("GHZT").Value == "规划改建",
-                "下拉单击选定 SelectedEnumOption 后应立即填入并同步到选中管线");
+                "相同类型多选时应直接显示公共值 HDPE");
+            AssertTrue(ghztRow.HasEnumSuggestions && ghztRow.EnumSuggestions.Contains("1 - 规划新建"),
+                "GHZT 应提供标准“编号 - 中文”枚举下拉候选");
+            ghztRow.SelectedEnumOption = "2 - 规划改建";
+            AssertTrue(leaves[0].Record.GetField("GHZT").Value == "2" && leaves[1].Record.GetField("GHZT").Value == "2",
+                "下拉单击选定 '2 - 规划改建' 后内部应仅存储编号 '2' 并同步到选中管线");
 
             // 批量赋值 WIDTH=500 -> 101 与 102 同步更新为 500，且标记为手工修改
             widthRow.EditValue = "500";
@@ -569,7 +570,7 @@ namespace Cad.Plugin
             AssertTrue(valsText == $"400{Environment.NewLine}HDPE", $"仅复制属性值格式异常: '{valsText}'");
 
             string rowsText = PipeAttributeCopyHelper.FormatRows(new[] { widthRow, typeRow });
-            AssertTrue(rowsText == $"管径 (WIDTH)\t400{Environment.NewLine}管材 (TYPE)\tHDPE",
+            AssertTrue(rowsText == $"管径（宽度） (WIDTH)\t400{Environment.NewLine}类型 (TYPE)\tHDPE",
                 $"复制整行格式异常: '{rowsText}'");
         }
 
@@ -1433,6 +1434,168 @@ namespace Cad.Plugin
             Thread.Sleep(60);
             AssertTrue(!process_pipeline.Core.CadSelectionSyncBehavior.IsSyncSuppressed,
                 "冷却窗口结束后应自动恢复正常图面点选同步");
+        }
+
+        private static void TestCategoryCodeStorageCadLabelAndDisplayNamesConfig()
+        {
+            // 1. 校验 16 项字段中文显示名称与用户规范表逐一对齐
+            var expectedLabels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["QSBG"] = "起始标高 (QSBG)",
+                ["MDBG"] = "终点标高 (MDBG)",
+                ["QSMS"] = "起始埋深 (QSMS)",
+                ["MDMS"] = "终点埋深 (MDMS)",
+                ["PD"] = "坡度 (PD)",
+                ["LEN"] = "管线长度 (LEN)",
+                ["TYPE"] = "类型 (TYPE)",
+                ["GHZT"] = "规划状态 (GHZT)",
+                ["WIDTH"] = "管径（宽度） (WIDTH)",
+                ["HEITH"] = "高度 (HEITH)",
+                ["YWIDTH"] = "原管径（宽度） (YWIDTH)",
+                ["YHEITH"] = "原高度 (YHEITH)",
+                ["LX"] = "流向 (LX)",
+                ["SJLY"] = "数据来源 (SJLY)",
+                ["BZRQ"] = "编制日期 (BZRQ)",
+                ["BZH"] = "备注 (BZH)"
+            };
+            foreach (var kv in expectedLabels)
+            {
+                string actual = PipeAttributeSchemaReader.FormatDisplayLabel(kv.Key);
+                AssertTrue(string.Equals(actual, kv.Value, StringComparison.Ordinal),
+                    $"字段 {kv.Key} 中文显示名预期 '{kv.Value}'，实际 '{actual}'");
+            }
+
+            // 2. 校验 4 个分类字段下拉项格式为“编号 - 中文名”
+            var typeOpts = PipeAttributeSchemaReader.GetFieldSuggestions("TYPE");
+            var ghztOpts = PipeAttributeSchemaReader.GetFieldSuggestions("GHZT");
+            var lxOpts = PipeAttributeSchemaReader.GetFieldSuggestions("LX");
+            var sjlyOpts = PipeAttributeSchemaReader.GetFieldSuggestions("SJLY");
+
+            AssertTrue(typeOpts != null && typeOpts.Count == 1 && typeOpts[0] == "1 - 污水管渠",
+                $"TYPE 默认下拉项预期 ['1 - 污水管渠']，实际 [{string.Join(", ", typeOpts ?? Array.Empty<string>())}]");
+            AssertTrue(ghztOpts != null && ghztOpts.SequenceEqual(new[] { "1 - 规划新建", "2 - 规划改建", "3 - 待补测现状管" }),
+                $"GHZT 下拉项不符：{string.Join(", ", ghztOpts ?? Array.Empty<string>())}");
+            AssertTrue(lxOpts != null && lxOpts.SequenceEqual(new[] { "1 - 自西向东", "2 - 自东向西", "3 - 自南向北", "4 - 自北向南" }),
+                $"LX 下拉项不符：{string.Join(", ", lxOpts ?? Array.Empty<string>())}");
+            AssertTrue(sjlyOpts != null && sjlyOpts.SequenceEqual(new[] { "1 - 无任何调整", "2 - 改属性", "3 - 新增入库" }),
+                $"SJLY 下拉项不符：{string.Join(", ", sjlyOpts ?? Array.Empty<string>())}");
+
+            // 3. 真实图纸端到端校验：下拉选 "编号 - 中文" -> 内部存编号 -> 图纸 ws 块写中文 -> 关图重读还原为内部编号
+            string planDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                workDb.CloseInput(true);
+
+                var vm = new PipeAttributeWindowViewModel();
+                vm.LoadFromDatabase(workDb, null, prevDwgPath);
+                AssertTrue(vm.SelectPipeByHandle("105", fromCadSelection: true), "应找到 105 号管线");
+                var rec105 = vm.SelectedTreeNode.Record;
+
+                vm.CurrentAttributeRows.First(r => r.Tag == "WIDTH").EditValue = "600";
+                vm.CurrentAttributeRows.First(r => r.Tag == "TYPE").SelectedEnumOption = "1 - 污水管渠";
+                vm.CurrentAttributeRows.First(r => r.Tag == "GHZT").SelectedEnumOption = "2 - 规划改建";
+                vm.CurrentAttributeRows.First(r => r.Tag == "LX").SelectedEnumOption = "4 - 自北向南";
+                vm.CurrentAttributeRows.First(r => r.Tag == "SJLY").SelectedEnumOption = "3 - 新增入库";
+
+                // 内存中只存编号
+                AssertTrue(rec105.GetField("TYPE").Value == "1", $"TYPE 内部应存编号 '1'，实际 '{rec105.GetField("TYPE").Value}'");
+                AssertTrue(rec105.GetField("GHZT").Value == "2", $"GHZT 内部应存编号 '2'，实际 '{rec105.GetField("GHZT").Value}'");
+                AssertTrue(rec105.GetField("LX").Value == "4", $"LX 内部应存编号 '4'，实际 '{rec105.GetField("LX").Value}'");
+                AssertTrue(rec105.GetField("SJLY").Value == "3", $"SJLY 内部应存编号 '3'，实际 '{rec105.GetField("SJLY").Value}'");
+
+                // UI 属性表显示“编号 - 中文名”
+                AssertTrue(vm.CurrentAttributeRows.First(r => r.Tag == "SJLY").DisplayValue == "3 - 新增入库",
+                    "属性表 SJLY 单元格应显示 '3 - 新增入库'");
+                AssertTrue(vm.CurrentAttributeRows.First(r => r.Tag == "LX").DisplayValue == "4 - 自北向南",
+                    "属性表 LX 单元格应显示 '4 - 自北向南'");
+
+                // 生成 ws 块 -> CAD 图面 ws 块属性应显示对应中文
+                AssertTrue(vm.ExecuteUpsertSelectedBlocks(), "为 105 生成 ws 块应成功");
+                var cadAttrs = ReadWsBlockAttributesFromDb(workDb, rec105.BlockId);
+                AssertTrue(cadAttrs["TYPE"] == "污水管渠", $"图纸 ws 块 TYPE 应显示 '污水管渠'，实际 '{cadAttrs["TYPE"]}'");
+                AssertTrue(cadAttrs["GHZT"] == "规划改建", $"图纸 ws 块 GHZT 应显示 '规划改建'，实际 '{cadAttrs["GHZT"]}'");
+                AssertTrue(cadAttrs["LX"] == "自北向南", $"图纸 ws 块 LX 应显示 '自北向南'，实际 '{cadAttrs["LX"]}'");
+                AssertTrue(cadAttrs["SJLY"] == "新增入库", $"图纸 ws 块 SJLY 应显示 '新增入库'，实际 '{cadAttrs["SJLY"]}'");
+
+                // 从图纸重新加载 -> 中文属性块值自动归一化回内部编号
+                var reloadedSnap = PipeAttributeBasicLoader.LoadSnapshot(workDb, null, prevDwgPath);
+                var reloaded105 = reloadedSnap.Records.First(r => string.Equals(r.PipeHandle, "105", StringComparison.OrdinalIgnoreCase));
+                AssertTrue(reloaded105.GetField("TYPE").Value == "1" &&
+                           reloaded105.GetField("GHZT").Value == "2" &&
+                           reloaded105.GetField("LX").Value == "4" &&
+                           reloaded105.GetField("SJLY").Value == "3",
+                    "重读图纸 ws 块中文值后应自动归一化回内部编号 (1, 2, 4, 3)");
+            }
+
+            // 4. Config.json 持久化配置校验（验证写入后包含 AttributeFieldDisplayNames 与 AttributeFieldCategories）
+            string tempDir = Path.Combine(Path.GetTempPath(), $"pipe_attr_dict_cfg_{Guid.NewGuid():N}");
+            string tempCfgPath = Path.Combine(tempDir, "Config.json");
+            string originalCfgPath = ConfigManager.ActiveConfigFilePath;
+            try
+            {
+                Directory.CreateDirectory(tempDir);
+                var cfg = AppConfig.CreateDefault();
+                cfg.Maintenance.AttributeFieldCategories["TYPE"]["2"] = "污水压力管";
+                AssertTrue(ConfigManager.TryWriteCommentedConfigFile(tempCfgPath, cfg), "应成功写入含字段名与分类字典的 Config.json");
+
+                var loaded = ConfigManager.Load(tempCfgPath, suppressUiAlerts: true);
+                AssertTrue(loaded.Maintenance.AttributeFieldDisplayNames["MDBG"] == "终点标高" &&
+                           loaded.Maintenance.AttributeFieldDisplayNames["LEN"] == "管线长度" &&
+                           loaded.Maintenance.AttributeFieldDisplayNames["TYPE"] == "类型",
+                    "Config.json 应正确持久化字段中文显示名称");
+                var customTypeOpts = PipeAttributeSchemaReader.GetFieldSuggestions("TYPE");
+                AssertTrue(customTypeOpts != null && customTypeOpts.Contains("1 - 污水管渠") && customTypeOpts.Contains("2 - 污水压力管"),
+                    "在 Config.json 中扩展 TYPE 分类字典后，下拉列表应实时生效");
+            }
+            finally
+            {
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(originalCfgPath))
+                    {
+                        ConfigManager.Load(originalCfgPath, suppressUiAlerts: true);
+                    }
+                    if (Directory.Exists(tempDir))
+                    {
+                        Directory.Delete(tempDir, true);
+                    }
+                }
+                catch { }
+            }
+
+            // 5. 真实 WPF STA 视觉树冒烟：验证 AttrCellComboBoxStyle 加载无异常且 4 个分类字段均为常驻可见 ComboBox
+            System.Exception wpfEx = null;
+            var staThread = new Thread(() =>
+            {
+                try
+                {
+                    var ctrl = new ucPipeAttributeWindow();
+                    ctrl.LoadSnapshot(CreateThreePipeTestSnapshot());
+                    ctrl.ViewModel.TreeNodes[1].IsExpanded = true;
+                    ctrl.ViewModel.HandleTreeNodeClick(ctrl.ViewModel.TreeNodes[1].Children[0], false, false, false);
+                    ctrl.Measure(new System.Windows.Size(430, 620));
+                    ctrl.Arrange(new System.Windows.Rect(0, 0, 430, 620));
+                    ctrl.UpdateLayout();
+
+                    foreach (string catTag in new[] { "TYPE", "GHZT", "LX", "SJLY" })
+                    {
+                        var row = ctrl.ViewModel.CurrentAttributeRows.First(r =>
+                            string.Equals(r.Tag, catTag, StringComparison.OrdinalIgnoreCase));
+                        AssertTrue(row.HasEnumSuggestions && row.ComboEditorVisibility == System.Windows.Visibility.Visible,
+                            $"分类字段 {catTag} 应启用常驻 ComboBox 展示");
+                    }
+                }
+                catch (System.Exception ex)
+                {
+                    wpfEx = ex;
+                }
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.Start();
+            staThread.Join();
+            if (wpfEx != null) throw wpfEx;
         }
 
         private static string ResolveDataFilePath(string fileName)

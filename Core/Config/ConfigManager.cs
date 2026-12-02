@@ -345,6 +345,61 @@ namespace process_pipeline.Core.Config
             config.Ui.PipeAttributeTreePageSize = config.Ui.GetEffectivePipeAttributeTreePageSize();
             if (config.Maintenance.GhztValues == null) config.Maintenance.GhztValues = new GhztValueMapping();
             if (config.Maintenance.SjlyCodes == null) config.Maintenance.SjlyCodes = new SjlyCodeMapping();
+            if (config.Maintenance.AttributeFieldDisplayNames == null || config.Maintenance.AttributeFieldDisplayNames.Count == 0)
+            {
+                config.Maintenance.AttributeFieldDisplayNames = MaintenanceRuleSettings.CreateDefaultAttributeFieldDisplayNames();
+            }
+            else
+            {
+                var normalizedNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in MaintenanceRuleSettings.CreateDefaultAttributeFieldDisplayNames())
+                {
+                    normalizedNames[kv.Key] = kv.Value;
+                }
+                foreach (var kv in config.Maintenance.AttributeFieldDisplayNames)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
+                    {
+                        normalizedNames[kv.Key.Trim()] = kv.Value.Trim();
+                    }
+                }
+                config.Maintenance.AttributeFieldDisplayNames = normalizedNames;
+            }
+
+            if (config.Maintenance.AttributeFieldCategories == null || config.Maintenance.AttributeFieldCategories.Count == 0)
+            {
+                config.Maintenance.AttributeFieldCategories = MaintenanceRuleSettings.CreateDefaultAttributeFieldCategories();
+            }
+            else
+            {
+                var defaultCats = MaintenanceRuleSettings.CreateDefaultAttributeFieldCategories();
+                var normalizedCats = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in config.Maintenance.AttributeFieldCategories)
+                {
+                    if (string.IsNullOrWhiteSpace(kv.Key) || kv.Value == null)
+                        continue;
+                    var itemMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var pair in kv.Value)
+                    {
+                        if (!string.IsNullOrWhiteSpace(pair.Key) && !string.IsNullOrWhiteSpace(pair.Value))
+                        {
+                            itemMap[pair.Key.Trim()] = pair.Value.Trim();
+                        }
+                    }
+                    if (itemMap.Count > 0)
+                    {
+                        normalizedCats[kv.Key.Trim()] = itemMap;
+                    }
+                }
+                foreach (var defKv in defaultCats)
+                {
+                    if (!normalizedCats.ContainsKey(defKv.Key))
+                    {
+                        normalizedCats[defKv.Key] = defKv.Value;
+                    }
+                }
+                config.Maintenance.AttributeFieldCategories = normalizedCats;
+            }
             if (config.Maintenance.Specialties == null || config.Maintenance.Specialties.Count == 0)
             {
                 config.Maintenance.Specialties = MaintenanceRuleSettings.CreateDefaultSpecialties();
@@ -557,7 +612,7 @@ namespace process_pipeline.Core.Config
             sb.AppendLine();
 
             // 8. Maintenance
-            sb.AppendLine("  // 【动态维护规则】多专业 0{专业}-* 图层映射、属性块名称、GHZT 中文状态与 SJLY 数字代码配置");
+            sb.AppendLine("  // 【动态维护规则】多专业 0{专业}-* 图层映射、属性块名称、属性字段中文名（AttributeFieldDisplayNames）与分类字典（AttributeFieldCategories：内部存编号、ws块显示中文、下拉显示“编号 - 中文”）");
             sb.AppendLine("  \"Maintenance\": " + IndentJson(cfg.Maintenance, 2) + ",");
             sb.AppendLine();
 

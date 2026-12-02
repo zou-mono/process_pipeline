@@ -549,6 +549,73 @@ namespace process_pipeline.Core.Config
         };
 
         /// <summary>
+        /// 属性块各字段（Tag）在属性编辑面板中的中文显示名称映射（持久化至 Config.json，支持用户自定义名称）。
+        /// </summary>
+        public Dictionary<string, string> AttributeFieldDisplayNames { get; set; } = CreateDefaultAttributeFieldDisplayNames();
+
+        /// <summary>
+        /// 分类枚举型属性字段（TYPE / GHZT / LX / SJLY）的“内部编号 → 中文显示名”字典（持久化至 Config.json）：
+        /// 内部数据库与模型存编号，CAD 图面 ws 块显示中文名，属性表单元格与下拉框显示“编号 - 中文名”。
+        /// </summary>
+        public Dictionary<string, Dictionary<string, string>> AttributeFieldCategories { get; set; } = CreateDefaultAttributeFieldCategories();
+
+        public static Dictionary<string, string> CreateDefaultAttributeFieldDisplayNames()
+        {
+            return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["QSDM"] = "起始地面高",
+                ["MDDM"] = "终点地面高",
+                ["QSBG"] = "起始标高",
+                ["MDBG"] = "终点标高",
+                ["QSMS"] = "起始埋深",
+                ["MDMS"] = "终点埋深",
+                ["PD"] = "坡度",
+                ["LEN"] = "管线长度",
+                ["TYPE"] = "类型",
+                ["GHZT"] = "规划状态",
+                ["WIDTH"] = "管径（宽度）",
+                ["HEITH"] = "高度",
+                ["YWIDTH"] = "原管径（宽度）",
+                ["YHEITH"] = "原高度",
+                ["LX"] = "流向",
+                ["SJLY"] = "数据来源",
+                ["BZRQ"] = "编制日期",
+                ["BZH"] = "备注",
+                ["SHAPE_TYPE"] = "图形类型"
+            };
+        }
+
+        public static Dictionary<string, Dictionary<string, string>> CreateDefaultAttributeFieldCategories()
+        {
+            return new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["TYPE"] = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["1"] = "污水管渠"
+                },
+                ["GHZT"] = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["1"] = "规划新建",
+                    ["2"] = "规划改建",
+                    ["3"] = "待补测现状管"
+                },
+                ["LX"] = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["1"] = "自西向东",
+                    ["2"] = "自东向西",
+                    ["3"] = "自南向北",
+                    ["4"] = "自北向南"
+                },
+                ["SJLY"] = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["1"] = "无任何调整",
+                    ["2"] = "改属性",
+                    ["3"] = "新增入库"
+                }
+            };
+        }
+
+        /// <summary>
         /// 获取当前必填属性字段集合（矩形渠箱自动追加 HEITH）。
         /// </summary>
         public HashSet<string> GetRequiredAttributeTagSet(bool isRectangularBox = false)
