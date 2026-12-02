@@ -70,6 +70,7 @@ namespace Cad.Plugin
             RunCase("12.9-01 配置文件 Ui.PipeAttributeTreePageSize 默认值/自定义值/非法值边界与持久化校验", TestTreePageSizeConfigPersistenceAndClamping);
             RunCase("12.9-02 千级管线默认收拢、分批渐进加载、收起回收、搜索自动展开与跨批次跳转校验", TestProgressiveLazyLoadingOnLargeDataset);
             RunCase("12.9-03 真实样图父节点批量建块全量覆盖（不受默认收拢与单批条数截断）校验", TestParentGroupFullBatchTargetUnderPaging);
+            RunCase("12.9-04 改值补全与重置自动匹配后左侧树三态分组即时流转回流校验", TestGroupStateReflowOnEditAndResetToAuto);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -1344,6 +1345,63 @@ namespace Cad.Plugin
                 var targetsPartial = vm.GetTargetRecordsForUpsert();
                 AssertTrue(targetsPartial.Count == largeGroup.TotalRecordCount,
                     $"仅加载 50 条时父节点批量目标数仍应为全量 {largeGroup.TotalRecordCount}，实际仅 {targetsPartial.Count}");
+            }
+        }
+
+        private static void TestGroupStateReflowOnEditAndResetToAuto()
+        {
+            string planDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                workDb.CloseInput(true);
+
+                var vm = new PipeAttributeWindowViewModel();
+                vm.LoadFromDatabase(workDb, null, prevDwgPath);
+
+                // 1. 定位 105 号管线（初始缺 WIDTH -> 位于【待核查】）
+                AssertTrue(vm.SelectPipeByHandle("105", fromCadSelection: true), "应找到 105 号管线");
+                var rec105 = vm.SelectedTreeNode.Record;
+                AssertTrue(rec105.GroupState == PipeAttributeGroupState.PendingCheck, "初始 105 应在【待核查】分组");
+                AssertTrue(vm.TreeNodes[0].ContainsBackingHandle("105"), "待核查节点应包含 105");
+
+                // 2. 手动更新管径 WIDTH=400 -> 105 应即时流转至【待更新】
+                var widthRow = vm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "WIDTH", StringComparison.OrdinalIgnoreCase));
+                widthRow.EditValue = "400";
+                AssertTrue(rec105.GroupState == PipeAttributeGroupState.PendingUpdate,
+                    $"补填 WIDTH=400 后 105 应流转至【待更新】，实际为 {rec105.GroupState}");
+                AssertTrue(vm.TreeNodes[1].ContainsBackingHandle("105") && !vm.TreeNodes[0].ContainsBackingHandle("105"),
+                    "左侧树应即时将 105 从待核查迁移至待更新");
+
+                // 3. 生成 ws 块 -> 105 应进入【已更新】
+                AssertTrue(vm.ExecuteUpsertSelectedBlocks(), "为 105 生成 ws 块应成功");
+                AssertTrue(rec105.HasBoundBlock && rec105.GroupState == PipeAttributeGroupState.Updated,
+                    $"建块后 105 应进入【已更新】，实际为 {rec105.GroupState}");
+                AssertTrue(vm.TreeNodes[2].ContainsBackingHandle("105"), "已更新节点应包含 105");
+
+                // 4. 在【已更新】下右键执行“重置全部字段为自动匹配值” -> WIDTH 恢复缺失，105 应立刻回流至【待核查】且同步图纸块
+                vm.ResetSelectedPipesToAuto();
+                AssertTrue(rec105.GroupState == PipeAttributeGroupState.PendingCheck,
+                    $"重置为自动匹配值后 105 应立即回流至【待核查】，实际仍为 {rec105.GroupState}");
+                AssertTrue(vm.TreeNodes[0].ContainsBackingHandle("105") && !vm.TreeNodes[2].ContainsBackingHandle("105"),
+                    "左侧树应将 105 从已更新立即迁回待核查");
+                AssertTrue(vm.SelectedTreeNode?.Record?.PipeHandle == "105", "迁回待核查后应继续保持 105 选中状态");
+
+                var attrsAfterReset = ReadWsBlockAttributesFromDb(workDb, rec105.BlockId);
+                AssertTrue(attrsAfterReset.TryGetValue("WIDTH", out string cadWidthAfterReset) && string.IsNullOrEmpty(cadWidthAfterReset),
+                    $"重置自动匹配值后图纸 ws 块 WIDTH 应同步清空，实际为 '{cadWidthAfterReset}'");
+
+                // 5. 再次填写 WIDTH=500 -> 因已有绑定块应即时回到【已更新】；单字段 ResetFieldToAuto("WIDTH") -> 再次即时回流【待核查】
+                var widthRow2 = vm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "WIDTH", StringComparison.OrdinalIgnoreCase));
+                widthRow2.EditValue = "500";
+                AssertTrue(rec105.GroupState == PipeAttributeGroupState.Updated && vm.TreeNodes[2].ContainsBackingHandle("105"),
+                    "已有绑定块时重新填回 WIDTH=500 应即时进入【已更新】");
+
+                vm.ResetFieldToAuto("WIDTH");
+                AssertTrue(rec105.GroupState == PipeAttributeGroupState.PendingCheck && vm.TreeNodes[0].ContainsBackingHandle("105"),
+                    "单字段恢复自动匹配值后 105 应即时回流至【待核查】");
             }
         }
 

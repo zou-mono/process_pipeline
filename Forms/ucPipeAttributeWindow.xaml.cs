@@ -1461,7 +1461,7 @@ namespace process_pipeline.Forms
                     ? "人工清空该字段"
                     : $"人工编辑为 \"{trimmedVal}\"";
 
-                if (field.IsRequired && string.IsNullOrWhiteSpace(trimmedVal))
+                if (field.IsRequired && IsMissingRequiredFieldValue(tag, trimmedVal))
                 {
                     field.State = PipeAttributeFieldState.MissingOrConflict;
                 }
@@ -1478,6 +1478,7 @@ namespace process_pipeline.Forms
                 // 策略 A：对于图纸上已存在绑定 ws 块的管线，修改确认后立即实时同步写回图纸属性块（并纳入 Ctrl+Z 撤销栈）
                 Database targetDb = _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
                 var boundRecords = affectedRecords.Where(r => r.HasBoundBlock).ToList();
+                string syncStatusMessage = null;
                 if (targetDb != null && !targetDb.IsDisposed && boundRecords.Count > 0)
                 {
                     try
@@ -1493,11 +1494,11 @@ namespace process_pipeline.Forms
                             explicitTemplateDb: _explicitTemplateDb,
                             explicitTemplateDwgPath: _explicitTemplateDwgPath);
                         session.UndoRedoManager.ExecuteOperation(op);
-                        StatusSummaryText = $"已实时更新 {boundRecords.Count} 个图纸 ws 属性块（{tag}={trimmedVal}）";
+                        syncStatusMessage = $"已实时更新 {boundRecords.Count} 个图纸 ws 属性块（{tag}={trimmedVal}）";
                     }
                     catch (Exception ex)
                     {
-                        StatusSummaryText = $"同步更新 ws 块失败：{ex.Message}";
+                        syncStatusMessage = $"同步更新 ws 块失败：{ex.Message}";
                     }
                     finally
                     {
@@ -1505,7 +1506,29 @@ namespace process_pipeline.Forms
                     }
                 }
 
-                RebuildAttributeRowsForSelection();
+                bool anyGroupChanged = false;
+                foreach (var rec in affectedRecords)
+                {
+                    if (RecalculateRecordGroupState(rec))
+                    {
+                        anyGroupChanged = true;
+                    }
+                }
+
+                if (anyGroupChanged)
+                {
+                    RebuildFilteredTree(preserveSelectedHandle: true);
+                }
+                else
+                {
+                    RebuildAttributeRowsForSelection();
+                }
+
+                if (!string.IsNullOrEmpty(syncStatusMessage))
+                {
+                    StatusSummaryText = syncStatusMessage;
+                }
+
                 FieldValueCommitted?.Invoke(affectedRecords, tag, trimmedVal);
             }
         }
@@ -1573,7 +1596,23 @@ namespace process_pipeline.Forms
             if (affected.Count > 0)
             {
                 SyncBoundBlocksAfterEdit(affected, tag, "恢复自动匹配值");
-                RebuildAttributeRowsForSelection();
+                bool anyGroupChanged = false;
+                foreach (var rec in affected)
+                {
+                    if (RecalculateRecordGroupState(rec))
+                    {
+                        anyGroupChanged = true;
+                    }
+                }
+
+                if (anyGroupChanged)
+                {
+                    RebuildFilteredTree(preserveSelectedHandle: true);
+                }
+                else
+                {
+                    RebuildAttributeRowsForSelection();
+                }
             }
         }
 
@@ -1595,6 +1634,7 @@ namespace process_pipeline.Forms
                         f.Value = f.OriginalAutoValue ?? string.Empty;
                         f.State = f.OriginalAutoState;
                         f.IsManuallyEdited = false;
+                        f.SourceSummary = $"已恢复为自动匹配值：{(string.IsNullOrEmpty(f.Value) ? "空" : f.Value)}";
                         touched = true;
                     }
                 }
@@ -1605,9 +1645,99 @@ namespace process_pipeline.Forms
             if (affected.Count > 0)
             {
                 SyncBoundBlocksAfterEdit(affected, "ALL", "全部恢复自动匹配值");
-                RebuildAttributeRowsForSelection();
+                bool anyGroupChanged = false;
+                foreach (var rec in affected)
+                {
+                    if (RecalculateRecordGroupState(rec))
+                    {
+                        anyGroupChanged = true;
+                    }
+                }
+
+                if (anyGroupChanged)
+                {
+                    RebuildFilteredTree(preserveSelectedHandle: true);
+                }
+                else
+                {
+                    RebuildAttributeRowsForSelection();
+                }
+
                 StatusSummaryText = $"已将 {affected.Count} 条管线重置为前置核查自动匹配值";
             }
+        }
+
+        private static bool IsMissingRequiredFieldValue(string tag, string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return true;
+
+            string trimmed = value.Trim();
+            if (string.Equals(tag, "WIDTH", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(tag, "HEITH", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(tag, "LEN", StringComparison.OrdinalIgnoreCase))
+            {
+                if (double.TryParse(trimmed, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out double num))
+                {
+                    return num <= 1e-6;
+                }
+                return string.Equals(trimmed, "0", StringComparison.Ordinal);
+            }
+
+            return false;
+        }
+
+        private static bool RecalculateRecordGroupState(PipeAttributeRecord rec)
+        {
+            if (rec == null)
+                return false;
+
+            var missingTags = new List<string>();
+            int manualCount = 0;
+
+            if (rec.Fields != null)
+            {
+                foreach (var f in rec.Fields)
+                {
+                    if (f == null)
+                        continue;
+
+                    if (f.IsManuallyEdited)
+                        manualCount++;
+
+                    if (f.State == PipeAttributeFieldState.MissingOrConflict ||
+                        (f.IsRequired && IsMissingRequiredFieldValue(f.Tag, f.Value)))
+                    {
+                        missingTags.Add(f.Tag);
+                    }
+                }
+            }
+
+            PipeAttributeGroupState nextState;
+            string nextSuffix;
+            if (missingTags.Count > 0)
+            {
+                nextState = PipeAttributeGroupState.PendingCheck;
+                nextSuffix = missingTags.Count == 1
+                    ? $"缺{missingTags[0]}"
+                    : $"缺{missingTags[0]}等{missingTags.Count}项";
+            }
+            else if (!rec.HasBoundBlock)
+            {
+                nextState = PipeAttributeGroupState.PendingUpdate;
+                nextSuffix = manualCount > 0 ? $"已改{manualCount}项" : "待建块";
+            }
+            else
+            {
+                nextState = PipeAttributeGroupState.Updated;
+                nextSuffix = $"块[{rec.BlockHandle}]";
+            }
+
+            bool stateChanged = rec.GroupState != nextState;
+            rec.GroupState = nextState;
+            rec.SummarySuffix = nextSuffix;
+            return stateChanged;
         }
 
         private void SyncBoundBlocksAfterEdit(List<PipeAttributeRecord> affectedRecords, string tag, string actionLabel)
@@ -1619,6 +1749,7 @@ namespace process_pipeline.Forms
 
             try
             {
+                _isInternalSessionMutation = true;
                 var session = DocumentSessionManager.GetOrCreateSession(targetDb);
                 var op = new UpsertPipeAttributeBlockOperation(
                     targetDb,
@@ -1631,6 +1762,10 @@ namespace process_pipeline.Forms
             catch (Exception ex)
             {
                 StatusSummaryText = $"同步更新 ws 块失败：{ex.Message}";
+            }
+            finally
+            {
+                _isInternalSessionMutation = false;
             }
         }
 
@@ -1710,12 +1845,7 @@ namespace process_pipeline.Forms
                     {
                         foreach (var rec in targets)
                         {
-                            rec.GroupState = rec.HasBoundBlock
-                                ? (rec.Fields.Any(f => f.IsRequired && string.IsNullOrWhiteSpace(f.Value))
-                                    ? PipeAttributeGroupState.PendingCheck
-                                    : PipeAttributeGroupState.Updated)
-                                : PipeAttributeGroupState.PendingUpdate;
-                            rec.SummarySuffix = rec.HasBoundBlock ? $"块[{rec.BlockHandle}]" : "未建块";
+                            RecalculateRecordGroupState(rec);
                         }
                     });
                 session.UndoRedoManager.ExecuteOperation(op);
