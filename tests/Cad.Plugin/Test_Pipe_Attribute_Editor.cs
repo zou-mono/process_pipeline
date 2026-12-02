@@ -71,6 +71,7 @@ namespace Cad.Plugin
             RunCase("12.9-02 千级管线默认收拢、分批渐进加载、收起回收、搜索自动展开与跨批次跳转校验", TestProgressiveLazyLoadingOnLargeDataset);
             RunCase("12.9-03 真实样图父节点批量建块全量覆盖（不受默认收拢与单批条数截断）校验", TestParentGroupFullBatchTargetUnderPaging);
             RunCase("12.9-04 改值补全与重置自动匹配后左侧树三态分组即时流转回流校验", TestGroupStateReflowOnEditAndResetToAuto);
+            RunCase("12.9-05 核查窗口与属性表双面板程序化选中屏蔽作用域隔离校验", TestDualPaletteProgrammaticSelectionIsolation);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -1403,6 +1404,35 @@ namespace Cad.Plugin
                 AssertTrue(rec105.GroupState == PipeAttributeGroupState.PendingCheck && vm.TreeNodes[0].ContainsBackingHandle("105"),
                     "单字段恢复自动匹配值后 105 应即时回流至【待核查】");
             }
+        }
+
+        private static void TestDualPaletteProgrammaticSelectionIsolation()
+        {
+            AssertTrue(!process_pipeline.Core.CadSelectionSyncBehavior.IsSyncSuppressed,
+                "初始状态不应处于程序化选中屏蔽态");
+
+            using (process_pipeline.Core.CadSelectionSyncBehavior.SuppressSyncScope(trailingCooldownMs: 40))
+            {
+                AssertTrue(process_pipeline.Core.CadSelectionSyncBehavior.IsSyncSuppressed,
+                    "进入 SuppressSyncScope 后 IsSyncSuppressed 应为 true");
+
+                using (process_pipeline.Core.CadSelectionSyncBehavior.SuppressSyncScope(trailingCooldownMs: 0))
+                {
+                    AssertTrue(process_pipeline.Core.CadSelectionSyncBehavior.IsSyncSuppressed,
+                        "嵌套作用域内 IsSyncSuppressed 应保持 true");
+                }
+
+                AssertTrue(process_pipeline.Core.CadSelectionSyncBehavior.IsSyncSuppressed,
+                    "内层作用域退出后外层尚未退出，IsSyncSuppressed 仍应为 true");
+            }
+
+            // 退出瞬间应处于尾随冷却窗口内以吸收 AutoCAD 延迟派发的 ImpliedSelectionChanged
+            AssertTrue(process_pipeline.Core.CadSelectionSyncBehavior.IsSyncSuppressed,
+                "退出后短暂冷却窗口内应继续屏蔽程序化选中回响");
+
+            Thread.Sleep(60);
+            AssertTrue(!process_pipeline.Core.CadSelectionSyncBehavior.IsSyncSuppressed,
+                "冷却窗口结束后应自动恢复正常图面点选同步");
         }
 
         private static string ResolveDataFilePath(string fileName)

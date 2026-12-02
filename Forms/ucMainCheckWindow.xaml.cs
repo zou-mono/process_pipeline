@@ -6128,6 +6128,7 @@ namespace process_pipeline.Forms
             try
             {
                 using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(activeDb))
+                using (CadSelectionSyncBehavior.SuppressSyncScope())
                 {
                     var selector = new SelectByHandleService(activeDb, doc.Editor);
                     var impliedSelectIds = primaryPipeIds.Length > 0 ? primaryPipeIds : validIds;
@@ -6177,6 +6178,7 @@ namespace process_pipeline.Forms
                 if (ConfigManager.IsHeadlessOrSuppressedUi || string.IsNullOrEmpty(doc.CommandInProgress))
                 {
                     using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(doc.Database))
+                    using (CadSelectionSyncBehavior.SuppressSyncScope())
                     {
                         doc.Editor.SetImpliedSelection(Array.Empty<ObjectId>());
                         try { doc.Editor.UpdateScreen(); } catch { }
@@ -6855,7 +6857,7 @@ namespace process_pipeline.Forms
 
         public void OnImpliedSelectionChanged()
         {
-            if (_isSyncingSelection) return;
+            if (_isSyncingSelection || CadSelectionSyncBehavior.IsSyncSuppressed) return;
             if (_grid == null) return;
             var doc = AcadApp.DocumentManager?.MdiActiveDocument;
             if (doc == null || doc.IsDisposed || doc.Database == null || doc.Database.IsDisposed) return;
@@ -6863,7 +6865,7 @@ namespace process_pipeline.Forms
             AcadDb.Database expectedDb = doc.Database;
             _grid.Dispatcher.BeginInvoke(new Action(() =>
             {
-                if (_isSyncingSelection) return;
+                if (_isSyncingSelection || CadSelectionSyncBehavior.IsSyncSuppressed) return;
                 var activeDoc = AcadApp.DocumentManager?.MdiActiveDocument;
                 if (activeDoc == null || activeDoc.IsDisposed || activeDoc.Database == null || activeDoc.Database.IsDisposed)
                     return;

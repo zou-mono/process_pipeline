@@ -54,9 +54,57 @@ namespace process_pipeline.Core
         }
     }
 
-    // Behavior: 处理 CAD 选择同步（支持 MDI 多文档切换自动重绑，Stage 7 Commit 7.4）
+    // Behavior: 处理 CAD 选择同步（支持 MDI 多文档切换自动重绑 + 双面板程序化选择隔离，Stage 7 Commit 7.4）
     public class CadSelectionSyncBehavior : Behavior<UserControl>
     {
+        private static int _programmaticSuppressDepth;
+        private static long _suppressUntilUtcTicks;
+
+        /// <summary>
+        /// 当前是否处于任一面板发起的程序化 CAD 选择屏蔽期内（防止面板调用 SetImpliedSelection 引发另一面板抢占选中与覆写高亮）。
+        /// </summary>
+        public static bool IsSyncSuppressed =>
+            System.Threading.Volatile.Read(ref _programmaticSuppressDepth) > 0 ||
+            DateTime.UtcNow.Ticks < System.Threading.Volatile.Read(ref _suppressUntilUtcTicks);
+
+        /// <summary>
+        /// 开启程序化 CAD 选择同步屏蔽作用域（支持嵌套，退出后保留短暂尾随冷却窗口以吸收 AutoCAD 延迟派发的 ImpliedSelectionChanged）。
+        /// </summary>
+        public static IDisposable SuppressSyncScope(int trailingCooldownMs = 120)
+        {
+            System.Threading.Interlocked.Increment(ref _programmaticSuppressDepth);
+            return new SyncSuppressToken(trailingCooldownMs);
+        }
+
+        private sealed class SyncSuppressToken : IDisposable
+        {
+            private readonly int _trailingCooldownMs;
+            private int _disposed;
+
+            public SyncSuppressToken(int trailingCooldownMs)
+            {
+                _trailingCooldownMs = Math.Max(0, trailingCooldownMs);
+            }
+
+            public void Dispose()
+            {
+                if (System.Threading.Interlocked.Exchange(ref _disposed, 1) != 0)
+                    return;
+
+                if (_trailingCooldownMs > 0)
+                {
+                    long untilTicks = DateTime.UtcNow.AddMilliseconds(_trailingCooldownMs).Ticks;
+                    long prev = System.Threading.Volatile.Read(ref _suppressUntilUtcTicks);
+                    if (untilTicks > prev)
+                    {
+                        System.Threading.Interlocked.Exchange(ref _suppressUntilUtcTicks, untilTicks);
+                    }
+                }
+
+                System.Threading.Interlocked.Decrement(ref _programmaticSuppressDepth);
+            }
+        }
+
         private Autodesk.AutoCAD.ApplicationServices.Document _subscribedDocument;
 
         // 可选：添加属性让 UserControl 自定义逻辑
@@ -149,7 +197,7 @@ namespace process_pipeline.Core
         {
             try
             {
-                if (AssociatedObject == null)
+                if (AssociatedObject == null || IsSyncSuppressed)
                     return;
 
                 // 统一使用非阻塞 BeginInvoke 推迟至 WPF 背景消息队列，严禁在 AutoCAD 选择集事件内同步阻塞 Dispatcher.Invoke
@@ -157,6 +205,9 @@ namespace process_pipeline.Core
                 {
                     try
                     {
+                        if (IsSyncSuppressed)
+                            return;
+
                         ICommand cmd = OnCadSelectionChanged;
                         if (cmd != null && cmd.CanExecute(null))
                         {

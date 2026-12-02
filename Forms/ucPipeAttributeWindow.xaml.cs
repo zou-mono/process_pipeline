@@ -1789,8 +1789,11 @@ namespace process_pipeline.Forms
                     if (doc.Database.TryGetObjectId(new Handle(handleVal), out ObjectId srcId) &&
                         !srcId.IsNull && srcId.IsValid && !srcId.IsErased)
                     {
-                        var selector = new SelectByHandleService(doc.Database, doc.Editor);
-                        selector.SelectByHandles(new[] { srcId }, bZoomToExtent: true);
+                        using (CadSelectionSyncBehavior.SuppressSyncScope())
+                        {
+                            var selector = new SelectByHandleService(doc.Database, doc.Editor);
+                            selector.SelectByHandles(new[] { srcId }, bZoomToExtent: true);
+                        }
                         StatusSummaryText = $"已定位至来源对象 [{row.SourceHandle}]";
                     }
                     else
@@ -2021,12 +2024,15 @@ namespace process_pipeline.Forms
                     };
                     GraphicManager.DrawIssueHighlights(doc.Database, new[] { issuePreview });
 
-                    // 2. 选中并按需缩放跳转至管线空间范围
-                    var selector = new SelectByHandleService(doc.Database, doc.Editor);
-                    var extraZoomIds = record.HasBoundBlock && !record.BlockId.IsNull && record.BlockId.IsValid && !record.BlockId.IsErased
-                        ? new[] { record.BlockId }
-                        : null;
-                    selector.SelectByHandles(new[] { record.PipeId }, bZoomToExtent: zoomToExtents, additionalZoomObjs: extraZoomIds);
+                    // 2. 选中并按需缩放跳转至管线空间范围（屏蔽跨面板 ImpliedSelectionChanged 回响，防止核查窗口抢占选中与覆写高亮）
+                    using (CadSelectionSyncBehavior.SuppressSyncScope())
+                    {
+                        var selector = new SelectByHandleService(doc.Database, doc.Editor);
+                        var extraZoomIds = record.HasBoundBlock && !record.BlockId.IsNull && record.BlockId.IsValid && !record.BlockId.IsErased
+                            ? new[] { record.BlockId }
+                            : null;
+                        selector.SelectByHandles(new[] { record.PipeId }, bZoomToExtent: zoomToExtents, additionalZoomObjs: extraZoomIds);
+                    }
                 }
             }
             catch (Exception ex)
@@ -2041,7 +2047,7 @@ namespace process_pipeline.Forms
 
         private void OnCadImpliedSelectionChanged()
         {
-            if (_isSyncingTreeToCad || ConfigManager.IsHeadlessOrSuppressedUi)
+            if (_isSyncingTreeToCad || CadSelectionSyncBehavior.IsSyncSuppressed || ConfigManager.IsHeadlessOrSuppressedUi)
                 return;
 
             Document doc = AcadApp.DocumentManager?.MdiActiveDocument;
