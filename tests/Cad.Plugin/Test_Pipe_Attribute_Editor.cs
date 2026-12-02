@@ -669,9 +669,14 @@ namespace Cad.Plugin
                             attColorByTag[att.Tag.Trim()] = (short)att.ColorIndex;
                         }
                     }
+                    AssertTrue(PipeAttributeColorCodec.AciAutoMatched == 2, "自动识别状态 ACI 应为 2（黄色）");
+                    AssertTrue(PipeAttributeVisualPalette.GetStateDisplayName(PipeAttributeFieldState.Inherited) == "继承上版数据",
+                        "继承状态中文文案应为'继承上版数据'");
+                    AssertTrue(PipeAttributeVisualPalette.GetStateDisplayName(PipeAttributeFieldState.AutoMatched) == "自动识别待核查",
+                        "自动识别状态中文文案应为'自动识别待核查'");
                     AssertTrue(attColorByTag["WIDTH"] == PipeAttributeColorCodec.AciMissing, $"WIDTH 应为 ACI 1，实际 {attColorByTag["WIDTH"]}");
-                    AssertTrue(attColorByTag["PD"] == PipeAttributeColorCodec.AciDefaultPending, $"PD 应为 ACI 40，实际 {attColorByTag["PD"]}");
-                    AssertTrue(attColorByTag["LEN"] == PipeAttributeColorCodec.AciAutoMatched, $"LEN 应为 ACI 3，实际 {attColorByTag["LEN"]}");
+                    AssertTrue(attColorByTag["PD"] == PipeAttributeColorCodec.AciDefaultPending, $"PD 应为 ACI 30，实际 {attColorByTag["PD"]}");
+                    AssertTrue(attColorByTag["LEN"] == PipeAttributeColorCodec.AciAutoMatched, $"LEN 应为 ACI 2，实际 {attColorByTag["LEN"]}");
                     AssertTrue(attColorByTag["TYPE"] == PipeAttributeColorCodec.AciInherited, $"TYPE 应为 ACI 8，实际 {attColorByTag["TYPE"]}");
 
                     // 校验 ws 块定义内非文字几何图元已适配 ByBlock
@@ -685,7 +690,7 @@ namespace Cad.Plugin
                     }
                 }
 
-                // 消除缺项 -> 整块应降级为橙 ACI 40；消除默认项 -> 绿 ACI 3；全部继承 -> 灰 ACI 8
+                // 消除缺项 -> 整块应降级为橙 ACI 30；消除默认项 -> 黄 ACI 2；全部继承 -> 灰 ACI 8
                 rec.GetField("WIDTH").Value = "600";
                 rec.GetField("WIDTH").State = PipeAttributeFieldState.AutoMatched;
                 PipeAttributeBlockService.UpsertPipeBlock(workDb, rec);
@@ -693,7 +698,7 @@ namespace Cad.Plugin
                 {
                     var br = (BlockReference)tr.GetObject(rec.BlockId, OpenMode.ForRead);
                     AssertTrue(br.ColorIndex == PipeAttributeColorCodec.AciDefaultPending,
-                        $"仅剩默认待补项时整块颜色应为 ACI 40，实际为 ACI {br.ColorIndex}");
+                        $"仅剩默认待补项时整块颜色应为 ACI 30，实际为 ACI {br.ColorIndex}");
                 }
 
                 rec.GetField("PD").Value = "2.5";
@@ -703,7 +708,7 @@ namespace Cad.Plugin
                 {
                     var br = (BlockReference)tr.GetObject(rec.BlockId, OpenMode.ForRead);
                     AssertTrue(br.ColorIndex == PipeAttributeColorCodec.AciAutoMatched,
-                        $"仅剩自动匹配待核查项时整块颜色应为 ACI 3，实际为 ACI {br.ColorIndex}");
+                        $"仅剩自动识别待核查项时整块颜色应为 ACI 2，实际为 ACI {br.ColorIndex}");
                 }
 
                 foreach (var f in rec.Fields) f.State = PipeAttributeFieldState.Inherited;
@@ -712,7 +717,7 @@ namespace Cad.Plugin
                 {
                     var br = (BlockReference)tr.GetObject(rec.BlockId, OpenMode.ForRead);
                     AssertTrue(br.ColorIndex == PipeAttributeColorCodec.AciInherited,
-                        $"全部为直接继承无修改时整块颜色应为 ACI 8，实际为 ACI {br.ColorIndex}");
+                        $"全部为继承上版数据无修改时整块颜色应为 ACI 8，实际为 ACI {br.ColorIndex}");
                 }
             }
         }

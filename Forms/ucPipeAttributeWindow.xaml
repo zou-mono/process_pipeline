@@ -629,13 +629,13 @@
 
         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="6,0,0,0">
           <Rectangle Width="8" Height="8" Fill="#FF9AA2AC" VerticalAlignment="Center" Margin="0,0,2,0"/>
-          <TextBlock Text="继承" FontSize="11" VerticalAlignment="Center" Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}" Margin="0,0,6,0"/>
-          <Rectangle Width="8" Height="8" Fill="#FF3CC978" VerticalAlignment="Center" Margin="0,0,2,0"/>
-          <TextBlock Text="自动" FontSize="11" VerticalAlignment="Center" Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}" Margin="0,0,6,0"/>
-          <Rectangle Width="8" Height="8" Fill="#FFE59933" VerticalAlignment="Center" Margin="0,0,2,0"/>
-          <TextBlock Text="默认" FontSize="11" VerticalAlignment="Center" Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}" Margin="0,0,6,0"/>
+          <TextBlock Text="继承上版数据" FontSize="10.5" VerticalAlignment="Center" Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}" Margin="0,0,5,0"/>
+          <Rectangle Width="8" Height="8" Fill="#FFF2D024" VerticalAlignment="Center" Margin="0,0,2,0"/>
+          <TextBlock Text="自动识别" FontSize="10.5" VerticalAlignment="Center" Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}" Margin="0,0,5,0"/>
+          <Rectangle Width="8" Height="8" Fill="#FFF07C28" VerticalAlignment="Center" Margin="0,0,2,0"/>
+          <TextBlock Text="默认" FontSize="10.5" VerticalAlignment="Center" Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}" Margin="0,0,5,0"/>
           <Rectangle Width="8" Height="8" Fill="#FFF14C4C" VerticalAlignment="Center" Margin="0,0,2,0"/>
-          <TextBlock Text="缺项" FontSize="11" VerticalAlignment="Center" Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}"/>
+          <TextBlock Text="缺项" FontSize="10.5" VerticalAlignment="Center" Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}"/>
         </StackPanel>
       </Grid>
     </Border>

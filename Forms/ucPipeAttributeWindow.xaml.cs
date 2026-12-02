@@ -1943,18 +1943,18 @@ namespace process_pipeline.Forms
     }
 
     /// <summary>
-    /// 管线属性四色视觉画刷表（深浅主题高对比度自适应，与 CAD 图纸 ACI 8/3/40/1 语义同源）。
+    /// 管线属性四色视觉画刷表（深浅主题高对比度自适应，与 CAD 图纸 ACI 8/2/30/1 语义同源）。
     /// </summary>
     public static class PipeAttributeVisualPalette
     {
         public static readonly SolidColorBrush InheritedAccentBrush = FreezeBrush(Color.FromRgb(0x9A, 0xA2, 0xAC));
-        public static readonly SolidColorBrush AutoMatchedAccentBrush = FreezeBrush(Color.FromRgb(0x3C, 0xC9, 0x78));
-        public static readonly SolidColorBrush DefaultPendingAccentBrush = FreezeBrush(Color.FromRgb(0xE5, 0x99, 0x33));
+        public static readonly SolidColorBrush AutoMatchedAccentBrush = FreezeBrush(Color.FromRgb(0xF2, 0xD0, 0x24));
+        public static readonly SolidColorBrush DefaultPendingAccentBrush = FreezeBrush(Color.FromRgb(0xF0, 0x7C, 0x28));
         public static readonly SolidColorBrush MissingAccentBrush = FreezeBrush(Color.FromRgb(0xF1, 0x4C, 0x4C));
 
         private static readonly SolidColorBrush InheritedBgBrush = FreezeBrush(Color.FromArgb(0x00, 0x00, 0x00, 0x00));
-        private static readonly SolidColorBrush AutoMatchedBgBrush = FreezeBrush(Color.FromArgb(0x28, 0x3C, 0xC9, 0x78));
-        private static readonly SolidColorBrush DefaultPendingBgBrush = FreezeBrush(Color.FromArgb(0x28, 0xE5, 0x99, 0x33));
+        private static readonly SolidColorBrush AutoMatchedBgBrush = FreezeBrush(Color.FromArgb(0x2C, 0xF2, 0xD0, 0x24));
+        private static readonly SolidColorBrush DefaultPendingBgBrush = FreezeBrush(Color.FromArgb(0x2A, 0xF0, 0x7C, 0x28));
         private static readonly SolidColorBrush MissingBgBrush = FreezeBrush(Color.FromArgb(0x30, 0xF1, 0x4C, 0x4C));
 
         private static readonly SolidColorBrush InheritedFgDark = FreezeBrush(Color.FromRgb(0xC8, 0xCE, 0xD4));
@@ -2004,10 +2004,10 @@ namespace process_pipeline.Forms
         {
             switch (state)
             {
-                case PipeAttributeFieldState.AutoMatched: return "自动匹配待核查";
+                case PipeAttributeFieldState.AutoMatched: return "自动识别待核查";
                 case PipeAttributeFieldState.DefaultPending: return "默认占位待补全";
                 case PipeAttributeFieldState.MissingOrConflict: return "无法自动匹配/缺项";
-                default: return "直接继承无修改";
+                default: return "继承上版数据";
             }
         }
 

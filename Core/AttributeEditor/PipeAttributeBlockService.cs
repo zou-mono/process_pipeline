@@ -16,9 +16,9 @@ namespace process_pipeline.Core.AttributeEditor
     /// </summary>
     public static class PipeAttributeColorCodec
     {
-        public const short AciInherited = 8;       // 中灰：直接继承无修改
-        public const short AciAutoMatched = 3;     // 亮绿：自动匹配成功待核查
-        public const short AciDefaultPending = 40; // 琥珀橙黄：仅填默认值待补全
+        public const short AciInherited = 8;       // 中灰：继承上版数据（无修改）
+        public const short AciAutoMatched = 2;     // 亮黄：自动识别待核查（提醒人工审核）
+        public const short AciDefaultPending = 30; // 鲜橙：仅填默认值待补全
         public const short AciMissing = 1;         // 警示红：有问题无法自动匹配
 
         public static short ToAci(PipeAttributeFieldState state)
@@ -39,7 +39,7 @@ namespace process_pipeline.Core.AttributeEditor
 
         /// <summary>
         /// 按最需人工关注优先级聚合整块 ws 属性块参考颜色：
-        /// 无法自动匹配（红 ACI 1）＞ 默认待补全（橙 ACI 40）＞ 自动匹配待核查（绿 ACI 3）＞ 直接继承无修改（灰 ACI 8）。
+        /// 无法自动匹配（红 ACI 1）＞ 默认待补全（橙 ACI 30）＞ 自动识别待核查（黄 ACI 2）＞ 继承上版数据无修改（灰 ACI 8）。
         /// </summary>
         public static PipeAttributeFieldState ResolveBlockRollupState(IEnumerable<PipeAttributeFieldEntry> fields)
         {
