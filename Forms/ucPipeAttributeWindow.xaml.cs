@@ -2683,11 +2683,11 @@ namespace process_pipeline.Forms
                 }
             }
 
-            // 在“仅显示选中管线”模式下自动展开非空分组直接罗列选中管线；
-            // 或关键字精确搜索命中较少（<= 50 条）时自动展开命中的非空分组，方便直接浏览
+            // 在“仅显示选中管线”模式或关键字搜索有命中结果时，自动展开命中的非空分组直接列出匹配管线
+            // （每个分组仍按 TreePageSize 分批渐进加载首批节点，兼顾大量命中时的瞬时可见与零卡顿）
             bool shouldAutoExpand =
-                (_isShowSelectedOnly && shown > 0 && shown <= Math.Max(AutoExpandSearchThreshold, TreePageSize)) ||
-                (!string.IsNullOrWhiteSpace(_searchKeyword) && shown > 0 && shown <= AutoExpandSearchThreshold);
+                (_isShowSelectedOnly && shown > 0) ||
+                (!string.IsNullOrWhiteSpace(_searchKeyword) && shown > 0);
             if (shouldAutoExpand)
             {
                 foreach (var grp in TreeNodes)
@@ -2814,38 +2814,57 @@ namespace process_pipeline.Forms
 
             if (!string.IsNullOrWhiteSpace(_searchKeyword))
             {
-                string kw = _searchKeyword.Trim();
-                bool match =
-                    (rec.PipeHandle != null && rec.PipeHandle.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0) ||
-                    (rec.LayerName != null && rec.LayerName.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0) ||
-                    (rec.BlockHandle != null && rec.BlockHandle.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0) ||
-                    (rec.SummarySuffix != null && rec.SummarySuffix.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0);
-
-                if (!match && rec.Fields != null)
+                string[] tokens = _searchKeyword.Split(new[] { ' ', '\t', '　' }, StringSplitOptions.RemoveEmptyEntries);
+                foreach (string kw in tokens)
                 {
-                    match = rec.Fields.Any(f =>
-                    {
-                        if (f == null) return false;
-                        if ((f.Value != null && f.Value.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0) ||
-                            (f.Tag != null && f.Tag.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0))
-                            return true;
-
-                        if (PipeAttributeSchemaReader.IsCategoryField(f.Tag))
-                        {
-                            string uiText = PipeAttributeSchemaReader.FormatForUiDisplay(f.Tag, f.Value);
-                            if (!string.IsNullOrEmpty(uiText) &&
-                                uiText.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0)
-                                return true;
-                        }
+                    if (!MatchesSingleSearchToken(rec, kw))
                         return false;
-                    });
                 }
-
-                if (!match)
-                    return false;
             }
 
             return true;
+        }
+
+        private static bool MatchesSingleSearchToken(PipeAttributeRecord rec, string kw)
+        {
+            if (rec == null || string.IsNullOrEmpty(kw))
+                return true;
+
+            if ((rec.PipeHandle != null && rec.PipeHandle.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                (rec.LayerName != null && rec.LayerName.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                (rec.BlockHandle != null && rec.BlockHandle.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                (rec.SummarySuffix != null && rec.SummarySuffix.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                return true;
+            }
+
+            if (rec.Fields == null)
+                return false;
+
+            // 仅匹配属性真实值与分类显示中文（不匹配固定英文属性代号 Tag，避免输入单字母/列名时全量误命中）
+            return rec.Fields.Any(f =>
+            {
+                if (f == null)
+                    return false;
+
+                if (!string.IsNullOrEmpty(f.Value) &&
+                    f.Value.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+
+                if (PipeAttributeSchemaReader.IsCategoryField(f.Tag))
+                {
+                    string uiText = PipeAttributeSchemaReader.FormatForUiDisplay(f.Tag, f.Value);
+                    if (!string.IsNullOrEmpty(uiText) &&
+                        uiText.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            });
         }
 
         public event PropertyChangedEventHandler PropertyChanged;

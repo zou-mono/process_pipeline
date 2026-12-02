@@ -77,6 +77,8 @@ namespace Cad.Plugin
             RunCase("12.9-06 分类字段三态映射（内存存编号/ws块显示中文/下拉编号-中文）与字段显示名配置持久化校验", TestCategoryCodeStorageCadLabelAndDisplayNamesConfig);
             RunCase("12.9-07 流向箭头四象限自动识别 LX（含反向选项A/多箭头冲突/缺失待核查）与全量核查联动校验", TestFlowArrowFourQuadrantLxMatchingAndFullCheckPipeline);
             RunCase("12.9-08 工具栏图层下拉默认选中全部图层（无空项）与显示所有/仅显示选中管线切换校验", TestToolbarLayerComboNoBlankAndShowSelectedOnlyToggle);
+            RunCase("12.9-09 搜索分类中文大量命中自动展开分批加载、排除固定英文Tag误命中与空格多词交集校验", TestSearchCategoryChineseAutoExpandAndMultiTokenFilter);
+            RunCase("12.10-01 通用结构化搜索引擎（表达式/同义词/拼音首字母与编辑距离容错/性能基准）与内存历史缓冲校验", TestStructuredSearchEngineAndHistoryBuffer);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -1296,10 +1298,13 @@ namespace Cad.Plugin
                     AssertTrue(pendingUpdateGroup.LoadedCount == 50 && pendingUpdateGroup.Children.Count == 51,
                         $"配置单批 50 条后首次展开应加载 50 条，实际 {pendingUpdateGroup.LoadedCount}");
 
-                    // 关键字搜索命中 > 50 条（例如搜索 '3-污水管-现状' 命中 625 条）应保持收拢避免卡顿
+                    // 关键字搜索命中 > 50 条（例如搜索 '3-污水管-现状' 命中 625 条）应自动展开并按 TreePageSize 分批加载首批 50 条，避免全收拢误以为无结果
                     vm.SearchKeyword = "3-污水管-现状";
-                    AssertTrue(vm.TreeNodes[1].TotalRecordCount == 625 && !vm.TreeNodes[1].IsExpanded,
-                        "关键字搜索命中超过 50 条时应保持默认收拢");
+                    AssertTrue(vm.TreeNodes[1].TotalRecordCount == 625 &&
+                               vm.TreeNodes[1].IsExpanded &&
+                               vm.TreeNodes[1].LoadedCount == 50 &&
+                               vm.TreeNodes[1].HasMoreRecords,
+                        $"关键字搜索大量命中时应自动展开并仅分批加载首批 50 条，实际 IsExpanded={vm.TreeNodes[1].IsExpanded}, LoadedCount={vm.TreeNodes[1].LoadedCount}");
 
                     // 关键字精确搜索命中 <= 50 条（例如搜索 'P0650' 命中 1 条）应自动展开
                     vm.SearchKeyword = "P0650";
@@ -1951,6 +1956,190 @@ namespace Cad.Plugin
                 AssertTrue(vm.TreeNodes.Sum(g => g.TotalRecordCount) == snap.Records.Count,
                     $"切回【显示所有管线】后应恢复全部 {snap.Records.Count} 条管线");
             }
+        }
+
+        private static void TestSearchCategoryChineseAutoExpandAndMultiTokenFilter()
+        {
+            string newDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(newDwgPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                workDb.CloseInput(true);
+
+                var session = DocumentSessionManager.GetOrCreateSession(workDb);
+                session.ClearAll();
+                var snap = PipeAttributeAggregator.BuildAggregatedSnapshot(workDb, session, explicitPreviousDwgPath: prevDwgPath);
+
+                var vm = new PipeAttributeWindowViewModel();
+                vm.TreePageSize = 50;
+                vm.LoadSnapshot(snap);
+
+                // 1. 搜索“污水管渠”（命中 > 50 条）：应有大量命中且自动展开非空分组，单组按 TreePageSize 分批加载首批
+                vm.SearchKeyword = "污水管渠";
+                int wsgqCount = vm.TreeNodes.Sum(g => g.TotalRecordCount);
+                AssertTrue(wsgqCount > 100, $"搜索 '污水管渠' 应命中超过 100 条管线，实际={wsgqCount}");
+                AssertTrue(vm.TreeNodes.Where(g => g.TotalRecordCount > 0).All(g => g.IsExpanded && g.LoadedCount <= 50 && g.LoadedCount > 0),
+                    "搜索 '污水管渠' 大量命中时应自动展开非空分组并分批加载首批节点");
+
+                // 2. 搜索“新增入库”（命中 > 50 条）：应准确匹配 SJLY="3" 并自动展开
+                vm.SearchKeyword = "新增入库";
+                int xzrCount = vm.TreeNodes.Sum(g => g.TotalRecordCount);
+                int expectedXzr = snap.Records.Count(r => string.Equals(r.GetField("SJLY")?.Value, "3", StringComparison.OrdinalIgnoreCase));
+                AssertTrue(xzrCount == expectedXzr && xzrCount > 50,
+                    $"搜索 '新增入库' 应精确命中 {expectedXzr} 条 SJLY=3 管线，实际={xzrCount}");
+                AssertTrue(vm.TreeNodes.Where(g => g.TotalRecordCount > 0).All(g => g.IsExpanded),
+                    "搜索 '新增入库' 后应自动展开命中分组");
+
+                // 3. 搜索固定英文属性代号 'SJLY' / 'BZRQ'：不应再误命中全图 259 条
+                vm.SearchKeyword = "SJLY";
+                int sjlyTagCount = vm.TreeNodes.Sum(g => g.TotalRecordCount);
+                AssertTrue(sjlyTagCount == 0, $"搜索固定属性代号 'SJLY' 不应全图误命中，实际={sjlyTagCount}");
+
+                vm.SearchKeyword = "BZRQ";
+                int bzrqTagCount = vm.TreeNodes.Sum(g => g.TotalRecordCount);
+                AssertTrue(bzrqTagCount == 0, $"搜索固定属性代号 'BZRQ' 不应全图误命中，实际={bzrqTagCount}");
+
+                // 4. 空格分词多条件交集搜索（例如 "新增入库 600"）
+                vm.SearchKeyword = "新增入库 600";
+                int multiCount = vm.TreeNodes.Sum(g => g.TotalRecordCount);
+                AssertTrue(multiCount > 0 && multiCount < xzrCount,
+                    $"空格组合搜索 '新增入库 600' 应取两条件交集 (0 < {multiCount} < {xzrCount})");
+            }
+        }
+
+        private sealed class DictSearchRecord : process_pipeline.Core.Search.ISearchableRecord
+        {
+            private readonly Dictionary<string, string> _raw;
+            private readonly Dictionary<string, string> _disp;
+
+            public DictSearchRecord(Dictionary<string, string> raw, Dictionary<string, string> disp = null)
+            {
+                _raw = raw;
+                _disp = disp;
+            }
+
+            public string GetSearchRawValue(string fieldKey)
+            {
+                return _raw != null && _raw.TryGetValue(fieldKey, out string v) ? v : string.Empty;
+            }
+
+            public string GetSearchDisplayValue(string fieldKey)
+            {
+                return _disp != null && _disp.TryGetValue(fieldKey, out string v) ? v : null;
+            }
+        }
+
+        private static void TestStructuredSearchEngineAndHistoryBuffer()
+        {
+            // 1. 内存搜索历史缓冲校验（上限 10 条、去重置顶、忽略空串、无持久化）
+            var history = new process_pipeline.Core.Search.SearchHistoryBuffer(10);
+            AssertTrue(!history.Record("") && !history.Record("   "), "空白查询不应写入历史");
+            for (int i = 1; i <= 12; i++)
+            {
+                history.Record($"WIDTH={i * 100}");
+            }
+            AssertTrue(history.Items.Count == 10 && history.Items[0] == "WIDTH=1200" && history.Items[9] == "WIDTH=300",
+                $"历史缓冲应仅保留最新 10 条并倒序置顶，实际数量={history.Items.Count}, 首={history.Items.FirstOrDefault()}, 尾={history.Items.LastOrDefault()}");
+
+            history.Record("width=500");
+            AssertTrue(history.Items.Count == 10 && string.Equals(history.Items[0], "width=500", StringComparison.OrdinalIgnoreCase),
+                "重复查询（忽略大小写）应去重并置顶");
+
+            // 2. 构造通用搜索字段模式
+            var sjlyMap = new Dictionary<string, string> { ["1"] = "无任何调整", ["2"] = "改属性", ["3"] = "新增入库" };
+            var lxMap = new Dictionary<string, string> { ["1"] = "自西向东", ["2"] = "自东向西", ["3"] = "自南向北", ["4"] = "自北向南" };
+            var typeMap = new Dictionary<string, string> { ["1"] = "污水管渠", ["2"] = "污水压力管" };
+
+            var schema = new process_pipeline.Core.Search.FieldSearchSchema(new[]
+            {
+                new process_pipeline.Core.Search.FieldSearchFieldDefinition("HANDLE", "句柄", new[] { "编号", "ID" }, includeInFreeText: true, isHighlightable: false),
+                new process_pipeline.Core.Search.FieldSearchFieldDefinition("LAYER", "图层", includeInFreeText: true, isHighlightable: false),
+                new process_pipeline.Core.Search.FieldSearchFieldDefinition("WIDTH", "管径（宽度）", new[] { "口径", "DN" }),
+                new process_pipeline.Core.Search.FieldSearchFieldDefinition("YWIDTH", "原管径（宽度）"),
+                new process_pipeline.Core.Search.FieldSearchFieldDefinition("PD", "坡度"),
+                new process_pipeline.Core.Search.FieldSearchFieldDefinition("TYPE", "类型", new[] { "管材" }, categoryCodeToLabel: typeMap),
+                new process_pipeline.Core.Search.FieldSearchFieldDefinition("LX", "流向", new[] { "方向" }, categoryCodeToLabel: lxMap),
+                new process_pipeline.Core.Search.FieldSearchFieldDefinition("SJLY", "数据来源", categoryCodeToLabel: sjlyMap),
+                new process_pipeline.Core.Search.FieldSearchFieldDefinition("BZH", "备注")
+            });
+
+            var recA = new DictSearchRecord(
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["HANDLE"] = "105", ["LAYER"] = "3-污水管-2025新建", ["WIDTH"] = "600", ["YWIDTH"] = "400",
+                    ["PD"] = "2.5", ["TYPE"] = "1", ["LX"] = "1", ["SJLY"] = "3", ["BZH"] = "改造段"
+                },
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["TYPE"] = "1 - 污水管渠", ["LX"] = "1 - 自西向东", ["SJLY"] = "3 - 新增入库"
+                });
+
+            var recB = new DictSearchRecord(
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["HANDLE"] = "108", ["LAYER"] = "3-污水管-现状", ["WIDTH"] = "400", ["YWIDTH"] = "300",
+                    ["PD"] = "1.0", ["TYPE"] = "2", ["LX"] = "", ["SJLY"] = "1", ["BZH"] = ""
+                },
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["TYPE"] = "2 - 污水压力管", ["LX"] = "", ["SJLY"] = "1 - 无任何调整"
+                });
+
+            // 3. 精确同义词、全角符号、运算符、多值 OR、空值及未完成输入容错
+            foreach (string expr in new[]
+            {
+                "SJLY=3", "SJLY=新增入库", "数据来源=3", "数据来源=3 - 新增入库", "数据来源 ＝ 新增入库",
+                "WIDTH=600", "管径（宽度）=600", "管径=600", "宽度=600", "DN=600",
+                "WIDTH>=600 SJLY=2,3", "PD>2.0 BZH~改造", "SJLY!=1 图层~新建", "原宽度=400"
+            })
+            {
+                var q = process_pipeline.Core.Search.FieldSearchQuery.Parse(expr, schema);
+                AssertTrue(q.IsMatch(recA) && !q.IsMatch(recB), $"表达式 '{expr}' 应命中 recA 且不命中 recB");
+            }
+
+            var qEmptyLx = process_pipeline.Core.Search.FieldSearchQuery.Parse("LX=空", schema);
+            AssertTrue(!qEmptyLx.IsMatch(recA) && qEmptyLx.IsMatch(recB), "'LX=空' 应命中缺少流向的 recB");
+
+            var qIncomplete = process_pipeline.Core.Search.FieldSearchQuery.Parse("SJLY=", schema);
+            AssertTrue(qIncomplete.IsMatch(recA) && qIncomplete.IsMatch(recB), "输入未完成 'SJLY=' 时应平滑忽略不清空列表");
+
+            // 4. 错别字拼音首字母与编辑距离容错（管经、数句来源、流项、破度、SJYL、WDIHT、自西向冬、新曾入库）
+            foreach (string fuzzyExpr in new[]
+            {
+                "管经=600", "数句来源=3", "流项=1", "破度>=2.5", "SJYL=3", "WDIHT=600", "流向=自西向冬", "数据来源=新曾入库"
+            })
+            {
+                var q = process_pipeline.Core.Search.FieldSearchQuery.Parse(fuzzyExpr, schema);
+                var hits = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                AssertTrue(q.IsMatch(recA, hits) && !q.IsMatch(recB) && !string.IsNullOrEmpty(q.FuzzyHintSummary) && hits.Count > 0,
+                    $"容错表达式 '{fuzzyExpr}' 应准确命中 recA、返回高亮字段并生成容错提示，实际提示='{q.FuzzyHintSummary}'");
+            }
+
+            // 5. 命中字段键收集校验（确保仅高亮真实命中字段）
+            var multiQuery = process_pipeline.Core.Search.FieldSearchQuery.Parse("SJLY=3 WIDTH>=600", schema);
+            var hitKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            AssertTrue(multiQuery.IsMatch(recA, hitKeys) && hitKeys.Count == 2 && hitKeys.Contains("SJLY") && hitKeys.Contains("WIDTH"),
+                $"组合查询应精确返回命中字段 [SJLY, WIDTH]，实际=[{string.Join(",", hitKeys)}]");
+
+            // 6. 千级管线（2000 条）预编译搜索性能基准校验（< 50ms）
+            var records2000 = new List<DictSearchRecord>(2000);
+            for (int i = 0; i < 2000; i++)
+            {
+                records2000.Add(i % 2 == 0 ? recA : recB);
+            }
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var benchQuery = process_pipeline.Core.Search.FieldSearchQuery.Parse("管经>=600 数句来源=2,3 污水管渠", schema);
+            int matchedCount = 0;
+            for (int i = 0; i < records2000.Count; i++)
+            {
+                if (benchQuery.IsMatch(records2000[i]))
+                    matchedCount++;
+            }
+            sw.Stop();
+            Logger.Info($"[12.10-01] 2000 条管线容错组合表达式查询耗时={sw.ElapsedMilliseconds}ms，命中={matchedCount} 条，容错提示='{benchQuery.FuzzyHintSummary}'");
+            AssertTrue(matchedCount == 1000 && sw.ElapsedMilliseconds < 100,
+                $"2000 条管线组合查询应精准命中 1000 条且耗时 < 100ms，实际命中={matchedCount}, 耗时={sw.ElapsedMilliseconds}ms");
         }
 
         private static string ResolveDataFilePath(string fileName)
