@@ -591,7 +591,8 @@ namespace process_pipeline.Core.Config
             {
                 ["TYPE"] = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
                 {
-                    ["1"] = "污水管渠"
+                    ["1"] = "污水管渠",
+                    ["2"] = "污水压力管"
                 },
                 ["GHZT"] = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
                 {

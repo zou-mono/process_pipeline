@@ -1471,8 +1471,8 @@ namespace Cad.Plugin
             var lxOpts = PipeAttributeSchemaReader.GetFieldSuggestions("LX");
             var sjlyOpts = PipeAttributeSchemaReader.GetFieldSuggestions("SJLY");
 
-            AssertTrue(typeOpts != null && typeOpts.Count == 1 && typeOpts[0] == "1 - 污水管渠",
-                $"TYPE 默认下拉项预期 ['1 - 污水管渠']，实际 [{string.Join(", ", typeOpts ?? Array.Empty<string>())}]");
+            AssertTrue(typeOpts != null && typeOpts.SequenceEqual(new[] { "1 - 污水管渠", "2 - 污水压力管" }),
+                $"TYPE 默认下拉项预期 ['1 - 污水管渠', '2 - 污水压力管']，实际 [{string.Join(", ", typeOpts ?? Array.Empty<string>())}]");
             AssertTrue(ghztOpts != null && ghztOpts.SequenceEqual(new[] { "1 - 规划新建", "2 - 规划改建", "3 - 待补测现状管" }),
                 $"GHZT 下拉项不符：{string.Join(", ", ghztOpts ?? Array.Empty<string>())}");
             AssertTrue(lxOpts != null && lxOpts.SequenceEqual(new[] { "1 - 自西向东", "2 - 自东向西", "3 - 自南向北", "4 - 自北向南" }),
@@ -1480,7 +1480,7 @@ namespace Cad.Plugin
             AssertTrue(sjlyOpts != null && sjlyOpts.SequenceEqual(new[] { "1 - 无任何调整", "2 - 改属性", "3 - 新增入库" }),
                 $"SJLY 下拉项不符：{string.Join(", ", sjlyOpts ?? Array.Empty<string>())}");
 
-            // 3. 真实图纸端到端校验：下拉选 "编号 - 中文" -> 内部存编号 -> 图纸 ws 块写中文 -> 关图重读还原为内部编号
+            // 3. 真实图纸端到端校验：默认 TYPE=1，下拉选 "编号 - 中文" -> 内部存编号 -> 图纸 ws 块写中文 -> 关图重读还原为内部编号
             string planDwgPath = ResolveDataFilePath("新版数据.dwg");
             string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
             using (var workDb = new Database(false, true))
@@ -1492,20 +1492,23 @@ namespace Cad.Plugin
                 vm.LoadFromDatabase(workDb, null, prevDwgPath);
                 AssertTrue(vm.SelectPipeByHandle("105", fromCadSelection: true), "应找到 105 号管线");
                 var rec105 = vm.SelectedTreeNode.Record;
+                AssertTrue(rec105.GetField("TYPE").Value == "1", $"新建/默认管线 TYPE 应默认为 '1'（污水管渠），实际 '{rec105.GetField("TYPE").Value}'");
 
                 vm.CurrentAttributeRows.First(r => r.Tag == "WIDTH").EditValue = "600";
-                vm.CurrentAttributeRows.First(r => r.Tag == "TYPE").SelectedEnumOption = "1 - 污水管渠";
+                vm.CurrentAttributeRows.First(r => r.Tag == "TYPE").SelectedEnumOption = "2 - 污水压力管";
                 vm.CurrentAttributeRows.First(r => r.Tag == "GHZT").SelectedEnumOption = "2 - 规划改建";
                 vm.CurrentAttributeRows.First(r => r.Tag == "LX").SelectedEnumOption = "4 - 自北向南";
                 vm.CurrentAttributeRows.First(r => r.Tag == "SJLY").SelectedEnumOption = "3 - 新增入库";
 
                 // 内存中只存编号
-                AssertTrue(rec105.GetField("TYPE").Value == "1", $"TYPE 内部应存编号 '1'，实际 '{rec105.GetField("TYPE").Value}'");
+                AssertTrue(rec105.GetField("TYPE").Value == "2", $"TYPE 内部应存编号 '2'，实际 '{rec105.GetField("TYPE").Value}'");
                 AssertTrue(rec105.GetField("GHZT").Value == "2", $"GHZT 内部应存编号 '2'，实际 '{rec105.GetField("GHZT").Value}'");
                 AssertTrue(rec105.GetField("LX").Value == "4", $"LX 内部应存编号 '4'，实际 '{rec105.GetField("LX").Value}'");
                 AssertTrue(rec105.GetField("SJLY").Value == "3", $"SJLY 内部应存编号 '3'，实际 '{rec105.GetField("SJLY").Value}'");
 
                 // UI 属性表显示“编号 - 中文名”
+                AssertTrue(vm.CurrentAttributeRows.First(r => r.Tag == "TYPE").DisplayValue == "2 - 污水压力管",
+                    "属性表 TYPE 单元格应显示 '2 - 污水压力管'");
                 AssertTrue(vm.CurrentAttributeRows.First(r => r.Tag == "SJLY").DisplayValue == "3 - 新增入库",
                     "属性表 SJLY 单元格应显示 '3 - 新增入库'");
                 AssertTrue(vm.CurrentAttributeRows.First(r => r.Tag == "LX").DisplayValue == "4 - 自北向南",
@@ -1514,7 +1517,7 @@ namespace Cad.Plugin
                 // 生成 ws 块 -> CAD 图面 ws 块属性应显示对应中文
                 AssertTrue(vm.ExecuteUpsertSelectedBlocks(), "为 105 生成 ws 块应成功");
                 var cadAttrs = ReadWsBlockAttributesFromDb(workDb, rec105.BlockId);
-                AssertTrue(cadAttrs["TYPE"] == "污水管渠", $"图纸 ws 块 TYPE 应显示 '污水管渠'，实际 '{cadAttrs["TYPE"]}'");
+                AssertTrue(cadAttrs["TYPE"] == "污水压力管", $"图纸 ws 块 TYPE 应显示 '污水压力管'，实际 '{cadAttrs["TYPE"]}'");
                 AssertTrue(cadAttrs["GHZT"] == "规划改建", $"图纸 ws 块 GHZT 应显示 '规划改建'，实际 '{cadAttrs["GHZT"]}'");
                 AssertTrue(cadAttrs["LX"] == "自北向南", $"图纸 ws 块 LX 应显示 '自北向南'，实际 '{cadAttrs["LX"]}'");
                 AssertTrue(cadAttrs["SJLY"] == "新增入库", $"图纸 ws 块 SJLY 应显示 '新增入库'，实际 '{cadAttrs["SJLY"]}'");
@@ -1522,14 +1525,14 @@ namespace Cad.Plugin
                 // 从图纸重新加载 -> 中文属性块值自动归一化回内部编号
                 var reloadedSnap = PipeAttributeBasicLoader.LoadSnapshot(workDb, null, prevDwgPath);
                 var reloaded105 = reloadedSnap.Records.First(r => string.Equals(r.PipeHandle, "105", StringComparison.OrdinalIgnoreCase));
-                AssertTrue(reloaded105.GetField("TYPE").Value == "1" &&
+                AssertTrue(reloaded105.GetField("TYPE").Value == "2" &&
                            reloaded105.GetField("GHZT").Value == "2" &&
                            reloaded105.GetField("LX").Value == "4" &&
                            reloaded105.GetField("SJLY").Value == "3",
-                    "重读图纸 ws 块中文值后应自动归一化回内部编号 (1, 2, 4, 3)");
+                    "重读图纸 ws 块中文值后应自动归一化回内部编号 (2, 2, 4, 3)");
             }
 
-            // 4. Config.json 持久化配置校验（验证写入后包含 AttributeFieldDisplayNames 与 AttributeFieldCategories）
+            // 4. Config.json 持久化配置校验（验证写入后包含 AttributeFieldDisplayNames 与 AttributeFieldCategories 及自定义扩展）
             string tempDir = Path.Combine(Path.GetTempPath(), $"pipe_attr_dict_cfg_{Guid.NewGuid():N}");
             string tempCfgPath = Path.Combine(tempDir, "Config.json");
             string originalCfgPath = ConfigManager.ActiveConfigFilePath;
@@ -1537,7 +1540,7 @@ namespace Cad.Plugin
             {
                 Directory.CreateDirectory(tempDir);
                 var cfg = AppConfig.CreateDefault();
-                cfg.Maintenance.AttributeFieldCategories["TYPE"]["2"] = "污水压力管";
+                cfg.Maintenance.AttributeFieldCategories["TYPE"]["3"] = "截流干管";
                 AssertTrue(ConfigManager.TryWriteCommentedConfigFile(tempCfgPath, cfg), "应成功写入含字段名与分类字典的 Config.json");
 
                 var loaded = ConfigManager.Load(tempCfgPath, suppressUiAlerts: true);
@@ -1546,7 +1549,10 @@ namespace Cad.Plugin
                            loaded.Maintenance.AttributeFieldDisplayNames["TYPE"] == "类型",
                     "Config.json 应正确持久化字段中文显示名称");
                 var customTypeOpts = PipeAttributeSchemaReader.GetFieldSuggestions("TYPE");
-                AssertTrue(customTypeOpts != null && customTypeOpts.Contains("1 - 污水管渠") && customTypeOpts.Contains("2 - 污水压力管"),
+                AssertTrue(customTypeOpts != null &&
+                           customTypeOpts.Contains("1 - 污水管渠") &&
+                           customTypeOpts.Contains("2 - 污水压力管") &&
+                           customTypeOpts.Contains("3 - 截流干管"),
                     "在 Config.json 中扩展 TYPE 分类字典后，下拉列表应实时生效");
             }
             finally

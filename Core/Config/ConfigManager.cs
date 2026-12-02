@@ -393,9 +393,19 @@ namespace process_pipeline.Core.Config
                 }
                 foreach (var defKv in defaultCats)
                 {
-                    if (!normalizedCats.ContainsKey(defKv.Key))
+                    if (!normalizedCats.TryGetValue(defKv.Key, out var existingMap))
                     {
-                        normalizedCats[defKv.Key] = defKv.Value;
+                        normalizedCats[defKv.Key] = new Dictionary<string, string>(defKv.Value, StringComparer.OrdinalIgnoreCase);
+                    }
+                    else
+                    {
+                        foreach (var itemKv in defKv.Value)
+                        {
+                            if (!existingMap.ContainsKey(itemKv.Key))
+                            {
+                                existingMap[itemKv.Key] = itemKv.Value;
+                            }
+                        }
                     }
                 }
                 config.Maintenance.AttributeFieldCategories = normalizedCats;
