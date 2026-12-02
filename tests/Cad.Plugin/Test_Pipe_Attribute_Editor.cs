@@ -67,6 +67,9 @@ namespace Cad.Plugin
             RunCase("12.7-02 刷新保护用户手填字段不被覆盖及恢复自动匹配值校验", TestManualEditPreservationAndResetToAuto);
             RunCase("12.8-01 核查窗口修复标注后跨窗口会话事件实时联动及手填保护校验", TestCrossWindowRealTimeSyncOnAnnotationLink);
             RunCase("12.8-02 主核查窗口与侧边属性面板双控件 WPF STA 实例化冒烟校验", TestDualWindowWpfStaSmoke);
+            RunCase("12.9-01 配置文件 Ui.PipeAttributeTreePageSize 默认值/自定义值/非法值边界与持久化校验", TestTreePageSizeConfigPersistenceAndClamping);
+            RunCase("12.9-02 千级管线默认收拢、分批渐进加载、收起回收、搜索自动展开与跨批次跳转校验", TestProgressiveLazyLoadingOnLargeDataset);
+            RunCase("12.9-03 真实样图父节点批量建块全量覆盖（不受默认收拢与单批条数截断）校验", TestParentGroupFullBatchTargetUnderPaging);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -159,29 +162,46 @@ namespace Cad.Plugin
 
                     var vm = control.ViewModel;
                     AssertTrue(vm.LayerFilterOptions.Count == 3, $"图层下拉项预期 3（含全部图层），实际 {vm.LayerFilterOptions.Count}");
-                    AssertTrue(vm.TreeNodes[0].Children.Count == 1 && vm.TreeNodes[1].Children.Count == 1 && vm.TreeNodes[2].Children.Count == 0,
-                        "三态树分组计数与预期不符");
+                    AssertTrue(vm.TreeNodes[0].TotalRecordCount == 1 && vm.TreeNodes[1].TotalRecordCount == 1 && vm.TreeNodes[2].TotalRecordCount == 0,
+                        "三态树分组全量计数与预期不符");
+                    AssertTrue(!vm.TreeNodes[0].IsExpanded && !vm.TreeNodes[1].IsExpanded && !vm.TreeNodes[2].IsExpanded,
+                        "初始打开时左侧三个状态分组应全部默认收拢");
+                    AssertTrue(vm.TreeNodes[0].LoadedCount == 0 && vm.TreeNodes[1].LoadedCount == 0,
+                        "初始默认收拢时不应预先实例化任何叶子管线节点");
+                    AssertTrue(vm.CurrentAttributeRows.Count == 0,
+                        "初始未点击具体管线时右侧属性表应为空并显示引导文案");
+
+                    // 展开待核查并点击 105 查看完整 19 项属性
+                    vm.TreeNodes[0].IsExpanded = true;
+                    AssertTrue(vm.TreeNodes[0].LoadedCount == 1 && vm.TreeNodes[0].Children[0].Record.PipeHandle == "105",
+                        "展开待核查后应加载管线 105");
+                    vm.HandleTreeNodeClick(vm.TreeNodes[0].Children[0], ctrlPressed: false, shiftPressed: false, userInitiated: false);
                     AssertTrue(vm.CurrentAttributeRows.Count == 19,
-                        $"默认选中首条管线后右侧属性行数预期 19，实际 {vm.CurrentAttributeRows.Count}");
+                        $"点击具体管线后右侧属性行数预期 19，实际 {vm.CurrentAttributeRows.Count}");
 
                     // 按图层筛选
                     vm.SelectedLayerFilter = "3-污水管-2025新建";
-                    AssertTrue(vm.TreeNodes[0].Children.Count == 0 && vm.TreeNodes[1].Children.Count == 1,
+                    AssertTrue(vm.TreeNodes[0].TotalRecordCount == 0 && vm.TreeNodes[1].TotalRecordCount == 1,
                         "按图层筛选后三态树未精确过滤");
-                    AssertTrue(vm.SelectedTreeNode?.Record?.PipeHandle == "102",
-                        "按图层筛选后应自动选中筛选结果中的 102");
+                    vm.TreeNodes[1].IsExpanded = true;
+                    AssertTrue(vm.TreeNodes[1].Children[0].Record.PipeHandle == "102",
+                        "按图层筛选后展开待更新应展示 102");
 
-                    // 关键字搜索
+                    // 关键字精确搜索（命中 <= 50 条应自动展开命中分组）
                     vm.SelectedLayerFilter = PipeAttributeWindowViewModel.AllLayersOption;
                     vm.SearchKeyword = "105";
-                    AssertTrue(vm.TreeNodes[0].Children.Count == 1 && vm.TreeNodes[1].Children.Count == 0,
+                    AssertTrue(vm.TreeNodes[0].TotalRecordCount == 1 && vm.TreeNodes[1].TotalRecordCount == 0,
                         "关键字搜索 '105' 后过滤结果不符");
+                    AssertTrue(vm.TreeNodes[0].IsExpanded && vm.TreeNodes[0].Children[0].Record.PipeHandle == "105",
+                        "关键字少量命中时应自动展开对应分组");
 
-                    // 清除搜索
+                    // 清除搜索后恢复默认收拢全量态
                     vm.ClearSearchCommand.Execute(null);
                     AssertTrue(string.IsNullOrEmpty(vm.SearchKeyword), "清除搜索命令未清空关键字");
-                    AssertTrue(vm.TreeNodes[0].Children.Count == 1 && vm.TreeNodes[1].Children.Count == 1,
-                        "清除搜索后未恢复全量节点");
+                    AssertTrue(vm.TreeNodes[0].TotalRecordCount == 1 && vm.TreeNodes[1].TotalRecordCount == 1,
+                        "清除搜索后未恢复全量节点计数");
+                    AssertTrue(!vm.TreeNodes[0].IsExpanded && !vm.TreeNodes[1].IsExpanded,
+                        "清除搜索后应恢复默认收拢状态");
                 }
                 catch (System.Exception ex)
                 {
@@ -306,7 +326,9 @@ namespace Cad.Plugin
                     AssertTrue(locatedCalls.Count == 0, "初始加载及 WPF 容器生成后不应主动跳转用户 CAD 视口");
                     AssertTrue(vm.AutoZoomOnSelect, "点击编号自动定位开关应默认开启");
 
-                    // 模拟用户点击节点 106 -> 应触发 zoom = true
+                    // 模拟用户展开分组并点击节点 106 -> 应触发 zoom = true
+                    vm.TreeNodes[0].IsExpanded = true;
+                    vm.TreeNodes[1].IsExpanded = true;
                     var node106 = vm.TreeNodes[1].Children[0];
                     vm.OnTreeSelectionChanged(node106, userInitiated: true);
                     AssertTrue(locatedCalls.Count == 1 && locatedCalls[0].Handle == "106" && locatedCalls[0].Zoom,
@@ -432,6 +454,7 @@ namespace Cad.Plugin
         {
             var vm = new PipeAttributeWindowViewModel();
             vm.LoadSnapshot(CreateThreePipeTestSnapshot());
+            vm.TreeNodes[1].IsExpanded = true;
 
             var leaves = vm.TreeNodes[1].Children;
             AssertTrue(leaves.Count == 3, "待更新组应包含 3 条管线");
@@ -456,6 +479,7 @@ namespace Cad.Plugin
         {
             var vm = new PipeAttributeWindowViewModel();
             vm.LoadSnapshot(CreateThreePipeTestSnapshot());
+            vm.TreeNodes[1].IsExpanded = true;
 
             var leaves = vm.TreeNodes[1].Children;
             // 多选 101 (WIDTH=400, TYPE=HDPE) 和 102 (WIDTH=600, TYPE=HDPE)
@@ -490,6 +514,8 @@ namespace Cad.Plugin
         {
             var vm = new PipeAttributeWindowViewModel();
             vm.LoadSnapshot(CreateThreePipeTestSnapshot());
+            vm.TreeNodes[1].IsExpanded = true;
+            vm.HandleTreeNodeClick(vm.TreeNodes[1].Children[0], ctrlPressed: false, shiftPressed: false, userInitiated: false);
 
             var widthRow = vm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "WIDTH", StringComparison.OrdinalIgnoreCase));
             var typeRow = vm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "TYPE", StringComparison.OrdinalIgnoreCase));
@@ -543,6 +569,7 @@ namespace Cad.Plugin
                 vm.LoadFromDatabase(workDb, null, prevDwgPath);
 
                 // 取第一条待核查（缺必填项、尚未建块）管线执行强制建块
+                vm.TreeNodes[0].IsExpanded = true;
                 var pendingNode = vm.TreeNodes[0].Children.FirstOrDefault();
                 AssertTrue(pendingNode != null && pendingNode.Record != null && !pendingNode.Record.HasBoundBlock,
                     "新版数据应包含尚未建块的待核查管线");
@@ -593,6 +620,7 @@ namespace Cad.Plugin
                 var vm = new PipeAttributeWindowViewModel();
                 vm.LoadFromDatabase(workDb, null, prevDwgPath);
 
+                vm.TreeNodes[0].IsExpanded = true;
                 var node = vm.TreeNodes[0].Children[0];
                 var rec = node.Record;
                 vm.HandleTreeNodeClick(node, ctrlPressed: false, shiftPressed: false, userInitiated: false);
@@ -796,6 +824,7 @@ namespace Cad.Plugin
                 vm.LoadFromDatabase(workDb, null, prevDwgPath);
 
                 // 为首条管线强制生成带 4 色高亮的 ws 块
+                vm.TreeNodes[0].IsExpanded = true;
                 var node = vm.TreeNodes[0].Children[0];
                 var rec = node.Record;
                 vm.HandleTreeNodeClick(node, ctrlPressed: false, shiftPressed: false, userInitiated: false);
@@ -908,6 +937,7 @@ namespace Cad.Plugin
                 vm.LoadFromDatabase(planDb, null, prevDwgPath);
 
                 // 选一条待更新管线手工改 TYPE="球墨铸铁"，再刷新，应保护手填值不被覆盖
+                vm.TreeNodes[1].IsExpanded = true;
                 var targetNode = vm.TreeNodes[1].Children.First();
                 string handle = targetNode.Record.PipeHandle;
                 string autoTypeBefore = targetNode.Record.GetField("TYPE").OriginalAutoValue;
@@ -1016,6 +1046,239 @@ namespace Cad.Plugin
             staThread.Start();
             staThread.Join();
             if (threadException != null) throw threadException;
+        }
+
+        private static void TestTreePageSizeConfigPersistenceAndClamping()
+        {
+            var defaultUi = new UiSettings();
+            AssertTrue(defaultUi.PipeAttributeTreePageSize == 100 && defaultUi.GetEffectivePipeAttributeTreePageSize() == 100,
+                "UiSettings.PipeAttributeTreePageSize 默认值应为 100");
+
+            defaultUi.PipeAttributeTreePageSize = 50;
+            AssertTrue(defaultUi.GetEffectivePipeAttributeTreePageSize() == 50, "自定义 50 应原样生效");
+            defaultUi.PipeAttributeTreePageSize = 200;
+            AssertTrue(defaultUi.GetEffectivePipeAttributeTreePageSize() == 200, "自定义 200 应原样生效");
+            defaultUi.PipeAttributeTreePageSize = 0;
+            AssertTrue(defaultUi.GetEffectivePipeAttributeTreePageSize() == 100, "配置为 0 时应回退默认 100");
+            defaultUi.PipeAttributeTreePageSize = -25;
+            AssertTrue(defaultUi.GetEffectivePipeAttributeTreePageSize() == 100, "配置为负数时应回退默认 100");
+            defaultUi.PipeAttributeTreePageSize = 3;
+            AssertTrue(defaultUi.GetEffectivePipeAttributeTreePageSize() == UiSettings.MinPipeAttributeTreePageSize,
+                $"低于最小阈值应约束为 {UiSettings.MinPipeAttributeTreePageSize}");
+            defaultUi.PipeAttributeTreePageSize = 99999;
+            AssertTrue(defaultUi.GetEffectivePipeAttributeTreePageSize() == UiSettings.MaxPipeAttributeTreePageSize,
+                $"超过最大阈值应约束为 {UiSettings.MaxPipeAttributeTreePageSize}");
+
+            string originalConfigPath = ConfigManager.ActiveConfigFilePath;
+            string tempDir = Path.Combine(Path.GetTempPath(), $"pipe_attr_cfg_test_{Guid.NewGuid():N}");
+            string tempConfigPath = Path.Combine(tempDir, "Config.json");
+            try
+            {
+                Directory.CreateDirectory(tempDir);
+                var cfg = AppConfig.CreateDefault();
+                cfg.Ui.PipeAttributeTreePageSize = 200;
+                AssertTrue(ConfigManager.TryWriteCommentedConfigFile(tempConfigPath, cfg), "应成功写入带注释的 Config.json");
+
+                string jsonText = File.ReadAllText(tempConfigPath);
+                AssertTrue(jsonText.Contains("PipeAttributeTreePageSize") && jsonText.Contains("200"),
+                    "生成的 Config.json 应包含 PipeAttributeTreePageSize 参数");
+
+                var loaded = ConfigManager.Load(tempConfigPath, suppressUiAlerts: true);
+                AssertTrue(loaded.Ui.PipeAttributeTreePageSize == 200,
+                    $"重新加载 Config.json 后 PipeAttributeTreePageSize 预期 200，实际 {loaded.Ui.PipeAttributeTreePageSize}");
+
+                var vm = new PipeAttributeWindowViewModel();
+                AssertTrue(vm.TreePageSize == 200, $"ViewModel.TreePageSize 应读取当前配置 200，实际 {vm.TreePageSize}");
+
+                // 验证旧版 Config.json 缺失新增字段（如 PipeAttributeTreePageSize）时，加载会自动补写回磁盘且完整保留用户自定义参数
+                string legacyConfigPath = Path.Combine(tempDir, "LegacyConfig.json");
+                var legacyCfg = AppConfig.CreateDefault();
+                legacyCfg.General.GripLimit = 360;
+                AssertTrue(ConfigManager.TryWriteCommentedConfigFile(legacyConfigPath, legacyCfg), "应成功生成旧版测试配置");
+                string strippedText = File.ReadAllText(legacyConfigPath);
+                int idxKey = strippedText.IndexOf("\"PipeAttributeTreePageSize\"", StringComparison.Ordinal);
+                AssertTrue(idxKey > 0, "模板中应存在 PipeAttributeTreePageSize 键");
+                string legacyWithoutNewKey = System.Text.RegularExpressions.Regex.Replace(
+                    strippedText,
+                    @",\s*""PipeAttributeTreePageSize""\s*:\s*\d+",
+                    string.Empty);
+                File.WriteAllText(legacyConfigPath, legacyWithoutNewKey);
+                AssertTrue(!File.ReadAllText(legacyConfigPath).Contains("\"PipeAttributeTreePageSize\""), "前置旧版文件不应含 PipeAttributeTreePageSize 配置键");
+
+                var upgraded = ConfigManager.Load(legacyConfigPath, suppressUiAlerts: true);
+                AssertTrue(!ConfigManager.LastLoadHadError, "加载缺失新增字段的旧版 Config.json 不应触发错误回退");
+                AssertTrue(upgraded.General.GripLimit == 360 && upgraded.Ui.PipeAttributeTreePageSize == 100,
+                    $"自动升级后应保留用户参数 GripLimit=360 且补齐默认 PipeAttributeTreePageSize=100，实际 ({upgraded.General.GripLimit}, {upgraded.Ui.PipeAttributeTreePageSize})");
+                string upgradedText = File.ReadAllText(legacyConfigPath);
+                AssertTrue(upgradedText.Contains("\"PipeAttributeTreePageSize\": 100") && upgradedText.Contains("\"GripLimit\": 360"),
+                    "旧版 Config.json 加载后应自动将缺失的新增字段补写回磁盘文件并保留原参数");
+            }
+            finally
+            {
+                try
+                {
+                    if (!string.IsNullOrWhiteSpace(originalConfigPath))
+                    {
+                        ConfigManager.Load(originalConfigPath, suppressUiAlerts: true);
+                    }
+                    if (Directory.Exists(tempDir))
+                    {
+                        Directory.Delete(tempDir, true);
+                    }
+                }
+                catch
+                {
+                    // 忽略临时目录清理异常
+                }
+            }
+        }
+
+        private static void TestProgressiveLazyLoadingOnLargeDataset()
+        {
+            System.Exception threadException = null;
+            var staThread = new Thread(() =>
+            {
+                try
+                {
+                    var schemas = PipeAttributeSchemaReader.CreateDefaultSchemas();
+                    var records = new List<PipeAttributeRecord>(1250);
+                    for (int i = 1; i <= 1250; i++)
+                    {
+                        records.Add(new PipeAttributeRecord
+                        {
+                            PipeHandle = $"P{i:D4}",
+                            LayerName = (i % 2 == 0) ? "3-污水管-现状" : "3-污水管-2025新建",
+                            GeometryLengthMeters = 30.0 + (i % 50),
+                            GroupState = PipeAttributeGroupState.PendingUpdate,
+                            SummarySuffix = "未建块",
+                            Fields = schemas.Select(s => new PipeAttributeFieldEntry
+                            {
+                                Tag = s.Tag,
+                                DisplayName = s.DisplayLabel,
+                                Value = string.Equals(s.Tag, "WIDTH", StringComparison.OrdinalIgnoreCase) ? "600" : "1",
+                                State = PipeAttributeFieldState.AutoMatched,
+                                OrderIndex = s.OrderIndex
+                            }).ToList()
+                        });
+                    }
+
+                    var snapshot = new PipeAttributeSnapshot
+                    {
+                        BlockName = "ws",
+                        FieldSchemas = schemas,
+                        AvailableLayers = new List<string> { "3-污水管-现状", "3-污水管-2025新建" },
+                        Records = records
+                    };
+
+                    var control = new ucPipeAttributeWindow();
+                    var vm = control.ViewModel;
+                    vm.TreePageSize = 100;
+                    int locateCalls = 0;
+                    vm.LocateInCadHook = (_, __) => locateCalls++;
+
+                    control.LoadSnapshot(snapshot);
+                    control.Measure(new System.Windows.Size(430, 620));
+                    control.Arrange(new System.Windows.Rect(0, 0, 430, 620));
+                    control.UpdateLayout();
+
+                    var pendingUpdateGroup = vm.TreeNodes[1];
+                    AssertTrue(!pendingUpdateGroup.IsExpanded, "1250 条管线初始打开时分组应默认收拢");
+                    AssertTrue(pendingUpdateGroup.TotalRecordCount == 1250 && pendingUpdateGroup.CountText == "(1250)",
+                        $"分组应显示完整数量 (1250)，实际 {pendingUpdateGroup.CountText}");
+                    AssertTrue(pendingUpdateGroup.LoadedCount == 0 && pendingUpdateGroup.Children.Count == 1 && pendingUpdateGroup.Children[0].IsPlaceholder,
+                        "收拢状态应零叶子节点实例化，仅保留 1 个轻量占位节点");
+                    AssertTrue(locateCalls == 0, "打开时不应触发 CAD 定位");
+
+                    // 首次展开：仅加载前 100 条 + 1 个加载更多哨兵
+                    pendingUpdateGroup.IsExpanded = true;
+                    AssertTrue(pendingUpdateGroup.LoadedCount == 100, $"首次展开预期加载 100 条，实际 {pendingUpdateGroup.LoadedCount}");
+                    AssertTrue(pendingUpdateGroup.Children.Count == 101 && pendingUpdateGroup.Children[100].IsLoadMoreSentinel,
+                        "首次展开末尾应包含加载更多哨兵节点");
+                    AssertTrue(pendingUpdateGroup.Children[100].Title.Contains("100") && pendingUpdateGroup.Children[100].Title.Contains("1250"),
+                        $"哨兵节点文案异常：{pendingUpdateGroup.Children[100].Title}");
+
+                    // 点击哨兵节点应立即追加下一批（100 -> 200），且不会选中哨兵或触发 CAD 定位
+                    var sentinel = pendingUpdateGroup.Children[100];
+                    vm.HandleTreeNodeClick(sentinel, ctrlPressed: false, shiftPressed: false, userInitiated: true);
+                    AssertTrue(pendingUpdateGroup.LoadedCount == 200 && pendingUpdateGroup.Children.Count == 201,
+                        $"点击加载更多后预期已加载 200 条，实际 {pendingUpdateGroup.LoadedCount}");
+                    AssertTrue(vm.SelectedTreeNode == null && locateCalls == 0,
+                        "点击加载更多哨兵不应触发节点选中或 CAD 跳转");
+
+                    // 跨未加载批次跳转定位 #650（第 7 批）：自动加载至 700 并选中 P0650
+                    AssertTrue(vm.SelectPipeByHandle("P0650", fromCadSelection: true), "应成功定位尚未加载的 P0650");
+                    AssertTrue(pendingUpdateGroup.LoadedCount == 700,
+                        $"定位 P0650 后预期已加载至 700 条，实际 {pendingUpdateGroup.LoadedCount}");
+                    AssertTrue(vm.SelectedTreeNode?.Record?.PipeHandle == "P0650",
+                        "定位后当前选中节点应为 P0650");
+
+                    // 收起分组：自动回收内存至 1 个轻量占位节点
+                    pendingUpdateGroup.IsExpanded = false;
+                    AssertTrue(pendingUpdateGroup.LoadedCount == 0 && pendingUpdateGroup.Children.Count == 1 && pendingUpdateGroup.Children[0].IsPlaceholder,
+                        "收起分组后应回收已加载叶子节点并恢复轻量占位");
+
+                    // 自定义每批 50 条展开验证
+                    vm.TreePageSize = 50;
+                    pendingUpdateGroup.IsExpanded = true;
+                    AssertTrue(pendingUpdateGroup.LoadedCount == 50 && pendingUpdateGroup.Children.Count == 51,
+                        $"配置单批 50 条后首次展开应加载 50 条，实际 {pendingUpdateGroup.LoadedCount}");
+
+                    // 关键字搜索命中 > 50 条（例如搜索 '3-污水管-现状' 命中 625 条）应保持收拢避免卡顿
+                    vm.SearchKeyword = "3-污水管-现状";
+                    AssertTrue(vm.TreeNodes[1].TotalRecordCount == 625 && !vm.TreeNodes[1].IsExpanded,
+                        "关键字搜索命中超过 50 条时应保持默认收拢");
+
+                    // 关键字精确搜索命中 <= 50 条（例如搜索 'P0650' 命中 1 条）应自动展开
+                    vm.SearchKeyword = "P0650";
+                    AssertTrue(vm.TreeNodes[1].TotalRecordCount == 1 && vm.TreeNodes[1].IsExpanded && vm.TreeNodes[1].LoadedCount == 1,
+                        "关键字精确搜索少量命中时应自动展开对应分组");
+                }
+                catch (System.Exception ex)
+                {
+                    threadException = ex;
+                }
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.Start();
+            staThread.Join();
+            if (threadException != null) throw threadException;
+        }
+
+        private static void TestParentGroupFullBatchTargetUnderPaging()
+        {
+            string planDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+
+            using (var planDb = new Database(false, true))
+            {
+                planDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                planDb.CloseInput(true);
+
+                var vm = new PipeAttributeWindowViewModel();
+                vm.TreePageSize = 50;
+                vm.LoadFromDatabase(planDb, null, prevDwgPath);
+
+                // 找到记录数超过 50 的分组（真实新版样图待更新或待核查通常 > 100 条）
+                var largeGroup = vm.TreeNodes.FirstOrDefault(g => g.TotalRecordCount > 50);
+                AssertTrue(largeGroup != null, "真实新版样图应至少存在一个超过 50 条记录的分组");
+
+                // 场景 1：分组完全收拢（LoadedCount == 0）时选中父节点，批量目标必须覆盖全部 BackingRecords
+                AssertTrue(!largeGroup.IsExpanded && largeGroup.LoadedCount == 0, "初始该分组应处于收拢且未加载状态");
+                vm.HandleTreeNodeClick(largeGroup, ctrlPressed: false, shiftPressed: false, userInitiated: false);
+                var targetsCollapsed = vm.GetTargetRecordsForUpsert();
+                AssertTrue(targetsCollapsed.Count == largeGroup.TotalRecordCount,
+                    $"收拢态父节点批量目标数应为全量 {largeGroup.TotalRecordCount}，实际仅 {targetsCollapsed.Count}");
+                AssertTrue(vm.UpsertBlocksMenuHeader.Contains($"({largeGroup.TotalRecordCount} 条)"),
+                    $"父节点右键菜单应显示全量条数 ({largeGroup.TotalRecordCount} 条)，实际：{vm.UpsertBlocksMenuHeader}");
+
+                // 场景 2：仅展开加载首批 50 条时选中父节点，批量目标仍必须覆盖全部 BackingRecords
+                largeGroup.IsExpanded = true;
+                AssertTrue(largeGroup.LoadedCount == 50, $"首批展开应仅加载 50 条，实际 {largeGroup.LoadedCount}");
+                vm.HandleTreeNodeClick(largeGroup, ctrlPressed: false, shiftPressed: false, userInitiated: false);
+                var targetsPartial = vm.GetTargetRecordsForUpsert();
+                AssertTrue(targetsPartial.Count == largeGroup.TotalRecordCount,
+                    $"仅加载 50 条时父节点批量目标数仍应为全量 {largeGroup.TotalRecordCount}，实际仅 {targetsPartial.Count}");
+            }
         }
 
         private static string ResolveDataFilePath(string fileName)

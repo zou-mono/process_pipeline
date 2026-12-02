@@ -81,10 +81,25 @@ namespace process_pipeline.Core.Config
     }
 
     /// <summary>
-    /// 主核查窗口界面交互偏好配置（持久化至 Config.json 的 Ui 节点）。
+    /// 界面交互偏好配置（持久化至 Config.json 的 Ui 节点）。
     /// </summary>
     public class UiSettings
     {
+        /// <summary>
+        /// 管线属性编辑面板左侧树默认单批渐进加载条数。
+        /// </summary>
+        public const int DefaultPipeAttributeTreePageSize = 100;
+
+        /// <summary>
+        /// 管线属性编辑面板左侧树单批渐进加载最小允许条数。
+        /// </summary>
+        public const int MinPipeAttributeTreePageSize = 10;
+
+        /// <summary>
+        /// 管线属性编辑面板左侧树单批渐进加载最大允许条数。
+        /// </summary>
+        public const int MaxPipeAttributeTreePageSize = 2000;
+
         /// <summary>
         /// 默认隐藏的 DataGrid 列标识（首次使用或点击“恢复默认列”时生效：隐藏核查类型与位置坐标，默认展示编号/状态/数据源/图层/问题描述）。
         /// </summary>
@@ -94,6 +109,25 @@ namespace process_pipeline.Core.Config
         /// 当前隐藏的 DataGrid 列标识列表（允许值：Id / RuleName / Status / DataSource / Layer / Location / Remark；空列表表示显示全部列）。
         /// </summary>
         public List<string> HiddenGridColumns { get; set; } = new List<string>(DefaultHiddenGridColumns);
+
+        /// <summary>
+        /// 管线属性编辑面板（PIPEATTR）左侧管线树单批渐进加载条数（默认 100，可按电脑性能调整为 50、200 等，范围 10~2000）。
+        /// </summary>
+        public int PipeAttributeTreePageSize { get; set; } = DefaultPipeAttributeTreePageSize;
+
+        /// <summary>
+        /// 获取经范围约束后的有效单批加载条数（非正数回退默认 100，允许范围 10~2000）。
+        /// </summary>
+        public int GetEffectivePipeAttributeTreePageSize()
+        {
+            if (PipeAttributeTreePageSize <= 0)
+                return DefaultPipeAttributeTreePageSize;
+            if (PipeAttributeTreePageSize < MinPipeAttributeTreePageSize)
+                return MinPipeAttributeTreePageSize;
+            if (PipeAttributeTreePageSize > MaxPipeAttributeTreePageSize)
+                return MaxPipeAttributeTreePageSize;
+            return PipeAttributeTreePageSize;
+        }
     }
 
     /// <summary>

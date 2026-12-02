@@ -169,6 +169,12 @@ namespace process_pipeline.Core.Config
                     var parsedConfig = rootObj.ToObject<AppConfig>(serializer);
                     NormalizeAndValidateConfig(parsedConfig);
 
+                    // 兼容旧版 Config.json：若磁盘文件缺失插件升级新增的配置字段，在完整保留用户既有参数的前提下自动补写新增字段及中文注释
+                    if (HasMissingSchemaProperties(rootObj, parsedConfig))
+                    {
+                        TryWriteCommentedConfigFile(configPath, parsedConfig);
+                    }
+
                     _current = parsedConfig;
                     return _current;
                 }
@@ -336,6 +342,7 @@ namespace process_pipeline.Core.Config
             {
                 config.Ui.HiddenGridColumns = new List<string>(UiSettings.DefaultHiddenGridColumns);
             }
+            config.Ui.PipeAttributeTreePageSize = config.Ui.GetEffectivePipeAttributeTreePageSize();
             if (config.Maintenance.GhztValues == null) config.Maintenance.GhztValues = new GhztValueMapping();
             if (config.Maintenance.SjlyCodes == null) config.Maintenance.SjlyCodes = new SjlyCodeMapping();
             if (config.Maintenance.Specialties == null || config.Maintenance.Specialties.Count == 0)
@@ -412,6 +419,46 @@ namespace process_pipeline.Core.Config
 
             if (config.General.GripLimit <= 0)
                 config.General.GripLimit = 500;
+        }
+
+        /// <summary>
+        /// 检测磁盘读取的 JSON 对象是否缺失当前配置模型中的新增字段（用于旧版 Config.json 无损自动升级补写）。
+        /// </summary>
+        private static bool HasMissingSchemaProperties(JObject diskObj, AppConfig normalizedConfig)
+        {
+            if (diskObj == null || normalizedConfig == null)
+                return false;
+
+            try
+            {
+                JObject schemaObj = JObject.FromObject(normalizedConfig);
+                return HasMissingObjectPropertiesRecursive(schemaObj, diskObj);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool HasMissingObjectPropertiesRecursive(JObject schemaObj, JObject diskObj)
+        {
+            foreach (JProperty schemaProp in schemaObj.Properties())
+            {
+                JProperty diskProp = diskObj.Property(schemaProp.Name, StringComparison.OrdinalIgnoreCase);
+                if (diskProp == null)
+                    return true;
+
+                if (schemaProp.Value is JObject schemaChild)
+                {
+                    if (!(diskProp.Value is JObject diskChild))
+                        return true;
+
+                    if (HasMissingObjectPropertiesRecursive(schemaChild, diskChild))
+                        return true;
+                }
+            }
+
+            return false;
         }
 
         private static bool ShouldSuppressUiAlerts(bool? explicitOverride)
@@ -515,7 +562,7 @@ namespace process_pipeline.Core.Config
             sb.AppendLine();
 
             // 9. Ui
-            sb.AppendLine("  // 主核查窗口界面偏好配置（DataGrid 隐藏列记忆，空数组表示显示全部列）");
+            sb.AppendLine("  // 界面交互偏好配置（HiddenGridColumns：主核查表隐藏列；PipeAttributeTreePageSize：属性面板左侧树单批渐进加载条数，默认 100，可按电脑性能调整为 50/200 等，范围 10~2000）");
             sb.AppendLine("  \"Ui\": " + IndentJson(cfg.Ui ?? new UiSettings(), 2));
 
             sb.AppendLine("}");

@@ -408,8 +408,10 @@
                     SelectedItemChanged="TreeView_SelectedItemChanged"
                     PreviewMouseLeftButtonDown="TreeView_PreviewMouseLeftButtonDown"
                     PreviewMouseRightButtonDown="TreeView_PreviewMouseRightButtonDown"
+                    ContextMenuOpening="TreeView_ContextMenuOpening"
                     PreviewKeyDown="TreeView_PreviewKeyDown"
                     MouseDoubleClick="TreeView_MouseDoubleClick"
+                    ScrollViewer.ScrollChanged="TreeView_ScrollChanged"
                     Style="{StaticResource AttrTreeViewStyle}">
             <TreeView.ContextMenu>
               <ContextMenu Style="{StaticResource CadContextMenuStyle}">
@@ -470,6 +472,8 @@
                            VerticalAlignment="Center"
                            Margin="0,0,5,0"/>
                   <TextBlock Text="{Binding Title}"
+                             FontStyle="{Binding TitleFontStyle}"
+                             Opacity="{Binding TitleOpacity}"
                              VerticalAlignment="Center"
                              TextTrimming="CharacterEllipsis"/>
                   <TextBlock Text="{Binding CountText}"

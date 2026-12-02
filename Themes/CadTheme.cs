@@ -87,6 +87,7 @@ namespace process_pipeline.Themes
                 }
 
                 _cache.MergedDictionaries.Add(themeDict);
+                FreezeDictionaryResources(_cache);
             }
             catch (Exception ex)
             {
@@ -156,6 +157,7 @@ namespace process_pipeline.Themes
             {
                 Source = new Uri(uriPath, UriKind.Absolute)
             };
+            FreezeDictionaryResources(dict);
             _themeDictCache[themeName] = dict;
             return dict;
         }
@@ -165,11 +167,32 @@ namespace process_pipeline.Themes
             if (_cachedBaseAppDict != null)
                 return _cachedBaseAppDict;
 
-            _cachedBaseAppDict = new ResourceDictionary
+            var dict = new ResourceDictionary
             {
                 Source = new Uri("pack://application:,,,/process_pipeline;component/Themes/App.xaml", UriKind.Absolute)
             };
+            FreezeDictionaryResources(dict);
+            _cachedBaseAppDict = dict;
             return _cachedBaseAppDict;
+        }
+
+        private static void FreezeDictionaryResources(ResourceDictionary dict)
+        {
+            if (dict == null)
+                return;
+
+            foreach (DictionaryEntry entry in dict)
+            {
+                if (entry.Value is Freezable freezable && freezable.CanFreeze && !freezable.IsFrozen)
+                {
+                    freezable.Freeze();
+                }
+            }
+
+            foreach (var merged in dict.MergedDictionaries)
+            {
+                FreezeDictionaryResources(merged);
+            }
         }
 
         private static void ApplyThemeDictionaryToResources(

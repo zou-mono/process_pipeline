@@ -881,6 +881,8 @@ namespace process_pipeline.Core.AttributeEditor
     {
         private readonly Database _db;
         private readonly List<PipeAttributeRecord> _records;
+        private readonly Dictionary<ObjectId, Dictionary<string, (string Value, PipeAttributeFieldState State)>> _targetSnapshots =
+            new Dictionary<ObjectId, Dictionary<string, (string Value, PipeAttributeFieldState State)>>();
         private readonly SpecialtyMaintenanceProfile _profile;
         private readonly Database _explicitTemplateDb;
         private readonly string _explicitTemplateDwgPath;
@@ -905,6 +907,21 @@ namespace process_pipeline.Core.AttributeEditor
             _records = (records ?? Enumerable.Empty<PipeAttributeRecord>())
                 .Where(r => r != null && !r.PipeId.IsNull)
                 .ToList();
+            foreach (var rec in _records)
+            {
+                var snap = new Dictionary<string, (string Value, PipeAttributeFieldState State)>(StringComparer.OrdinalIgnoreCase);
+                if (rec.Fields != null)
+                {
+                    foreach (var f in rec.Fields)
+                    {
+                        if (f != null && !string.IsNullOrWhiteSpace(f.Tag))
+                        {
+                            snap[f.Tag.Trim()] = (f.Value ?? string.Empty, f.State);
+                        }
+                    }
+                }
+                _targetSnapshots[rec.PipeId] = snap;
+            }
             _profile = profile ?? CadConfig.Maintenance.GetSpecialtyProfile();
             _explicitTemplateDb = explicitTemplateDb;
             _explicitTemplateDwgPath = explicitTemplateDwgPath;
@@ -922,6 +939,20 @@ namespace process_pipeline.Core.AttributeEditor
             _receipts.Clear();
             foreach (var rec in _records)
             {
+                // Redo 重做时先将内存字段恢复为本操作的目标快照值，避免被 Undo 回滚后的旧值覆盖
+                if (_targetSnapshots.TryGetValue(rec.PipeId, out var snap))
+                {
+                    foreach (var kv in snap)
+                    {
+                        var f = rec.GetField(kv.Key);
+                        if (f != null)
+                        {
+                            f.Value = kv.Value.Value;
+                            f.State = kv.Value.State;
+                        }
+                    }
+                }
+
                 var receipt = PipeAttributeBlockService.UpsertPipeBlock(
                     _db,
                     rec,

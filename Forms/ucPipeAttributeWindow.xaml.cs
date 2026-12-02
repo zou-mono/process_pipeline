@@ -32,6 +32,7 @@ namespace process_pipeline.Forms
     {
         private readonly PipeAttributeWindowViewModel _vm = new PipeAttributeWindowViewModel();
         private bool _isUserKeyboardNavigatingTree;
+        private bool _isLoadingTreeBatch;
         private TextBox _activeInlineTextBox;
         private ComboBox _activeInlineComboBox;
         private bool _isComboInitializing;
@@ -63,9 +64,22 @@ namespace process_pipeline.Forms
             if (_vm.IsHandlingMultiSelectClick)
                 return;
 
+            var newNode = e.NewValue as PipeAttrTreeNodeVm;
+            if (newNode != null && newNode.IsPlaceholder)
+                return;
+
+            if (newNode != null && newNode.IsLoadMoreSentinel)
+            {
+                if (_isUserKeyboardNavigatingTree && newNode.ParentGroup != null)
+                {
+                    _vm.LoadNextBatchForGroup(newNode.ParentGroup);
+                }
+                return;
+            }
+
             // 仅键盘方向键导航触发 SelectedItemChanged 时视为用户主动操作；
             // 初次打开 PIPEATTR、刷新、筛选或程序化同步产生的异步 SelectedItemChanged 绝不自动跳转 CAD 视图
-            _vm.OnTreeSelectionChanged(e.NewValue as PipeAttrTreeNodeVm, userInitiated: _isUserKeyboardNavigatingTree);
+            _vm.OnTreeSelectionChanged(newNode, userInitiated: _isUserKeyboardNavigatingTree);
         }
 
         private void TreeView_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -94,6 +108,19 @@ namespace process_pipeline.Forms
 
             if (checkDep is TreeViewItem item && item.DataContext is PipeAttrTreeNodeVm node)
             {
+                if (node.IsPlaceholder)
+                {
+                    e.Handled = true;
+                    return;
+                }
+
+                if (node.IsLoadMoreSentinel)
+                {
+                    _vm.LoadNextBatchForGroup(node.ParentGroup);
+                    e.Handled = true;
+                    return;
+                }
+
                 bool ctrl = (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control;
                 bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
                 item.Focus();
@@ -112,6 +139,9 @@ namespace process_pipeline.Forms
 
             if (dep is TreeViewItem item && item.DataContext is PipeAttrTreeNodeVm node)
             {
+                if (node.IsPlaceholder || node.IsLoadMoreSentinel)
+                    return;
+
                 item.Focus();
                 if (!node.IsMultiSelected)
                 {
@@ -120,12 +150,93 @@ namespace process_pipeline.Forms
             }
         }
 
+        private void TreeView_ContextMenuOpening(object sender, ContextMenuEventArgs e)
+        {
+            var item = FindVisualAncestor<TreeViewItem>(e.OriginalSource as DependencyObject);
+            if (item?.DataContext is PipeAttrTreeNodeVm node && (node.IsPlaceholder || node.IsLoadMoreSentinel))
+            {
+                e.Handled = true;
+            }
+        }
+
         private void TreeView_MouseDoubleClick(object sender, MouseButtonEventArgs e)
         {
-            if (_vm.SelectedTreeNode != null && !_vm.SelectedTreeNode.IsGroupHeader)
+            if (_vm.SelectedTreeNode != null && _vm.SelectedTreeNode.IsPipeLeaf)
             {
                 _vm.LocateSelectedPipe(forceZoom: true);
                 e.Handled = true;
+            }
+        }
+
+        private void TreeView_ScrollChanged(object sender, ScrollChangedEventArgs e)
+        {
+            if (_isLoadingTreeBatch || tvPipes == null)
+                return;
+
+            // 仅响应用户向下滚动或滚到底部附近的操作，避免加载新批次触发 ExtentHeightChange 时递归连续展开
+            if (e.VerticalChange <= 0 || e.ExtentHeight <= e.ViewportHeight)
+                return;
+
+            var sv = e.OriginalSource as ScrollViewer;
+            _isLoadingTreeBatch = true;
+            try
+            {
+                bool loadedAny = false;
+
+                // 1. 若任意已展开分组的“加载更多…”哨兵节点已进入可视区附近，则精准续载该分组下一批
+                if (sv != null && sv.ActualHeight > 0)
+                {
+                    foreach (var group in _vm.TreeNodes)
+                    {
+                        if (!group.IsExpanded || !group.HasMoreRecords || group.Children.Count == 0)
+                            continue;
+
+                        var sentinel = group.Children[group.Children.Count - 1];
+                        if (!sentinel.IsLoadMoreSentinel)
+                            continue;
+
+                        if (tvPipes.ItemContainerGenerator.ContainerFromItem(group) is TreeViewItem groupTvi &&
+                            groupTvi.ItemContainerGenerator.ContainerFromItem(sentinel) is TreeViewItem sentinelTvi &&
+                            sentinelTvi.IsVisible)
+                        {
+                            Point pos = sentinelTvi.TranslatePoint(new Point(0, 0), sv);
+                            if (pos.Y >= -40 && pos.Y <= sv.ActualHeight + 100)
+                            {
+                                if (_vm.LoadNextBatchForGroup(group) > 0)
+                                {
+                                    loadedAny = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. 回退策略：若已滚动接近滚动条底部且哨兵容器尚未虚拟化生成，则续载最末一个待续载的已展开分组
+                if (!loadedAny)
+                {
+                    bool isLogicalScroll = sv != null ? sv.CanContentScroll : ScrollViewer.GetCanContentScroll(tvPipes);
+                    double threshold = isLogicalScroll ? 5.0 : 120.0;
+                    if (e.VerticalOffset + e.ViewportHeight >= e.ExtentHeight - threshold)
+                    {
+                        for (int i = _vm.TreeNodes.Count - 1; i >= 0; i--)
+                        {
+                            var group = _vm.TreeNodes[i];
+                            if (group.IsExpanded && group.HasMoreRecords)
+                            {
+                                _vm.LoadNextBatchForGroup(group);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略虚拟化容器切换瞬间的视觉坐标换算异常
+            }
+            finally
+            {
+                _isLoadingTreeBatch = false;
             }
         }
 
@@ -525,6 +636,23 @@ namespace process_pipeline.Forms
                 try
                 {
                     var tvi = FindTreeViewItemContainer(tvPipes, targetNode);
+                    if (tvi == null && targetNode.ParentGroup != null)
+                    {
+                        if (tvPipes.ItemContainerGenerator.ContainerFromItem(targetNode.ParentGroup) is TreeViewItem groupTvi)
+                        {
+                            groupTvi.IsExpanded = true;
+                            groupTvi.ApplyTemplate();
+                            int idx = targetNode.ParentGroup.Children.IndexOf(targetNode);
+                            if (idx >= 0)
+                            {
+                                var itemsHost = FindVisualChild<VirtualizingStackPanel>(groupTvi);
+                                itemsHost?.BringIndexIntoViewPublic(idx);
+                                groupTvi.UpdateLayout();
+                                tvi = groupTvi.ItemContainerGenerator.ContainerFromItem(targetNode) as TreeViewItem;
+                            }
+                        }
+                    }
+
                     tvi?.BringIntoView();
                 }
                 catch
@@ -532,6 +660,24 @@ namespace process_pipeline.Forms
                     // 忽略容器尚未生成时的滚动定位异常
                 }
             }), System.Windows.Threading.DispatcherPriority.Background);
+        }
+
+        private static T FindVisualChild<T>(DependencyObject parent) where T : DependencyObject
+        {
+            if (parent == null)
+                return null;
+
+            int count = VisualTreeHelper.GetChildrenCount(parent);
+            for (int i = 0; i < count; i++)
+            {
+                var child = VisualTreeHelper.GetChild(parent, i);
+                if (child is T typed)
+                    return typed;
+                var nested = FindVisualChild<T>(child);
+                if (nested != null)
+                    return nested;
+            }
+            return null;
         }
 
         private static TreeViewItem FindTreeViewItemContainer(ItemsControl parent, object targetItem)
@@ -563,11 +709,13 @@ namespace process_pipeline.Forms
     public sealed class PipeAttributeWindowViewModel : INotifyPropertyChanged
     {
         public const string AllLayersOption = "全部图层";
+        public const int AutoExpandSearchThreshold = 50;
 
         private Database _activeDatabase;
         private Database _explicitTemplateDb;
         private string _explicitTemplateDwgPath;
         private PipeAttributeSnapshot _snapshot;
+        private int? _pageSizeOverride;
         private string _selectedLayerFilter = AllLayersOption;
         private string _searchKeyword = string.Empty;
         private PipeAttrTreeNodeVm _selectedTreeNode;
@@ -583,9 +731,36 @@ namespace process_pipeline.Forms
         private bool _isInternalSessionMutation;
 
         public bool IsInternalSessionMutation => _isInternalSessionMutation;
+
+        /// <summary>
+        /// 左侧管线树单批渐进加载条数（默认读取 Config.json 的 Ui.PipeAttributeTreePageSize，默认 100，支持范围 10~2000）。
+        /// </summary>
+        public int TreePageSize
+        {
+            get
+            {
+                if (_pageSizeOverride.HasValue)
+                    return ClampPageSize(_pageSizeOverride.Value);
+                return ConfigManager.Current?.Ui?.GetEffectivePipeAttributeTreePageSize()
+                    ?? UiSettings.DefaultPipeAttributeTreePageSize;
+            }
+            set => _pageSizeOverride = ClampPageSize(value);
+        }
+
+        private static int ClampPageSize(int value)
+        {
+            if (value <= 0)
+                return UiSettings.DefaultPipeAttributeTreePageSize;
+            if (value < UiSettings.MinPipeAttributeTreePageSize)
+                return UiSettings.MinPipeAttributeTreePageSize;
+            if (value > UiSettings.MaxPipeAttributeTreePageSize)
+                return UiSettings.MaxPipeAttributeTreePageSize;
+            return value;
+        }
+
         private string _pipeListHeaderText = "管线列表 (0)";
         private string _statusSummaryText = "暂未加载管线数据";
-        private string _emptyDetailHintText = "请点击左侧管线编号查看属性";
+        private string _emptyDetailHintText = "请展开左侧分类点击管线编号，或在图面点选管线查看属性";
         private Visibility _emptyDetailHintVisibility = Visibility.Visible;
 
         public event Action<PipeAttrTreeNodeVm> RequestBringNodeIntoView;
@@ -652,7 +827,7 @@ namespace process_pipeline.Forms
             _autoZoomOnSelect ? Visibility.Visible : Visibility.Hidden;
 
         public bool HasSinglePipeSelection =>
-            _selectedTreeNode != null && !_selectedTreeNode.IsGroupHeader && _selectedTreeNode.Record != null;
+            _selectedTreeNode != null && _selectedTreeNode.IsPipeLeaf;
 
         public Visibility HasSinglePipeSelectionVisibility =>
             HasSinglePipeSelection ? Visibility.Visible : Visibility.Collapsed;
@@ -799,7 +974,11 @@ namespace process_pipeline.Forms
             private set => SetField(ref _selectedTreeNode, value);
         }
 
-        public void LoadFromDatabase(Database db, Database explicitTemplateDb = null, string explicitTemplateDwgPath = null)
+        public void LoadFromDatabase(
+            Database db,
+            Database explicitTemplateDb = null,
+            string explicitTemplateDwgPath = null,
+            bool preserveSelectedHandle = false)
         {
             if (_activeDatabase != null && db != null && !WorkbenchXrefManager.IsSameDatabase(_activeDatabase, db))
             {
@@ -811,7 +990,7 @@ namespace process_pipeline.Forms
             _explicitTemplateDwgPath = explicitTemplateDwgPath;
             if (db == null)
             {
-                LoadSnapshot(new PipeAttributeSnapshot());
+                LoadSnapshot(new PipeAttributeSnapshot(), preserveSelectedHandle: false);
                 return;
             }
 
@@ -822,7 +1001,7 @@ namespace process_pipeline.Forms
                 explicitTemplateDb,
                 explicitTemplateDwgPath,
                 _preservedManualEdits);
-            LoadSnapshot(snapshot);
+            LoadSnapshot(snapshot, preserveSelectedHandle: preserveSelectedHandle);
         }
 
         public void RefreshCurrentDatabase()
@@ -834,7 +1013,7 @@ namespace process_pipeline.Forms
                 return;
             }
 
-            LoadFromDatabase(targetDb, _explicitTemplateDb, _explicitTemplateDwgPath);
+            LoadFromDatabase(targetDb, _explicitTemplateDb, _explicitTemplateDwgPath, preserveSelectedHandle: true);
         }
 
         /// <summary>
@@ -849,10 +1028,10 @@ namespace process_pipeline.Forms
             if (_activeDatabase != null && !WorkbenchXrefManager.IsSameDatabase(_activeDatabase, changedDb))
                 return;
 
-            LoadFromDatabase(changedDb, _explicitTemplateDb, _explicitTemplateDwgPath);
+            LoadFromDatabase(changedDb, _explicitTemplateDb, _explicitTemplateDwgPath, preserveSelectedHandle: true);
         }
 
-        public void LoadSnapshot(PipeAttributeSnapshot snapshot)
+        public void LoadSnapshot(PipeAttributeSnapshot snapshot, bool preserveSelectedHandle = false)
         {
             _snapshot = snapshot ?? new PipeAttributeSnapshot();
 
@@ -880,7 +1059,7 @@ namespace process_pipeline.Forms
             }
             OnPropertyChanged(nameof(SelectedLayerFilter));
 
-            RebuildFilteredTree();
+            RebuildFilteredTree(preserveSelectedHandle: preserveSelectedHandle);
         }
 
         public void OnTreeSelectionChanged(PipeAttrTreeNodeVm node, bool userInitiated = false)
@@ -889,10 +1068,69 @@ namespace process_pipeline.Forms
         }
 
         /// <summary>
+        /// 为指定一级分组按配置条数追加加载下一批管线节点，返回本次新加载的条数。
+        /// </summary>
+        public int LoadNextBatchForGroup(PipeAttrTreeNodeVm group)
+        {
+            if (group == null || !group.IsGroupHeader || !group.HasMoreRecords)
+                return 0;
+
+            return group.LoadNextBatch(TreePageSize);
+        }
+
+        private void OnGroupExpandedChanged(PipeAttrTreeNodeVm group, bool isExpanded)
+        {
+            if (group == null || !group.IsGroupHeader)
+                return;
+
+            if (isExpanded)
+            {
+                group.EnsureInitialBatchLoaded(TreePageSize);
+                return;
+            }
+
+            // 分组收起时回收已实例化的子管线节点，保持大图纸内存与渲染轻量
+            bool removedSelected = false;
+            if (_selectedPipeNodes.Count > 0)
+            {
+                int before = _selectedPipeNodes.Count;
+                _selectedPipeNodes.RemoveAll(n => ReferenceEquals(n.ParentGroup, group));
+                removedSelected = _selectedPipeNodes.Count != before;
+            }
+
+            if (_selectionAnchorNode != null && ReferenceEquals(_selectionAnchorNode.ParentGroup, group))
+            {
+                _selectionAnchorNode = _selectedPipeNodes.LastOrDefault();
+            }
+
+            if (_selectedTreeNode != null && ReferenceEquals(_selectedTreeNode.ParentGroup, group))
+            {
+                SelectedTreeNode = _selectedPipeNodes.LastOrDefault();
+                removedSelected = true;
+            }
+
+            group.ReclaimChildrenOnCollapse();
+
+            if (removedSelected)
+            {
+                RebuildAttributeRowsForSelection();
+            }
+        }
+
+        /// <summary>
         /// 处理左侧树点击与 Ctrl/Shift 多选逻辑，并联动刷新右侧两列属性表（单选显示完整 19 项，多选显示公共值或 &lt;多种&gt;）。
         /// </summary>
         public void HandleTreeNodeClick(PipeAttrTreeNodeVm node, bool ctrlPressed, bool shiftPressed, bool userInitiated = true)
         {
+            if (node != null && node.IsPlaceholder)
+                return;
+
+            if (node != null && node.IsLoadMoreSentinel)
+            {
+                LoadNextBatchForGroup(node.ParentGroup);
+                return;
+            }
+
             _isHandlingMultiSelectClick = true;
             try
             {
@@ -917,6 +1155,9 @@ namespace process_pipeline.Forms
                     return;
                 }
 
+                if (!node.IsPipeLeaf)
+                    return;
+
                 if (ctrlPressed)
                 {
                     if (_selectedPipeNodes.Contains(node))
@@ -934,7 +1175,7 @@ namespace process_pipeline.Forms
                     _selectionAnchorNode = node;
                     SelectedTreeNode = _selectedPipeNodes.LastOrDefault();
                 }
-                else if (shiftPressed && _selectionAnchorNode != null && !_selectionAnchorNode.IsGroupHeader)
+                else if (shiftPressed && _selectionAnchorNode != null && _selectionAnchorNode.IsPipeLeaf)
                 {
                     var flatLeaves = GetAllVisibleLeafNodes();
                     int idxA = flatLeaves.IndexOf(_selectionAnchorNode);
@@ -993,9 +1234,15 @@ namespace process_pipeline.Forms
             var list = new List<PipeAttrTreeNodeVm>();
             foreach (var group in TreeNodes)
             {
+                if (!group.IsExpanded)
+                    continue;
+
                 foreach (var child in group.Children)
                 {
-                    list.Add(child);
+                    if (child.IsPipeLeaf)
+                    {
+                        list.Add(child);
+                    }
                 }
             }
             return list;
@@ -1022,13 +1269,13 @@ namespace process_pipeline.Forms
             {
                 if (_selectedTreeNode == null)
                 {
-                    EmptyDetailHintText = "请点击左侧管线编号查看属性";
+                    EmptyDetailHintText = "请展开左侧分类点击管线编号，或在图面点选管线查看属性";
                 }
                 else if (_selectedTreeNode.IsGroupHeader)
                 {
-                    EmptyDetailHintText = _selectedTreeNode.Children.Count == 0
+                    EmptyDetailHintText = _selectedTreeNode.TotalRecordCount == 0
                         ? $"【{_selectedTreeNode.Title}】当前无管线记录"
-                        : $"【{_selectedTreeNode.Title}】共 {_selectedTreeNode.Children.Count} 条管线\n请展开并点击具体管线编号查看全部 19 项属性";
+                        : $"【{_selectedTreeNode.Title}】共 {_selectedTreeNode.TotalRecordCount} 条管线\n请展开并点击具体管线编号查看全部 19 项属性";
                 }
                 EmptyDetailHintVisibility = Visibility.Visible;
                 return;
@@ -1315,7 +1562,7 @@ namespace process_pipeline.Forms
             }
         }
 
-        private List<PipeAttributeRecord> GetTargetRecordsForUpsert()
+        public List<PipeAttributeRecord> GetTargetRecordsForUpsert()
         {
             if (_selectedPipeNodes.Count > 0)
             {
@@ -1327,9 +1574,8 @@ namespace process_pipeline.Forms
 
             if (_selectedTreeNode != null && _selectedTreeNode.IsGroupHeader)
             {
-                return _selectedTreeNode.Children
-                    .Where(c => c.Record != null && !c.Record.PipeId.IsNull)
-                    .Select(c => c.Record)
+                return _selectedTreeNode.BackingRecords
+                    .Where(r => r != null && !r.PipeId.IsNull)
                     .ToList();
             }
 
@@ -1365,7 +1611,7 @@ namespace process_pipeline.Forms
                         }
                     });
                 session.UndoRedoManager.ExecuteOperation(op);
-                RebuildFilteredTree();
+                RebuildFilteredTree(preserveSelectedHandle: true);
                 StatusSummaryText = $"已生成/更新 {targets.Count} 条管线的 ws 属性块（支持 Ctrl+Z 撤销）";
                 return true;
             }
@@ -1469,9 +1715,9 @@ namespace process_pipeline.Forms
         private void UpdateStatusSummaryText()
         {
             var allRecords = _snapshot?.Records ?? new List<PipeAttributeRecord>();
-            int pendingCheck = TreeNodes.Count > 0 ? TreeNodes[0].Children.Count : 0;
-            int pendingUpdate = TreeNodes.Count > 1 ? TreeNodes[1].Children.Count : 0;
-            int updated = TreeNodes.Count > 2 ? TreeNodes[2].Children.Count : 0;
+            int pendingCheck = TreeNodes.Count > 0 ? TreeNodes[0].TotalRecordCount : 0;
+            int pendingUpdate = TreeNodes.Count > 1 ? TreeNodes[1].TotalRecordCount : 0;
+            int updated = TreeNodes.Count > 2 ? TreeNodes[2].TotalRecordCount : 0;
             int shown = pendingCheck + pendingUpdate + updated;
 
             if (_selectedPipeNodes.Count > 1)
@@ -1490,7 +1736,7 @@ namespace process_pipeline.Forms
 
         public void LocateSelectedPipe(bool forceZoom = true)
         {
-            if (_selectedTreeNode == null || _selectedTreeNode.IsGroupHeader || _selectedTreeNode.Record == null)
+            if (_selectedTreeNode == null || !_selectedTreeNode.IsPipeLeaf || _selectedTreeNode.Record == null)
                 return;
 
             LocateRecordInCad(_selectedTreeNode.Record, zoomToExtents: forceZoom);
@@ -1615,13 +1861,11 @@ namespace process_pipeline.Forms
                 return SelectPipeByHandle(matchedRecords[0].PipeHandle, fromCadSelection: true);
             }
 
-            // 图面框选多条管线：同步多选左侧树并展示 <多种> 公共属性表
+            // 图面框选多条管线：同步多选左侧树并展示 <多种> 公共属性表（支持跨收起分组或未加载批次自动展开定位）
             var matchedHandles = new HashSet<string>(matchedRecords.Select(r => r.PipeHandle), StringComparer.OrdinalIgnoreCase);
-            var matchedNodes = GetAllVisibleLeafNodes()
-                .Where(n => n.Record != null && matchedHandles.Contains(n.Record.PipeHandle))
-                .ToList();
+            int availableInCurrentFilter = matchedRecords.Count(r => FindGroupContainingHandle(r.PipeHandle) != null);
 
-            if (matchedNodes.Count < matchedRecords.Count)
+            if (availableInCurrentFilter < matchedRecords.Count)
             {
                 _selectedLayerFilter = AllLayersOption;
                 _searchKeyword = string.Empty;
@@ -1630,10 +1874,19 @@ namespace process_pipeline.Forms
                 OnPropertyChanged(nameof(SearchPlaceholderVisibility));
                 OnPropertyChanged(nameof(ClearSearchVisibility));
                 RebuildFilteredTree();
+            }
 
-                matchedNodes = GetAllVisibleLeafNodes()
-                    .Where(n => n.Record != null && matchedHandles.Contains(n.Record.PipeHandle))
-                    .ToList();
+            var matchedNodes = new List<PipeAttrTreeNodeVm>();
+            foreach (var rec in matchedRecords)
+            {
+                if (!matchedHandles.Contains(rec.PipeHandle))
+                    continue;
+                var grp = FindGroupContainingHandle(rec.PipeHandle);
+                var leaf = grp?.EnsureRecordMaterialized(rec.PipeHandle, TreePageSize);
+                if (leaf != null)
+                {
+                    matchedNodes.Add(leaf);
+                }
             }
 
             if (matchedNodes.Count == 0)
@@ -1648,14 +1901,6 @@ namespace process_pipeline.Forms
 
                 foreach (var leaf in matchedNodes)
                 {
-                    foreach (var group in TreeNodes)
-                    {
-                        if (group.Children.Contains(leaf))
-                        {
-                            group.IsExpanded = true;
-                            break;
-                        }
-                    }
                     leaf.IsMultiSelected = true;
                     _selectedPipeNodes.Add(leaf);
                 }
@@ -1675,7 +1920,8 @@ namespace process_pipeline.Forms
         }
 
         /// <summary>
-        /// 按句柄在左侧树中定位并选中指定管线（若当前筛选隐藏了该管线则自动清除冲突筛选）。
+        /// 按句柄在左侧树中定位并选中指定管线（若当前筛选隐藏了该管线则自动清除冲突筛选；
+        /// 若目标管线位于收起分组或尚未渐进加载的批次中，自动展开并加载至目标所在批次）。
         /// </summary>
         public bool SelectPipeByHandle(string pipeHandle, bool fromCadSelection = false)
         {
@@ -1683,9 +1929,9 @@ namespace process_pipeline.Forms
                 return false;
 
             string targetHandle = pipeHandle.Trim();
-            PipeAttrTreeNodeVm foundLeaf = FindLeafNodeByHandle(targetHandle);
+            PipeAttrTreeNodeVm targetGroup = FindGroupContainingHandle(targetHandle);
 
-            if (foundLeaf == null)
+            if (targetGroup == null)
             {
                 bool existsInAll = _snapshot?.Records != null &&
                     _snapshot.Records.Any(r => r != null && string.Equals(r.PipeHandle, targetHandle, StringComparison.OrdinalIgnoreCase));
@@ -1701,23 +1947,18 @@ namespace process_pipeline.Forms
                 OnPropertyChanged(nameof(ClearSearchVisibility));
                 RebuildFilteredTree();
 
-                foundLeaf = FindLeafNodeByHandle(targetHandle);
-                if (foundLeaf == null)
+                targetGroup = FindGroupContainingHandle(targetHandle);
+                if (targetGroup == null)
                     return false;
             }
+
+            PipeAttrTreeNodeVm foundLeaf = targetGroup.EnsureRecordMaterialized(targetHandle, TreePageSize);
+            if (foundLeaf == null)
+                return false;
 
             _isSyncingCadToTree = fromCadSelection;
             try
             {
-                foreach (var group in TreeNodes)
-                {
-                    if (group.Children.Contains(foundLeaf))
-                    {
-                        group.IsExpanded = true;
-                        break;
-                    }
-                }
-
                 ClearAllTreeSelectionFlags();
                 foundLeaf.IsSelected = true;
                 OnTreeSelectionChanged(foundLeaf, userInitiated: !fromCadSelection);
@@ -1730,17 +1971,16 @@ namespace process_pipeline.Forms
             }
         }
 
-        private PipeAttrTreeNodeVm FindLeafNodeByHandle(string handle)
+        private PipeAttrTreeNodeVm FindGroupContainingHandle(string handle)
         {
+            if (string.IsNullOrWhiteSpace(handle))
+                return null;
+
             foreach (var group in TreeNodes)
             {
-                foreach (var child in group.Children)
+                if (group.ContainsBackingHandle(handle))
                 {
-                    if (child.Record != null &&
-                        string.Equals(child.Record.PipeHandle, handle, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return child;
-                    }
+                    return group;
                 }
             }
             return null;
@@ -1760,64 +2000,51 @@ namespace process_pipeline.Forms
             }
         }
 
-        private void RebuildFilteredTree()
+        private void RebuildFilteredTree(bool preserveSelectedHandle = false)
         {
-            string prevSelectedHandle = _selectedTreeNode?.Record?.PipeHandle;
+            string prevSelectedHandle = preserveSelectedHandle ? _selectedTreeNode?.Record?.PipeHandle : null;
 
+            _selectedPipeNodes.Clear();
+            _selectionAnchorNode = null;
+            SelectedTreeNode = null;
             TreeNodes.Clear();
             CurrentAttributeRows.Clear();
 
             var allRecords = _snapshot?.Records ?? new List<PipeAttributeRecord>();
             var filtered = allRecords.Where(MatchesFilter).ToList();
 
-            var pendingCheckNode = PipeAttrTreeNodeVm.CreateGroupNode("待核查", PipeAttributeGroupState.PendingCheck);
-            var pendingUpdateNode = PipeAttrTreeNodeVm.CreateGroupNode("待更新", PipeAttributeGroupState.PendingUpdate);
-            var updatedNode = PipeAttrTreeNodeVm.CreateGroupNode("已更新", PipeAttributeGroupState.Updated);
-
-            PipeAttrTreeNodeVm nodeToSelect = null;
+            var pendingCheckRecords = new List<PipeAttributeRecord>();
+            var pendingUpdateRecords = new List<PipeAttributeRecord>();
+            var updatedRecords = new List<PipeAttributeRecord>();
 
             foreach (var rec in filtered)
             {
-                var leaf = PipeAttrTreeNodeVm.CreatePipeNode(rec);
                 switch (rec.GroupState)
                 {
                     case PipeAttributeGroupState.PendingCheck:
-                        pendingCheckNode.Children.Add(leaf);
+                        pendingCheckRecords.Add(rec);
                         break;
                     case PipeAttributeGroupState.PendingUpdate:
-                        pendingUpdateNode.Children.Add(leaf);
+                        pendingUpdateRecords.Add(rec);
                         break;
                     case PipeAttributeGroupState.Updated:
-                        updatedNode.Children.Add(leaf);
+                        updatedRecords.Add(rec);
                         break;
-                }
-
-                if (!string.IsNullOrEmpty(prevSelectedHandle) &&
-                    string.Equals(rec.PipeHandle, prevSelectedHandle, StringComparison.OrdinalIgnoreCase))
-                {
-                    nodeToSelect = leaf;
                 }
             }
 
-            pendingCheckNode.UpdateCount();
-            pendingUpdateNode.UpdateCount();
-            updatedNode.UpdateCount();
+            var pendingCheckNode = PipeAttrTreeNodeVm.CreateGroupNode("待核查", PipeAttributeGroupState.PendingCheck, OnGroupExpandedChanged);
+            var pendingUpdateNode = PipeAttrTreeNodeVm.CreateGroupNode("待更新", PipeAttributeGroupState.PendingUpdate, OnGroupExpandedChanged);
+            var updatedNode = PipeAttrTreeNodeVm.CreateGroupNode("已更新", PipeAttributeGroupState.Updated, OnGroupExpandedChanged);
 
-            pendingCheckNode.IsExpanded = pendingCheckNode.Children.Count > 0;
-            pendingUpdateNode.IsExpanded = pendingUpdateNode.Children.Count > 0;
-            updatedNode.IsExpanded = updatedNode.Children.Count > 0 && pendingCheckNode.Children.Count == 0 && pendingUpdateNode.Children.Count == 0;
+            // 默认全部收拢，仅挂载全量筛选后的数据列表与 1 个轻量占位子节点，零叶子节点实例化
+            pendingCheckNode.SetBackingRecords(pendingCheckRecords);
+            pendingUpdateNode.SetBackingRecords(pendingUpdateRecords);
+            updatedNode.SetBackingRecords(updatedRecords);
 
             TreeNodes.Add(pendingCheckNode);
             TreeNodes.Add(pendingUpdateNode);
             TreeNodes.Add(updatedNode);
-
-            // 若未恢复原选中句柄，自动默认选中第一条可用管线以便立即可见右侧 19 项属性
-            if (nodeToSelect == null)
-            {
-                nodeToSelect = pendingCheckNode.Children.FirstOrDefault()
-                    ?? pendingUpdateNode.Children.FirstOrDefault()
-                    ?? updatedNode.Children.FirstOrDefault();
-            }
 
             int total = allRecords.Count;
             int shown = filtered.Count;
@@ -1827,19 +2054,50 @@ namespace process_pipeline.Forms
 
             StatusSummaryText = shown == 0
                 ? (total == 0 ? "当前图纸未检测到目标管线" : $"筛选结果 0 / 共 {total} 条")
-                : $"共{shown}条：待核查{pendingCheckNode.Children.Count} · 待更新{pendingUpdateNode.Children.Count} · 已更新{updatedNode.Children.Count}";
+                : $"共{shown}条：待核查{pendingCheckNode.TotalRecordCount} · 待更新{pendingUpdateNode.TotalRecordCount} · 已更新{updatedNode.TotalRecordCount}";
 
-            if (nodeToSelect != null)
+            // 关键字精确搜索命中较少（<= 50 条）时自动展开命中的非空分组，方便直接浏览搜索结果
+            if (!string.IsNullOrWhiteSpace(_searchKeyword) && shown > 0 && shown <= AutoExpandSearchThreshold)
             {
-                nodeToSelect.IsSelected = true;
-                OnTreeSelectionChanged(nodeToSelect);
+                foreach (var grp in TreeNodes)
+                {
+                    if (grp.TotalRecordCount > 0)
+                    {
+                        grp.IsExpanded = true;
+                    }
+                }
+            }
+
+            PipeAttrTreeNodeVm restoredLeaf = null;
+            if (!string.IsNullOrEmpty(prevSelectedHandle))
+            {
+                var targetGroup = FindGroupContainingHandle(prevSelectedHandle);
+                if (targetGroup != null)
+                {
+                    restoredLeaf = targetGroup.EnsureRecordMaterialized(prevSelectedHandle, TreePageSize);
+                }
+            }
+
+            if (restoredLeaf != null)
+            {
+                restoredLeaf.IsSelected = true;
+                OnTreeSelectionChanged(restoredLeaf, userInitiated: false);
             }
             else
             {
-                SelectedTreeNode = null;
-                EmptyDetailHintText = total == 0
-                    ? "当前图纸未检测到有效管线\n请确认已打开包含目标管线图层的图纸"
-                    : "当前筛选条件下无匹配管线";
+                RebuildAttributeRowsForSelection();
+                if (total == 0)
+                {
+                    EmptyDetailHintText = "当前图纸未检测到有效管线\n请确认已打开包含目标管线图层的图纸";
+                }
+                else if (shown == 0)
+                {
+                    EmptyDetailHintText = "当前筛选条件下无匹配管线";
+                }
+                else
+                {
+                    EmptyDetailHintText = "请展开左侧分类点击管线编号，或在图面点选管线查看属性";
+                }
                 EmptyDetailHintVisibility = Visibility.Visible;
             }
         }
@@ -1847,12 +2105,12 @@ namespace process_pipeline.Forms
         private void RebuildEmptyPlaceholderTree()
         {
             TreeNodes.Clear();
-            TreeNodes.Add(PipeAttrTreeNodeVm.CreateGroupNode("待核查", PipeAttributeGroupState.PendingCheck));
-            TreeNodes.Add(PipeAttrTreeNodeVm.CreateGroupNode("待更新", PipeAttributeGroupState.PendingUpdate));
-            TreeNodes.Add(PipeAttrTreeNodeVm.CreateGroupNode("已更新", PipeAttributeGroupState.Updated));
+            TreeNodes.Add(PipeAttrTreeNodeVm.CreateGroupNode("待核查", PipeAttributeGroupState.PendingCheck, OnGroupExpandedChanged));
+            TreeNodes.Add(PipeAttrTreeNodeVm.CreateGroupNode("待更新", PipeAttributeGroupState.PendingUpdate, OnGroupExpandedChanged));
+            TreeNodes.Add(PipeAttrTreeNodeVm.CreateGroupNode("已更新", PipeAttributeGroupState.Updated, OnGroupExpandedChanged));
             foreach (var n in TreeNodes)
             {
-                n.UpdateCount();
+                n.SetBackingRecords(new List<PipeAttributeRecord>());
             }
         }
 
@@ -1910,22 +2168,56 @@ namespace process_pipeline.Forms
     }
 
     /// <summary>
-    /// 左侧 TreeView 节点视图模型（一级状态分组节点 / 二级具体管线句柄节点）。
+    /// 左侧 TreeView 节点视图模型（一级状态分组节点 / 二级具体管线句柄节点 / 懒加载占位与续载哨兵节点）。
     /// </summary>
     public sealed class PipeAttrTreeNodeVm : INotifyPropertyChanged
     {
+        private readonly Action<PipeAttrTreeNodeVm, bool> _expandedChangedCallback;
+        private List<PipeAttributeRecord> _backingRecords = new List<PipeAttributeRecord>();
         private bool _isExpanded;
         private bool _isSelected;
         private bool _isMultiSelected;
         private string _countText = string.Empty;
 
+        private PipeAttrTreeNodeVm(Action<PipeAttrTreeNodeVm, bool> expandedChangedCallback = null)
+        {
+            _expandedChangedCallback = expandedChangedCallback;
+        }
+
         public bool IsGroupHeader { get; private set; }
+        public bool IsPlaceholder { get; private set; }
+        public bool IsLoadMoreSentinel { get; private set; }
+        public bool IsPipeLeaf => !IsGroupHeader && !IsPlaceholder && !IsLoadMoreSentinel && Record != null;
+        public PipeAttrTreeNodeVm ParentGroup { get; private set; }
         public PipeAttributeGroupState GroupState { get; private set; }
         public PipeAttributeRecord Record { get; private set; }
         public string Title { get; private set; }
         public Brush IndicatorBrush { get; private set; }
         public Visibility IndicatorVisibility { get; private set; }
         public string NodeToolTip { get; private set; }
+        public FontStyle TitleFontStyle => IsLoadMoreSentinel ? FontStyles.Italic : FontStyles.Normal;
+        public double TitleOpacity => IsLoadMoreSentinel ? 0.78 : 1.0;
+
+        /// <summary>
+        /// 分组节点对应的全量筛选后记录集合（无论分组是否展开、加载了多少批，批量操作与计数均基于全量集合）。
+        /// </summary>
+        public IReadOnlyList<PipeAttributeRecord> BackingRecords => _backingRecords;
+
+        /// <summary>
+        /// 分组节点下当前筛选匹配的总记录数。
+        /// </summary>
+        public int TotalRecordCount => IsGroupHeader ? _backingRecords.Count : 0;
+
+        /// <summary>
+        /// 分组节点当前已在 UI 树中实例化的管线节点条数。
+        /// </summary>
+        public int LoadedCount { get; private set; }
+
+        /// <summary>
+        /// 分组节点是否还有尚未加载的剩余管线记录。
+        /// </summary>
+        public bool HasMoreRecords => IsGroupHeader && LoadedCount < _backingRecords.Count;
+
         public ObservableCollection<PipeAttrTreeNodeVm> Children { get; } = new ObservableCollection<PipeAttrTreeNodeVm>();
 
         public string CountText
@@ -1950,6 +2242,10 @@ namespace process_pipeline.Forms
                 {
                     _isExpanded = value;
                     OnPropertyChanged();
+                    if (IsGroupHeader)
+                    {
+                        _expandedChangedCallback?.Invoke(this, value);
+                    }
                 }
             }
         }
@@ -1980,15 +2276,155 @@ namespace process_pipeline.Forms
             }
         }
 
+        public void SetBackingRecords(List<PipeAttributeRecord> records)
+        {
+            if (!IsGroupHeader)
+                return;
+
+            _backingRecords = records ?? new List<PipeAttributeRecord>();
+            LoadedCount = 0;
+            _isExpanded = false;
+            OnPropertyChanged(nameof(IsExpanded));
+            OnPropertyChanged(nameof(TotalRecordCount));
+            OnPropertyChanged(nameof(LoadedCount));
+            OnPropertyChanged(nameof(HasMoreRecords));
+
+            Children.Clear();
+            if (_backingRecords.Count > 0)
+            {
+                Children.Add(CreatePlaceholderNode(this));
+            }
+            UpdateCount();
+        }
+
+        public bool ContainsBackingHandle(string pipeHandle)
+        {
+            if (!IsGroupHeader || string.IsNullOrWhiteSpace(pipeHandle) || _backingRecords.Count == 0)
+                return false;
+
+            for (int i = 0; i < _backingRecords.Count; i++)
+            {
+                var rec = _backingRecords[i];
+                if (rec != null && string.Equals(rec.PipeHandle, pipeHandle, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        public void EnsureInitialBatchLoaded(int pageSize)
+        {
+            if (!IsGroupHeader || _backingRecords.Count == 0 || LoadedCount > 0)
+                return;
+
+            Children.Clear();
+            LoadNextBatch(pageSize);
+        }
+
+        public int LoadNextBatch(int pageSize)
+        {
+            if (!IsGroupHeader || LoadedCount >= _backingRecords.Count)
+                return 0;
+
+            if (Children.Count > 0 && Children[Children.Count - 1].IsLoadMoreSentinel)
+            {
+                Children.RemoveAt(Children.Count - 1);
+            }
+            if (Children.Count == 1 && Children[0].IsPlaceholder)
+            {
+                Children.Clear();
+            }
+
+            int batchSize = Math.Max(1, pageSize);
+            int start = LoadedCount;
+            int end = Math.Min(_backingRecords.Count, start + batchSize);
+            for (int i = start; i < end; i++)
+            {
+                Children.Add(CreatePipeNode(_backingRecords[i], this));
+            }
+
+            LoadedCount = end;
+            if (LoadedCount < _backingRecords.Count)
+            {
+                Children.Add(CreateLoadMoreSentinelNode(this, LoadedCount, _backingRecords.Count));
+            }
+
+            OnPropertyChanged(nameof(LoadedCount));
+            OnPropertyChanged(nameof(HasMoreRecords));
+            return end - start;
+        }
+
+        public PipeAttrTreeNodeVm EnsureRecordMaterialized(string pipeHandle, int pageSize)
+        {
+            if (!IsGroupHeader || string.IsNullOrWhiteSpace(pipeHandle))
+                return null;
+
+            int targetIndex = -1;
+            for (int i = 0; i < _backingRecords.Count; i++)
+            {
+                if (_backingRecords[i] != null &&
+                    string.Equals(_backingRecords[i].PipeHandle, pipeHandle, StringComparison.OrdinalIgnoreCase))
+                {
+                    targetIndex = i;
+                    break;
+                }
+            }
+
+            if (targetIndex < 0)
+                return null;
+
+            if (!IsExpanded)
+            {
+                IsExpanded = true;
+            }
+            else if (LoadedCount == 0)
+            {
+                EnsureInitialBatchLoaded(pageSize);
+            }
+
+            while (LoadedCount <= targetIndex && HasMoreRecords)
+            {
+                if (LoadNextBatch(pageSize) <= 0)
+                    break;
+            }
+
+            if (targetIndex < Children.Count &&
+                Children[targetIndex].IsPipeLeaf &&
+                string.Equals(Children[targetIndex].Record.PipeHandle, pipeHandle, StringComparison.OrdinalIgnoreCase))
+            {
+                return Children[targetIndex];
+            }
+
+            return Children.FirstOrDefault(c =>
+                c.IsPipeLeaf && string.Equals(c.Record.PipeHandle, pipeHandle, StringComparison.OrdinalIgnoreCase));
+        }
+
+        public void ReclaimChildrenOnCollapse()
+        {
+            if (!IsGroupHeader)
+                return;
+
+            Children.Clear();
+            LoadedCount = 0;
+            if (_backingRecords.Count > 0)
+            {
+                Children.Add(CreatePlaceholderNode(this));
+            }
+            OnPropertyChanged(nameof(LoadedCount));
+            OnPropertyChanged(nameof(HasMoreRecords));
+        }
+
         public void UpdateCount()
         {
             if (IsGroupHeader)
             {
-                CountText = $"({Children.Count})";
+                CountText = $"({_backingRecords.Count})";
             }
         }
 
-        public static PipeAttrTreeNodeVm CreateGroupNode(string title, PipeAttributeGroupState state)
+        public static PipeAttrTreeNodeVm CreateGroupNode(
+            string title,
+            PipeAttributeGroupState state,
+            Action<PipeAttrTreeNodeVm, bool> expandedChangedCallback = null)
         {
             Brush brush;
             string tip;
@@ -2008,7 +2444,7 @@ namespace process_pipeline.Forms
                     break;
             }
 
-            return new PipeAttrTreeNodeVm
+            return new PipeAttrTreeNodeVm(expandedChangedCallback)
             {
                 IsGroupHeader = true,
                 GroupState = state,
@@ -2019,18 +2455,46 @@ namespace process_pipeline.Forms
             };
         }
 
-        public static PipeAttrTreeNodeVm CreatePipeNode(PipeAttributeRecord record)
+        public static PipeAttrTreeNodeVm CreatePipeNode(PipeAttributeRecord record, PipeAttrTreeNodeVm parentGroup = null)
         {
             string blockDesc = record.HasBoundBlock ? $"已绑定 ws 块 [{record.BlockHandle}]" : "尚未生成 ws 属性块";
             return new PipeAttrTreeNodeVm
             {
                 IsGroupHeader = false,
+                ParentGroup = parentGroup,
                 GroupState = record.GroupState,
                 Record = record,
                 Title = record.TreeNodeDisplayText,
                 IndicatorBrush = Brushes.Transparent,
                 IndicatorVisibility = Visibility.Collapsed,
                 NodeToolTip = $"管线 [{record.PipeHandle}] · {record.LayerName}\n长度：{record.GeometryLengthMeters:0.00} m\n块状态：{blockDesc}"
+            };
+        }
+
+        private static PipeAttrTreeNodeVm CreatePlaceholderNode(PipeAttrTreeNodeVm parentGroup)
+        {
+            return new PipeAttrTreeNodeVm
+            {
+                IsPlaceholder = true,
+                ParentGroup = parentGroup,
+                GroupState = parentGroup.GroupState,
+                Title = string.Empty,
+                IndicatorBrush = Brushes.Transparent,
+                IndicatorVisibility = Visibility.Collapsed
+            };
+        }
+
+        private static PipeAttrTreeNodeVm CreateLoadMoreSentinelNode(PipeAttrTreeNodeVm parentGroup, int loadedCount, int totalCount)
+        {
+            return new PipeAttrTreeNodeVm
+            {
+                IsLoadMoreSentinel = true,
+                ParentGroup = parentGroup,
+                GroupState = parentGroup.GroupState,
+                Title = $"加载更多…（已显示 {loadedCount} / 共 {totalCount} 条）",
+                IndicatorBrush = Brushes.Transparent,
+                IndicatorVisibility = Visibility.Collapsed,
+                NodeToolTip = "向下滚动或点击此处继续加载下一批管线（可在 Config.json 中修改 Ui.PipeAttributeTreePageSize 调整单批加载条数）。"
             };
         }
 
