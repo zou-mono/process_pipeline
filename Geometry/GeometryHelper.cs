@@ -59,6 +59,29 @@ namespace process_pipeline.Geometry
             return (br.Rotation * (180.0 / Math.PI) + 180.0) % 360.0;
         }
 
+        /// <summary>
+        /// 按笛卡尔坐标系四象限划分流向角度（0°=正东，90°=正北，180°=正西，270°=正南，区间左闭右开），
+        /// 返回标准流向分类编号：
+        /// [-45°, 45°) → "1"（自西向东）；
+        /// [45°, 135°) → "3"（自南向北）；
+        /// [135°, 225°) → "2"（自东向西）；
+        /// [225°, 315°) → "4"（自北向南）。
+        /// </summary>
+        public static string ClassifyFlowDirectionCode(double angleDeg)
+        {
+            if (double.IsNaN(angleDeg) || double.IsInfinity(angleDeg))
+                return string.Empty;
+
+            double norm = ((angleDeg % 360.0) + 360.0) % 360.0;
+            if (norm < 45.0 || norm >= 315.0)
+                return "1";
+            if (norm < 135.0)
+                return "3";
+            if (norm < 225.0)
+                return "2";
+            return "4";
+        }
+
         // 返回 (最小距离, 最近段的方向(度), 是否找到有效段)
         public static (double minDist, double segmentDirectionDeg, Point3d closestPoint) GetClosestSegmentInfo(Entity ent, Point3d arrowPoint)
         {

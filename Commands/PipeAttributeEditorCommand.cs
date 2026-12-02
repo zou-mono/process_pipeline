@@ -22,8 +22,16 @@ namespace process_pipeline.Commands
                 return;
             }
 
+            // 静默执行基础自动匹配核查（CHKCUR 新版数据 + CHKATTR 图属标注 + CHKFLOW 流向箭头），
+            // 自动填充可识别属性，并同步打开主核查窗口列出需要人工核对的问题。
+            CheckPipelineCoordinator.ExecuteFullPipelineCheck(
+                Doc.Database,
+                Doc.Editor,
+                allowInteractiveDialog: false,
+                showPalette: true);
+
             PipeAttributePaletteManager.Instance.ShowForActiveDocument();
-            Ed?.WriteMessage("\n[PIPEATTR] 已打开管线属性编辑面板（ArcGIS Identify 侧边模式）。\n");
+            Ed?.WriteMessage("\n[PIPEATTR] 已完成基础自动匹配并打开核查窗口与管线属性编辑面板。\n");
         }
     }
 }

@@ -140,6 +140,20 @@ namespace process_pipeline.Core.AttributeEditor
                 {
                     HomologousPipeBinder.EnsureHomologousPreviousEnriched(targetDb, ctx, explicitPrevDb);
                 }
+
+                if (ctx.PlanPipesById.Count > 0 &&
+                    !ctx.PlanPipesById.Values.Any(p => p != null && p.IsFlowDirectionConsistent.HasValue))
+                {
+                    var flowSvc = new process_pipeline.Commands.FlowArrowService(targetDb, null, false)
+                    {
+                        MaxBufferDistance = CadConfig.MaxBufferDistance,
+                        ArrowLayerName = CadConfig.ArrowLayers,
+                        AngleTolerance = CadConfig.AngleTolerance,
+                        PipeLayerName = CadConfig.PipeLayers,
+                        SuppressBlockingDialog = true
+                    };
+                    flowSvc.CheckAll();
+                }
             }
             catch
             {
@@ -207,11 +221,22 @@ namespace process_pipeline.Core.AttributeEditor
                     !hasNewAuto &&
                     !(planInfo != null && planInfo.CanExemptMissingPlanAnnotation && planInfo.InheritedDiameter.HasValue);
 
+                bool isLxBlockedByConflict =
+                    string.Equals(tag, "LX", StringComparison.OrdinalIgnoreCase) &&
+                    planInfo != null &&
+                    planInfo.HasFlowArrowConflict;
+
                 if (isWidthBlockedByConflict)
                 {
                     autoValue = string.Empty;
                     autoState = PipeAttributeFieldState.MissingOrConflict;
                     autoSummary = $"前置核查冲突：{upstreamConflict}";
+                }
+                else if (isLxBlockedByConflict)
+                {
+                    autoValue = string.Empty;
+                    autoState = PipeAttributeFieldState.MissingOrConflict;
+                    autoSummary = "前置核查冲突：一管多箭头方向冲突，无法自动判定流向";
                 }
                 else if (hasNewAuto)
                 {
@@ -252,7 +277,9 @@ namespace process_pipeline.Core.AttributeEditor
                     autoState = PipeAttributeFieldState.MissingOrConflict;
                     autoSummary = string.Equals(tag, "WIDTH", StringComparison.OrdinalIgnoreCase)
                         ? "未匹配到新版管径标注，且无符合条件的同源上版数据可继承"
-                        : $"必填字段 {tag} 暂无自动匹配结果，请人工补填";
+                        : (string.Equals(tag, "LX", StringComparison.OrdinalIgnoreCase)
+                            ? "未匹配到流向箭头，且无同源上版流向可继承"
+                            : $"必填字段 {tag} 暂无自动匹配结果，请人工补填");
                 }
                 else
                 {
@@ -320,6 +347,10 @@ namespace process_pipeline.Core.AttributeEditor
                 {
                     rec.SummarySuffix = "标注重叠待决";
                 }
+                else if (planInfo != null && planInfo.HasFlowArrowConflict && missingRequiredTags.Contains("LX", StringComparer.OrdinalIgnoreCase))
+                {
+                    rec.SummarySuffix = "多箭头冲突";
+                }
                 else
                 {
                     rec.SummarySuffix = missingRequiredTags.Count == 1
@@ -364,6 +395,32 @@ namespace process_pipeline.Core.AttributeEditor
             sourceHandle = string.Empty;
             sourceDesc = string.Empty;
 
+            string upper = tag.ToUpperInvariant();
+
+            // 0. 流向（LX）优先采用 CHKFLOW 匹配箭头按四象限判定的结果，保留箭头句柄与角度溯源；
+            // 若存在一管多箭头冲突，直接中止自动判定交由待核查处理。
+            if (string.Equals(upper, "LX", StringComparison.Ordinal))
+            {
+                if (planInfo != null && planInfo.HasFlowArrowConflict)
+                {
+                    return false;
+                }
+                if (planInfo != null && !string.IsNullOrWhiteSpace(planInfo.FlowDirectionCode))
+                {
+                    value = PipeAttributeSchemaReader.NormalizeToStoredCode("LX", planInfo.FlowDirectionCode);
+                    sourceHandle = planInfo.MatchedArrowHandle ?? string.Empty;
+                    string uiLabel = PipeAttributeSchemaReader.FormatForUiDisplay("LX", value);
+                    string angleText = planInfo.MatchedArrowAngle.HasValue
+                        ? $"{planInfo.MatchedArrowAngle.Value:0.#}° → {uiLabel}"
+                        : uiLabel;
+                    string reverseHint = planInfo.IsFlowDirectionConsistent == false ? "，管线几何反向待核查" : string.Empty;
+                    sourceDesc = string.IsNullOrWhiteSpace(sourceHandle)
+                        ? $"来源：流向箭头自动识别（{angleText}{reverseHint}）"
+                        : $"来源：流向箭头 [{sourceHandle}]（{angleText}{reverseHint}）";
+                    return true;
+                }
+            }
+
             // 1. 优先采纳 CHKRULE 推导出的明确字段值（GHZT / SJLY / YWIDTH / YHEITH / WIDTH）
             if (ruleUpdates != null &&
                 ruleUpdates.TryGetValue(tag, out string ruleVal) &&
@@ -374,7 +431,6 @@ namespace process_pipeline.Core.AttributeEditor
                 return true;
             }
 
-            string upper = tag.ToUpperInvariant();
             switch (upper)
             {
                 case "WIDTH":
@@ -423,17 +479,7 @@ namespace process_pipeline.Core.AttributeEditor
                     return false;
 
                 case "LX":
-                    if (planInfo != null && planInfo.HasHomologousPreviousMatch && !string.IsNullOrWhiteSpace(inheritedVal))
-                    {
-                        value = PipeAttributeSchemaReader.NormalizeToStoredCode("LX", inheritedVal);
-                        sourceHandle = planInfo.HomologousPreviousBlockHandle ?? string.Empty;
-                        sourceDesc = "来源：上版同源流向继承";
-                        return true;
-                    }
-                    // CHKFLOW 自动判定四方位流向将在下一阶段任务接入；当前暂填默认分类编号 1（自西向东）
-                    value = "1";
-                    sourceDesc = "来源：默认流向编号（待后续接入 CHKFLOW 自动匹配）";
-                    return true;
+                    return false;
 
                 case "GHZT":
                 {

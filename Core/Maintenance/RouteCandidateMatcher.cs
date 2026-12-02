@@ -1042,18 +1042,17 @@ namespace process_pipeline.Core.Maintenance
             if (planInfo.TextLength.HasValue)
                 attrs["LEN"] = $"{planInfo.TextLength.Value:0.##}";
 
-            if (planInfo.IsFlowDirectionConsistent.HasValue)
+            if (!string.IsNullOrWhiteSpace(planInfo.FlowDirectionCode))
             {
-                attrs["LX"] = planInfo.IsFlowDirectionConsistent.Value ? "0" : "1";
+                attrs["LX"] = planInfo.FlowDirectionCode;
             }
-            else if (planInfo.HasHomologousPreviousMatch &&
+            else if (!planInfo.HasFlowArrowConflict &&
+                     planInfo.HasHomologousPreviousMatch &&
                      planInfo.Inherited19Attributes != null &&
                      planInfo.Inherited19Attributes.TryGetValue("LX", out string prevLx) &&
-                     (prevLx == "0" || prevLx == "1"))
+                     !string.IsNullOrWhiteSpace(prevLx))
             {
-                bool prevForward = prevLx == "0";
-                bool planForward = planInfo.IsSameDirectionAsHomologousPrevious ? prevForward : !prevForward;
-                attrs["LX"] = planForward ? "0" : "1";
+                attrs["LX"] = Core.AttributeEditor.PipeAttributeSchemaReader.NormalizeToStoredCode("LX", prevLx);
             }
 
             if (!string.IsNullOrWhiteSpace(planInfo.RawLabelText))

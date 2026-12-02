@@ -249,7 +249,7 @@ namespace process_pipeline.Commands
             //using (Transaction tr = _db.TransactionManager.StartTransaction())
             using (OpenCloseTransaction tr = _db.TransactionManager.StartOpenCloseTransaction())
             {
-                BlockTableRecord btr = (BlockTableRecord)tr.GetObject(_db.CurrentSpaceId, OpenMode.ForRead);
+                BlockTableRecord btr = (BlockTableRecord)tr.GetObject(SymbolUtilityServices.GetBlockModelSpaceId(_db), OpenMode.ForRead);
 
                 foreach (ObjectId id in btr)
                 {
@@ -391,7 +391,7 @@ namespace process_pipeline.Commands
                     {
                         problems[pipeId].IsFixed = true;
                     }
-                    SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, null, null, false, "同源上版免箭头");
+                    SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, null, null, null, string.Empty, false, false, "同源上版免箭头");
                     return;
                 }
 
@@ -404,7 +404,7 @@ namespace process_pipeline.Commands
                     Location = GeometryHelper.RepresentativePoint(pipe_ent),
                     Description = "无匹配箭头（管线附近无任何箭头）"
                 };
-                SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, null, null, false, "无匹配箭头");
+                SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, null, null, null, string.Empty, false, false, "无匹配箭头");
                 return;
             }
 
@@ -479,7 +479,7 @@ namespace process_pipeline.Commands
                     {
                         problems[pipeId].IsFixed = true;
                     }
-                    SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, null, null, false, "同源上版免箭头");
+                    SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, null, null, null, string.Empty, false, false, "同源上版免箭头");
                     return;
                 }
 
@@ -492,7 +492,7 @@ namespace process_pipeline.Commands
                     Location = GeometryHelper.RepresentativePoint(pipe_ent),
                     Description = $"无匹配箭头（在管线{MaxBufferDistance}米范围内没有找到符合方向的箭头）"
                 };
-                SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, null, null, false, "无符合方向箭头");
+                SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, null, null, null, string.Empty, false, false, "无符合方向箭头");
                 //return problems;
             }
             else
@@ -503,16 +503,21 @@ namespace process_pipeline.Commands
                 int reverseCount = reverseItems.Count;
                 int sameCount = sameItems.Count;
 
-                // 情况 1：关联的 1 个或多个箭头方向全部与管线走向一致 -> 归拢直接通过
+                // 情况 1：关联的 1 个或多个箭头方向全部与管线走向一致 -> 归拢直接通过，并按箭头方向四象限写入流向编号
                 if (reverseCount == 0 && sameCount > 0)
                 {
                     if (problems.ContainsKey(pipeId))
                     {
                         problems[pipeId].IsFixed = true;
                     }
-                    SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, closestArrow, flowAngleOpt, true, "流向一致");
+                    double? arrowAngle = closestArrow != null ? (double?)closestArrow.ArrowRot : null;
+                    string lxCode = arrowAngle.HasValue
+                        ? GeometryHelper.ClassifyFlowDirectionCode(arrowAngle.Value)
+                        : string.Empty;
+                    SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, closestArrow, flowAngleOpt, arrowAngle, lxCode, true, false, "流向一致");
                 }
-                // 情况 2：关联的 1 个或多个箭头方向全部与管线走向相反 -> 归拢为单条反向记录（支持右键一键翻转管线流向）
+                // 情况 2：关联的 1 个或多个箭头方向全部与管线走向相反 -> 归拢为单条反向记录（支持右键一键翻转管线流向），
+                // 同时直接依据箭头方向按四象限自动填充 LX（选项 A）
                 else if (sameCount == 0 && reverseCount > 0)
                 {
                     string desc = reverseCount == 1
@@ -530,9 +535,13 @@ namespace process_pipeline.Commands
                         PossibleMatches = orderedMatches,
                         Description = desc
                     };
-                    SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, closestArrow, flowAngleOpt, false, "流向与箭头反向");
+                    double? arrowAngle = closestArrow != null ? (double?)closestArrow.ArrowRot : null;
+                    string lxCode = arrowAngle.HasValue
+                        ? GeometryHelper.ClassifyFlowDirectionCode(arrowAngle.Value)
+                        : string.Empty;
+                    SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, closestArrow, flowAngleOpt, arrowAngle, lxCode, false, false, "流向与箭头反向");
                 }
-                // 情况 3：同向箭头与反向箭头同时存在 -> 全量归拢检出为一管多箭头方向冲突（不再截断前 2 个箭头）
+                // 情况 3：同向箭头与反向箭头同时存在 -> 全量归拢检出为一管多箭头方向冲突（无法自动判定 LX）
                 else
                 {
                     string sameHandles = string.Join("],[", sameItems.Select(x => x.Id.Handle));
@@ -548,7 +557,7 @@ namespace process_pipeline.Commands
                         PossibleMatches = orderedMatches,
                         Description = $"一管多箭头方向冲突：关联 {sameCount} 个同向箭头（[{sameHandles}]）与 {reverseCount} 个反向箭头（[{revHandles}]）"
                     };
-                    SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, closestArrow, flowAngleOpt, false, "多箭头方向冲突");
+                    SyncFlowDirectionToDatasetContext(pipeId, pipe_ent, closestArrow, flowAngleOpt, null, string.Empty, false, true, "多箭头方向冲突");
                 }
             }
         }
@@ -577,7 +586,10 @@ namespace process_pipeline.Commands
             Entity pipeEnt,
             MatchItem closestArrow,
             double? flowAngle,
+            double? matchedArrowAngle,
+            string flowDirectionCode,
             bool isConsistent,
+            bool hasConflict,
             string statusText)
         {
             if (pipeId.IsNull || !pipeId.IsValid || pipeEnt == null)
@@ -610,9 +622,12 @@ namespace process_pipeline.Commands
                 };
             }
 
-            enriched.FlowDirectionAngle = flowAngle;
+            enriched.FlowDirectionAngle = matchedArrowAngle ?? flowAngle;
+            enriched.MatchedArrowAngle = matchedArrowAngle;
+            enriched.FlowDirectionCode = flowDirectionCode ?? string.Empty;
             enriched.IsFlowDirectionConsistent = isConsistent;
-            enriched.MatchedArrowHandle = closestArrow != null && !closestArrow.Id.IsNull
+            enriched.HasFlowArrowConflict = hasConflict;
+            enriched.MatchedArrowHandle = (!hasConflict && closestArrow != null && !closestArrow.Id.IsNull)
                 ? closestArrow.Id.Handle.ToString()
                 : string.Empty;
             enriched.FlowDirectionText = statusText ?? string.Empty;
@@ -991,7 +1006,7 @@ namespace process_pipeline.Commands
             // 第一次调用：全量扫描数据库
             using (Transaction tr = db.TransactionManager.StartOpenCloseTransaction())
             {
-                BlockTableRecord btr = (BlockTableRecord)tr.GetObject(db.CurrentSpaceId, OpenMode.ForRead);
+                BlockTableRecord btr = (BlockTableRecord)tr.GetObject(SymbolUtilityServices.GetBlockModelSpaceId(db), OpenMode.ForRead);
                 foreach (ObjectId id in btr)
                 {
                     if (id.ObjectClass.DxfName == "INSERT")

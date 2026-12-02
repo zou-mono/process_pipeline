@@ -5,9 +5,11 @@ using System.Linq;
 using System.Reflection;
 using System.Threading;
 using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Geometry;
 using Autodesk.AutoCAD.Runtime;
 using NLog;
 using process_pipeline.Commands;
+using process_pipeline.Core;
 using process_pipeline.Core.AttributeEditor;
 using process_pipeline.Core.Config;
 using process_pipeline.Forms;
@@ -73,6 +75,7 @@ namespace Cad.Plugin
             RunCase("12.9-04 改值补全与重置自动匹配后左侧树三态分组即时流转回流校验", TestGroupStateReflowOnEditAndResetToAuto);
             RunCase("12.9-05 核查窗口与属性表双面板程序化选中屏蔽作用域隔离校验", TestDualPaletteProgrammaticSelectionIsolation);
             RunCase("12.9-06 分类字段三态映射（内存存编号/ws块显示中文/下拉编号-中文）与字段显示名配置持久化校验", TestCategoryCodeStorageCadLabelAndDisplayNamesConfig);
+            RunCase("12.9-07 流向箭头四象限自动识别 LX（含反向选项A/多箭头冲突/缺失待核查）与全量核查联动校验", TestFlowArrowFourQuadrantLxMatchingAndFullCheckPipeline);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -1602,6 +1605,227 @@ namespace Cad.Plugin
             staThread.Start();
             staThread.Join();
             if (wpfEx != null) throw wpfEx;
+        }
+
+        private static void TestFlowArrowFourQuadrantLxMatchingAndFullCheckPipeline()
+        {
+            // 1. 笛卡尔四象限边界与常规角度分类单测（左闭右开）
+            var quadrantCases = new (double angle, string expected)[]
+            {
+                (-45.0, "1"),
+                (0.0, "1"),
+                (44.99, "1"),
+                (315.0, "1"),
+                (359.99, "1"),
+                (360.0, "1"),
+                (45.0, "3"),
+                (90.0, "3"),
+                (134.99, "3"),
+                (135.0, "2"),
+                (180.0, "2"),
+                (224.99, "2"),
+                (225.0, "4"),
+                (270.0, "4"),
+                (-90.0, "4"),
+                (314.99, "4")
+            };
+            foreach (var c in quadrantCases)
+            {
+                string actual = process_pipeline.Geometry.GeometryHelper.ClassifyFlowDirectionCode(c.angle);
+                AssertTrue(actual == c.expected,
+                    $"角度 {c.angle}° 四象限分类预期 '{c.expected}'，实际 '{actual}'");
+            }
+            AssertTrue(string.IsNullOrEmpty(process_pipeline.Geometry.GeometryHelper.ClassifyFlowDirectionCode(double.NaN)),
+                "NaN 角度应返回空字符串");
+
+            // 2. 合成图全场景校验：四象限顺向、反向管线按箭头填LX（选项A）、一管多箭头冲突、无箭头缺项待核查
+            using (var synDb = new Database(true, true))
+            {
+                string hEast, hNorth, hWest, hSouth, hReverse, hConflict, hNoArrow;
+                string arrowEastHandle, arrowReverseHandle;
+                using (Transaction tr = synDb.TransactionManager.StartTransaction())
+                {
+                    var lt = (LayerTable)tr.GetObject(synDb.LayerTableId, OpenMode.ForWrite);
+                    foreach (string layerName in new[] { "3-污水管-2025新建", "3-标注-流向", "3-标注-管径" })
+                    {
+                        if (!lt.Has(layerName))
+                        {
+                            var ltr = new LayerTableRecord { Name = layerName };
+                            lt.Add(ltr);
+                            tr.AddNewlyCreatedDBObject(ltr, true);
+                        }
+                    }
+
+                    var bt = (BlockTable)tr.GetObject(synDb.BlockTableId, OpenMode.ForWrite);
+                    var arrowBtr = new BlockTableRecord { Name = "TEST_ARROW_BLK" };
+                    ObjectId arrowBlkId = bt.Add(arrowBtr);
+                    tr.AddNewlyCreatedDBObject(arrowBtr, true);
+
+                    var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+                    string AddPipeAndLabel(Point2d p0, Point2d p1)
+                    {
+                        var pl = new Polyline(2);
+                        pl.AddVertexAt(0, p0, 0, 0, 0);
+                        pl.AddVertexAt(1, p1, 0, 0, 0);
+                        ms.AppendEntity(pl);
+                        tr.AddNewlyCreatedDBObject(pl, true);
+                        pl.Layer = "3-污水管-2025新建";
+                        pl.ColorIndex = 1;
+
+                        var txt = new DBText
+                        {
+                            TextString = "d600",
+                            Height = 2.5,
+                            Position = new Point3d((p0.X + p1.X) * 0.5, (p0.Y + p1.Y) * 0.5 + 3.0, 0)
+                        };
+                        ms.AppendEntity(txt);
+                        tr.AddNewlyCreatedDBObject(txt, true);
+                        txt.Layer = "3-标注-管径";
+                        return pl.Handle.ToString();
+                    }
+
+                    string AddArrow(double x, double y, double arrowDirDeg)
+                    {
+                        // GeometryHelper.ArrowAngle(br) = (br.Rotation * 180/PI + 180) % 360
+                        double rotRad = (((arrowDirDeg - 180.0) % 360.0) + 360.0) % 360.0 * Math.PI / 180.0;
+                        var br = new BlockReference(new Point3d(x, y, 0), arrowBlkId)
+                        {
+                            Rotation = rotRad
+                        };
+                        ms.AppendEntity(br);
+                        tr.AddNewlyCreatedDBObject(br, true);
+                        br.Layer = "3-标注-流向";
+                        return br.Handle.ToString();
+                    }
+
+                    // 1) 正东 0° -> LX="1" (自西向东)
+                    hEast = AddPipeAndLabel(new Point2d(0, 0), new Point2d(80, 0));
+                    arrowEastHandle = AddArrow(40, 2, 0.0);
+
+                    // 2) 正北 90° -> LX="3" (自南向北)
+                    hNorth = AddPipeAndLabel(new Point2d(300, 0), new Point2d(300, 80));
+                    AddArrow(302, 40, 90.0);
+
+                    // 3) 正西 180° -> LX="2" (自东向西)
+                    hWest = AddPipeAndLabel(new Point2d(680, 0), new Point2d(600, 0));
+                    AddArrow(640, 2, 180.0);
+
+                    // 4) 正南 270° -> LX="4" (自北向南)
+                    hSouth = AddPipeAndLabel(new Point2d(900, 80), new Point2d(900, 0));
+                    AddArrow(902, 40, 270.0);
+
+                    // 5) 反向管线（管线自西向东 0°，但箭头指向正西 180°）-> 选项 A：仍自动填 LX="2"（自东向西），同时核查报 DirectionConflict
+                    hReverse = AddPipeAndLabel(new Point2d(0, 300), new Point2d(80, 300));
+                    arrowReverseHandle = AddArrow(40, 302, 180.0);
+
+                    // 6) 一管多箭头方向冲突（同向 0° + 反向 180°）-> LX 留空标红，进入待核查
+                    hConflict = AddPipeAndLabel(new Point2d(300, 300), new Point2d(380, 300));
+                    AddArrow(320, 302, 0.0);
+                    AddArrow(360, 302, 180.0);
+
+                    // 7) 无匹配箭头且无上版数据 -> LX 留空标红，进入待核查
+                    hNoArrow = AddPipeAndLabel(new Point2d(600, 300), new Point2d(680, 300));
+
+                    tr.Commit();
+                }
+
+                var synSession = DocumentSessionManager.GetOrCreateSession(synDb);
+                synSession.ClearAll();
+
+                var synSnap = PipeAttributeAggregator.BuildAggregatedSnapshot(synDb, synSession);
+
+                var recEast = synSnap.Records.First(r => r.PipeHandle == hEast);
+                var recNorth = synSnap.Records.First(r => r.PipeHandle == hNorth);
+                var recWest = synSnap.Records.First(r => r.PipeHandle == hWest);
+                var recSouth = synSnap.Records.First(r => r.PipeHandle == hSouth);
+                var recRev = synSnap.Records.First(r => r.PipeHandle == hReverse);
+                var recConflict = synSnap.Records.First(r => r.PipeHandle == hConflict);
+                var recNoArrow = synSnap.Records.First(r => r.PipeHandle == hNoArrow);
+
+                AssertTrue(recEast.GetField("LX").Value == "1" && recEast.GetField("LX").SourceHandle == arrowEastHandle,
+                    $"正东箭头管线 LX 应为 '1' 且溯源箭头 [{arrowEastHandle}]，实际='{recEast.GetField("LX").Value}' / '{recEast.GetField("LX").SourceHandle}'");
+                AssertTrue(recNorth.GetField("LX").Value == "3", $"正北箭头管线 LX 应为 '3'，实际='{recNorth.GetField("LX").Value}'");
+                AssertTrue(recWest.GetField("LX").Value == "2", $"正西箭头管线 LX 应为 '2'，实际='{recWest.GetField("LX").Value}'");
+                AssertTrue(recSouth.GetField("LX").Value == "4", $"正南箭头管线 LX 应为 '4'，实际='{recSouth.GetField("LX").Value}'");
+
+                // 验证选项 A：管线与箭头反向时，LX 仍依箭头方向填 "2"，且提示包含反向待核查
+                var revLx = recRev.GetField("LX");
+                AssertTrue(revLx.Value == "2" &&
+                           revLx.State == PipeAttributeFieldState.AutoMatched &&
+                           revLx.SourceHandle == arrowReverseHandle &&
+                           revLx.SourceSummary.Contains("管线几何反向待核查"),
+                    $"反向管线（选项 A）应直接按箭头朝向填 LX='2' 并标注反向待核查，实际值='{revLx.Value}', 状态={revLx.State}, 摘要='{revLx.SourceSummary}'");
+
+                // 验证多箭头冲突与无箭头均进入待核查并标红
+                var conflictLx = recConflict.GetField("LX");
+                AssertTrue(string.IsNullOrEmpty(conflictLx.Value) &&
+                           conflictLx.State == PipeAttributeFieldState.MissingOrConflict &&
+                           recConflict.GroupState == PipeAttributeGroupState.PendingCheck &&
+                           recConflict.SummarySuffix == "多箭头冲突",
+                    $"多箭头方向冲突管线 LX 应为空标红并归入待核查(多箭头冲突)，实际值='{conflictLx.Value}', 状态={conflictLx.State}, 组={recConflict.GroupState}, 后缀='{recConflict.SummarySuffix}'");
+
+                var noArrowLx = recNoArrow.GetField("LX");
+                AssertTrue(string.IsNullOrEmpty(noArrowLx.Value) &&
+                           noArrowLx.State == PipeAttributeFieldState.MissingOrConflict &&
+                           recNoArrow.GroupState == PipeAttributeGroupState.PendingCheck,
+                    $"无箭头且无上版继承管线 LX 应为空标红并归入待核查，实际值='{noArrowLx.Value}', 状态={noArrowLx.State}, 组={recNoArrow.GroupState}");
+
+                // 验证同步执行 ExecuteFullPipelineCheck 会产生反向冲突等核查条目供核查窗口展示
+                var pipelineSummary = CheckPipelineCoordinator.ExecuteFullPipelineCheck(
+                    synDb, null, allowInteractiveDialog: false, showPalette: false);
+                AssertTrue(pipelineSummary != null &&
+                           !pipelineSummary.PreCheckBlocked &&
+                           pipelineSummary.ExecutedRuleIds.Contains("FlowArrow", StringComparer.OrdinalIgnoreCase) &&
+                           pipelineSummary.AllMergedIssues.Any(i => i.TargetHandle == hReverse && i.Type == process_pipeline.Utils.ProblemType.DirectionConflict) &&
+                           pipelineSummary.AllMergedIssues.Any(i => i.TargetHandle == hConflict && i.Type == process_pipeline.Utils.ProblemType.OneToMany),
+                    "ExecuteFullPipelineCheck 应静默运行含 CHKFLOW 在内的基础核查并检出反向与多箭头冲突供核查窗口列出");
+            }
+
+            // 3. 真实样图（新版数据.dwg + 上版数据.dwg）静默 CHKFLOW 触发与流向四象限分布校验
+            string newDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(newDwgPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                workDb.CloseInput(true);
+
+                var session = DocumentSessionManager.GetOrCreateSession(workDb);
+                session.ClearAll();
+
+                var snap = PipeAttributeAggregator.BuildAggregatedSnapshot(workDb, session, explicitPreviousDwgPath: prevDwgPath);
+                var ctx = session.DatasetContext;
+
+                int arrowMatchedCount = ctx.PlanPipesById.Values.Count(p => !string.IsNullOrWhiteSpace(p.FlowDirectionCode));
+                int reversedWithLxCount = ctx.PlanPipesById.Values.Count(p =>
+                    p.IsFlowDirectionConsistent == false &&
+                    !p.HasFlowArrowConflict &&
+                    !string.IsNullOrWhiteSpace(p.FlowDirectionCode));
+                int conflictArrowCount = ctx.PlanPipesById.Values.Count(p => p.HasFlowArrowConflict);
+
+                var lxByCode = snap.Records
+                    .Select(r => r.GetField("LX")?.Value ?? string.Empty)
+                    .GroupBy(v => string.IsNullOrEmpty(v) ? "(空)" : v)
+                    .OrderBy(g => g.Key)
+                    .Select(g => $"{g.Key}:{g.Count()}")
+                    .ToList();
+
+                int withArrowSourceHandle = snap.Records.Count(r =>
+                {
+                    var f = r.GetField("LX");
+                    return f != null && !string.IsNullOrWhiteSpace(f.SourceHandle) && f.SourceSummary.Contains("流向箭头");
+                });
+
+                Logger.Info($"[12.9-07] 真实样图静默 CHKFLOW 汇总：箭头匹配={arrowMatchedCount} 条（其中反向仍按箭头填LX={reversedWithLxCount} 条），多箭头冲突={conflictArrowCount} 条，含箭头溯源={withArrowSourceHandle} 条，LX分布=[{string.Join(", ", lxByCode)}]");
+
+                AssertTrue(arrowMatchedCount > 100, $"新版数据.dwg 静默 CHKFLOW 后应有超过 100 条管线自动识别流向编号，实际={arrowMatchedCount}");
+                AssertTrue(withArrowSourceHandle > 50, $"应记录流向箭头来源句柄以支持右键定位，实际={withArrowSourceHandle}");
+                AssertTrue(snap.Records.All(r =>
+                {
+                    string v = r.GetField("LX")?.Value ?? string.Empty;
+                    return string.IsNullOrEmpty(v) || v == "1" || v == "2" || v == "3" || v == "4";
+                }), "全部管线 LX 内部值均须为空或合法四方位编号 1/2/3/4");
+            }
         }
 
         private static string ResolveDataFilePath(string fileName)

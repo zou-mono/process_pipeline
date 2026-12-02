@@ -191,9 +191,24 @@ namespace process_pipeline.Core.DataSource
         public double? FlowDirectionAngle { get; set; }
 
         /// <summary>
+        /// 匹配到的流向箭头实际朝向角度（度，0~360，0°=正东，90°=正北；无匹配箭头或多箭头方向冲突时为 null）。
+        /// </summary>
+        public double? MatchedArrowAngle { get; set; }
+
+        /// <summary>
+        /// 根据匹配到的流向箭头方向按四象限自动判定的流向分类编号（"1"=自西向东、"2"=自东向西、"3"=自南向北、"4"=自北向南；无法唯一判定时为空）。
+        /// </summary>
+        public string FlowDirectionCode { get; set; } = string.Empty;
+
+        /// <summary>
         /// 流向是否与管线绘制方向一致（无反向冲突）。
         /// </summary>
         public bool? IsFlowDirectionConsistent { get; set; }
+
+        /// <summary>
+        /// 是否存在“一管多箭头方向冲突”（同向与反向箭头同时关联，导致无法自动判定流向）。
+        /// </summary>
+        public bool HasFlowArrowConflict { get; set; }
 
         /// <summary>
         /// 匹配到的最近流向箭头块句柄（Stage 4 Commit 4.2）。
@@ -324,10 +339,21 @@ namespace process_pipeline.Core.DataSource
             if (FlowDirectionAngle.HasValue)
                 Polyline.Attributes["LX_ANGLE"] = FlowDirectionAngle.Value;
 
+            if (MatchedArrowAngle.HasValue)
+                Polyline.Attributes["ARROW_ANGLE"] = MatchedArrowAngle.Value;
+            else
+                Polyline.Attributes.Remove("ARROW_ANGLE");
+
             if (IsFlowDirectionConsistent.HasValue)
             {
                 Polyline.Attributes["LX_VALID"] = IsFlowDirectionConsistent.Value;
-                Polyline.Attributes["LX"] = IsFlowDirectionConsistent.Value ? "0" : "1";
+                Polyline.Attributes["LX"] = !string.IsNullOrWhiteSpace(FlowDirectionCode)
+                    ? FlowDirectionCode
+                    : string.Empty;
+            }
+            else if (!string.IsNullOrWhiteSpace(FlowDirectionCode))
+            {
+                Polyline.Attributes["LX"] = FlowDirectionCode;
             }
 
             if (!string.IsNullOrWhiteSpace(MatchedArrowHandle))
