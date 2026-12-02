@@ -475,6 +475,222 @@ namespace process_pipeline.Core
     }
 
     /// <summary>
+    /// 裁定“一管多箭头方向冲突”的复合可逆操作（采用同向箭头，或采用反向箭头并翻转管线）：
+    /// 1. 在单个事务与 PaletteRefreshManager.SuppressEventsScope() 保护下写入专用 XData (PIPE_FLOW_ARROW = 指定箭头句柄)，
+    ///    采用反向箭头时同步翻转管线几何方向（Curve.ReverseCurve()）；
+    /// 2. 事务提交后局部同步 PipeDatasetContext 流向属性并通知会话变更（触发已打开的 PIPEATTR 面板实时更新 LX 与分组）；
+    /// 3. Undo 时完整还原几何方向与原始 PIPE_FLOW_ARROW XData（含清除原无 XData 状态），并恢复冲突核查记录与属性表状态。
+    /// </summary>
+    public class ResolveFlowArrowConflictOperation : IUserOperation
+    {
+        private readonly ObjectId _pipeId;
+        private readonly string _targetArrowHandle;
+        private readonly double _targetArrowAngle;
+        private readonly bool _reversePipe;
+        private readonly CheckIssueItem _beforeSnapshot;
+        private readonly Action<ObjectId, CheckIssueItem, bool> _onStateRestoredOrChanged;
+
+        private string _previousPinnedArrowHandle;
+        private bool _hasCapturedPreviousState;
+        private bool _executedGeometryReverse;
+
+        public string Description { get; }
+        public bool TouchesCadDatabase => true;
+        public ObjectId TargetObjectId => _pipeId;
+
+        public ResolveFlowArrowConflictOperation(
+            ObjectId pipeId,
+            string targetArrowHandle,
+            double targetArrowAngle,
+            bool reversePipe,
+            CheckIssueItem beforeSnapshot,
+            Action<ObjectId, CheckIssueItem, bool> onStateRestoredOrChanged)
+        {
+            if (pipeId.IsNull)
+                throw new ArgumentException("目标管线 ObjectId 不能为空", nameof(pipeId));
+            if (string.IsNullOrWhiteSpace(targetArrowHandle))
+                throw new ArgumentException("指定流向箭头句柄不能为空", nameof(targetArrowHandle));
+
+            _pipeId = pipeId;
+            _targetArrowHandle = targetArrowHandle.Trim();
+            _targetArrowAngle = targetArrowAngle;
+            _reversePipe = reversePipe;
+            _beforeSnapshot = beforeSnapshot?.CloneSnapshot();
+            _onStateRestoredOrChanged = onStateRestoredOrChanged;
+
+            string pipeHandle = !string.IsNullOrWhiteSpace(_beforeSnapshot?.TargetHandle)
+                ? _beforeSnapshot.TargetHandle
+                : pipeId.Handle.ToString();
+            string lxCode = Geometry.GeometryHelper.ClassifyFlowDirectionCode(_targetArrowAngle);
+            string lxLabel = AttributeEditor.PipeAttributeSchemaReader.FormatForUiDisplay("LX", lxCode);
+            Description = _reversePipe
+                ? $"管线 {pipeHandle} 采用反向箭头 [{_targetArrowHandle}]（{lxLabel}）并翻转流向"
+                : $"管线 {pipeHandle} 确认采用同向箭头 [{_targetArrowHandle}]（{lxLabel}）";
+        }
+
+        public void Execute()
+        {
+            if (!ApplyToCad(isUndo: false, out Database targetDb))
+                return;
+
+            SyncSinglePipeFlowContext(targetDb, _pipeId, "ResolveFlowArrowConflict");
+
+            CheckIssueItem afterSnapshot = _beforeSnapshot?.CloneSnapshot();
+            if (afterSnapshot != null)
+            {
+                string lxCode = Geometry.GeometryHelper.ClassifyFlowDirectionCode(_targetArrowAngle);
+                string lxLabel = AttributeEditor.PipeAttributeSchemaReader.FormatForUiDisplay("LX", lxCode);
+                afterSnapshot.Status = IssueReviewStatus.Resolved;
+                afterSnapshot.Remark = _reversePipe
+                    ? $"已采用反向箭头 [{_targetArrowHandle}]（{lxLabel}）并翻转管线（已修复）"
+                    : $"已确认采用同向箭头 [{_targetArrowHandle}]（{lxLabel}）（已修复）";
+            }
+
+            _onStateRestoredOrChanged?.Invoke(_pipeId, afterSnapshot, false);
+        }
+
+        public void Undo()
+        {
+            if (!ApplyToCad(isUndo: true, out Database targetDb))
+                return;
+
+            SyncSinglePipeFlowContext(targetDb, _pipeId, "UndoResolveFlowArrowConflict");
+            _onStateRestoredOrChanged?.Invoke(_pipeId, _beforeSnapshot?.CloneSnapshot(), true);
+        }
+
+        private bool ApplyToCad(bool isUndo, out Database targetDb)
+        {
+            targetDb = null;
+            if (_pipeId.IsNull || !_pipeId.IsValid || _pipeId.IsErased)
+                return false;
+
+            Document activeDoc = null;
+            try { activeDoc = AcadApp.DocumentManager?.MdiActiveDocument; } catch { activeDoc = null; }
+
+            targetDb = _pipeId.Database ?? activeDoc?.Database;
+            if (targetDb == null)
+                return false;
+
+            bool isActiveDoc = activeDoc != null && !activeDoc.IsDisposed && WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, targetDb);
+            DocumentLock docLock = WorkbenchXrefManager.AcquireDocumentLockIfNeeded(targetDb);
+            bool committed = false;
+
+            try
+            {
+                if (isActiveDoc)
+                {
+                    try
+                    {
+                        process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphics(activeDoc);
+                        activeDoc.Editor?.SetImpliedSelection(Array.Empty<ObjectId>());
+                    }
+                    catch { }
+                }
+
+                using (process_pipeline.Utils.PaletteRefreshManager.SuppressEventsScope())
+                using (Transaction tr = targetDb.TransactionManager.StartTransaction())
+                {
+                    try
+                    {
+                        Curve cv = tr.GetObject(_pipeId, OpenMode.ForWrite, false) as Curve;
+                        if (cv == null || cv.IsErased)
+                        {
+                            tr.Abort();
+                            return false;
+                        }
+
+                        Commands.FlowArrowService.EnsureFlowArrowRegAppRegistered(targetDb, tr);
+
+                        if (!isUndo)
+                        {
+                            if (!_hasCapturedPreviousState)
+                            {
+                                _previousPinnedArrowHandle = Commands.FlowArrowService.ReadLinkedArrowHandleFromXData(cv);
+                                _hasCapturedPreviousState = true;
+                            }
+
+                            if (_reversePipe)
+                            {
+                                cv.ReverseCurve();
+                                _executedGeometryReverse = true;
+                            }
+                            else
+                            {
+                                _executedGeometryReverse = false;
+                            }
+
+                            Commands.FlowArrowService.WriteLinkedArrowHandleToXData(cv, _targetArrowHandle);
+                        }
+                        else
+                        {
+                            if (_reversePipe && _executedGeometryReverse)
+                            {
+                                cv.ReverseCurve();
+                                _executedGeometryReverse = false;
+                            }
+
+                            if (!string.IsNullOrWhiteSpace(_previousPinnedArrowHandle))
+                            {
+                                Commands.FlowArrowService.WriteLinkedArrowHandleToXData(cv, _previousPinnedArrowHandle);
+                            }
+                            else
+                            {
+                                Commands.FlowArrowService.ClearLinkedArrowHandleFromXData(cv);
+                            }
+                        }
+
+                        cv.RecordGraphicsModified(true);
+                        tr.Commit();
+                        committed = true;
+                    }
+                    catch
+                    {
+                        tr.Abort();
+                        committed = false;
+                    }
+                }
+
+                if (committed && isActiveDoc)
+                {
+                    try { targetDb.TransactionManager?.QueueForGraphicsFlush(); } catch { }
+                    try { activeDoc.TransactionManager?.FlushGraphics(); } catch { }
+                    try { activeDoc.Editor?.UpdateScreen(); } catch { }
+                }
+            }
+            finally
+            {
+                docLock?.Dispose();
+            }
+
+            return committed;
+        }
+
+        private static void SyncSinglePipeFlowContext(Database db, ObjectId pipeId, string reason)
+        {
+            if (db == null || pipeId.IsNull)
+                return;
+
+            try
+            {
+                var flowSvc = new Commands.FlowArrowService(db, null, false)
+                {
+                    MaxBufferDistance = CadConfig.MaxBufferDistance,
+                    ArrowLayerName = CadConfig.ArrowLayers,
+                    AngleTolerance = CadConfig.AngleTolerance,
+                    PipeLayerName = CadConfig.PipeLayers,
+                    SuppressBlockingDialog = true
+                };
+                flowSvc.CheckIncremental(new List<ObjectId> { pipeId });
+                DocumentSessionManager.RaiseSessionDataChanged(db, reason);
+            }
+            catch
+            {
+                // 静默忽略非关键上下文刷新异常，不阻断主操作回写
+            }
+        }
+    }
+
+    /// <summary>
     /// 管线与属性块 CAD Group + XData (PIPE_CHECK_LINK) 可逆绑定操作（支持单条与批量，Stage 3 Commit 3.2）。
     /// 
     /// 架构设计说明：

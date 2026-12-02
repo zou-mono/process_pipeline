@@ -319,7 +319,7 @@ namespace process_pipeline.Models
                     return "点击行可查看全部关联流向箭头，右键可一键翻转管线流向";
 
                 if (Type == ProblemType.OneToMany)
-                    return "点击行可查看全部关联流向箭头外框与连线，需人工核查和编辑（修正方向矛盾的流向箭头，或在汇流/分流点打断管线）";
+                    return "点击行可查看全部关联流向箭头外框与连线，右键可选择采用同向箭头或采用反向箭头并翻转管线以指定最终流向";
 
                 if (Type == ProblemType.NoAdjacentItems)
                     return "双击行可定位到该管段，需人工核查和编辑（在管线邻近位置补充绘制流向箭头）";

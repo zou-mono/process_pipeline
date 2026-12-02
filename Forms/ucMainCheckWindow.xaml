@@ -1227,11 +1227,17 @@
                           Command="{Binding EraseSelectedPlanEntitiesCommand}"
                           Visibility="{Binding ErasePlanEntitiesVisibility}"/>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding PlanFixSeparatorVisibility}" />
-                <!-- 专属修复区：流向冲突一键反转（纯文字清爽呈现） -->
+                <!-- 专属修复区：流向冲突一键反转 / 一管多箭头方向冲突二选一裁定（纯文字清爽呈现） -->
                 <MenuItem Header="{Binding ReversePipeMenuHeader}"
                           Command="{Binding ReverseSelectedPipeCommand}"
                           Visibility="{Binding ReversePipeMenuVisibility}"/>
-                <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding ReversePipeMenuVisibility}" />
+                <MenuItem Header="{Binding ResolveFlowSameArrowMenuHeader}"
+                          Command="{Binding ResolveFlowWithSameArrowCommand}"
+                          Visibility="{Binding ResolveFlowConflictMenuVisibility}"/>
+                <MenuItem Header="{Binding ResolveFlowReverseArrowMenuHeader}"
+                          Command="{Binding ResolveFlowWithReverseArrowCommand}"
+                          Visibility="{Binding ResolveFlowConflictMenuVisibility}"/>
+                <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding FlowArrowFixSeparatorVisibility}" />
                 <!-- 专属修复区：属性块模式一键绑定编组（纯文字清爽呈现） -->
                 <MenuItem Header="{Binding BindGroupMenuHeader}"
                           Command="{Binding BindSelectedGroupCommand}"

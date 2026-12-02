@@ -57,6 +57,11 @@ namespace process_pipeline.Commands
 
     public class FlowArrowService : CadBase<Dictionary<ObjectId, ProblemItem>>, ICheckRule
     {
+        /// <summary>
+        /// 一管多箭头方向冲突人工裁定后的专用扩展数据应用名（与 PIPE_CHECK_LINK 独立隔离，互不干扰）。
+        /// </summary>
+        public const string FlowArrowXDataRegAppName = "PIPE_FLOW_ARROW";
+
             // 业务配置项
         public double MaxBufferDistance { get; set; } = CadConfig.MaxBufferDistance;
         public double AngleTolerance { get; set; } = CadConfig.AngleTolerance;
@@ -362,6 +367,53 @@ namespace process_pipeline.Commands
         {
             if (problems == null) return;
 
+            // 0. 优先采信人工通过 XData (PIPE_FLOW_ARROW) 明确指定的流向箭头句柄，防止解决一管多箭头冲突后反复复发或死循环
+            string pinnedArrowHandle = ReadLinkedArrowHandleFromXData(pipe_ent);
+            if (!string.IsNullOrWhiteSpace(pinnedArrowHandle) &&
+                TryFindArrowInCacheByHandle(_db, arrowData, pinnedArrowHandle, out ObjectId pinnedArrowId, out ArrowCacheInfo pinnedArrowInfo))
+            {
+                (double pDist, double pSegAngle, Point3d pClosePoint) = GeometryHelper.GetClosestSegmentInfo(pipe_ent, pinnedArrowInfo.Position);
+                double pDiff = Math.Abs(pinnedArrowInfo.Rotation - pSegAngle);
+                pDiff = Math.Min(pDiff, 360.0 - pDiff);
+                bool pNearSame = pDiff <= AngleTolerance;
+                bool pNearReverse = Math.Abs(pDiff - 180.0) <= AngleTolerance;
+
+                if (pDist <= MaxBufferDistance && (pNearSame || pNearReverse))
+                {
+                    var pinnedMatch = new MatchItem(pinnedArrowId, pinnedArrowInfo.Position, pDist, pClosePoint, pSegAngle, pinnedArrowInfo.Rotation, pNearReverse);
+                    UpdatePipeRelation(pipeId, new[] { pinnedArrowId });
+                    string lxCode = GeometryHelper.ClassifyFlowDirectionCode(pinnedArrowInfo.Rotation);
+
+                    if (pNearSame)
+                    {
+                        if (problems.ContainsKey(pipeId))
+                        {
+                            problems[pipeId].IsFixed = true;
+                        }
+                        SyncFlowDirectionToDatasetContext(
+                            pipeId, pipe_ent, pinnedMatch, pSegAngle, pinnedArrowInfo.Rotation, lxCode,
+                            isConsistent: true, hasConflict: false, statusText: $"流向一致（指定箭头[{pinnedArrowHandle}]）");
+                        return;
+                    }
+
+                    problems[pipeId] = new ProblemItem
+                    {
+                        PipeId = pipeId,
+                        ArrowId = pinnedArrowId,
+                        Type = ProblemType.DirectionConflict,
+                        Level = ProblemLevel.Warning,
+                        IsFixed = false,
+                        Location = GeometryHelper.RepresentativePoint(pipe_ent),
+                        PossibleMatches = new List<MatchItem> { pinnedMatch },
+                        Description = $"管线和指定流向箭头 [{pinnedArrowHandle}] 方向不一致"
+                    };
+                    SyncFlowDirectionToDatasetContext(
+                        pipeId, pipe_ent, pinnedMatch, pSegAngle, pinnedArrowInfo.Rotation, lxCode,
+                        isConsistent: false, hasConflict: false, statusText: $"与指定箭头[{pinnedArrowHandle}]反向");
+                    return;
+                }
+            }
+
             //string pipe_handle = obj.Handle.ToString(); // 如 "7B2A"
 
             //Extents3d ext = pipe_ent.GeometricExtents;
@@ -632,6 +684,130 @@ namespace process_pipeline.Commands
                 : string.Empty;
             enriched.FlowDirectionText = statusText ?? string.Empty;
             enriched.SyncToPolylineAttributes();
+        }
+
+        private static bool TryFindArrowInCacheByHandle(
+            AcadDb.Database db,
+            Dictionary<ObjectId, ArrowCacheInfo> arrowData,
+            string arrowHandle,
+            out ObjectId arrowId,
+            out ArrowCacheInfo arrowInfo)
+        {
+            arrowId = ObjectId.Null;
+            arrowInfo = null;
+            if (db == null || arrowData == null || arrowData.Count == 0 || string.IsNullOrWhiteSpace(arrowHandle))
+                return false;
+
+            if (long.TryParse(arrowHandle.Trim(), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out long handleVal))
+            {
+                if (db.TryGetObjectId(new Handle(handleVal), out ObjectId candidateId) &&
+                    !candidateId.IsNull && !candidateId.IsErased &&
+                    arrowData.TryGetValue(candidateId, out ArrowCacheInfo info) &&
+                    info != null)
+                {
+                    arrowId = candidateId;
+                    arrowInfo = info;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// 读取实体上挂载的 PIPE_FLOW_ARROW 扩展数据指定流向箭头句柄。
+        /// </summary>
+        public static string ReadLinkedArrowHandleFromXData(DBObject obj)
+        {
+            if (obj == null)
+                return string.Empty;
+
+            try
+            {
+                using (ResultBuffer rb = obj.GetXDataForApplication(FlowArrowXDataRegAppName))
+                {
+                    if (rb == null)
+                        return string.Empty;
+
+                    foreach (TypedValue tv in rb)
+                    {
+                        if (tv.TypeCode == (int)DxfCode.ExtendedDataAsciiString && tv.Value != null)
+                        {
+                            string h = tv.Value.ToString().Trim();
+                            if (!string.IsNullOrEmpty(h))
+                                return h;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略读取异常
+            }
+
+            return string.Empty;
+        }
+
+        /// <summary>
+        /// 向管线写入 PIPE_FLOW_ARROW 扩展数据指定流向箭头句柄（需在写事务中且已注册 RegApp）。
+        /// </summary>
+        public static void WriteLinkedArrowHandleToXData(DBObject obj, string arrowHandle)
+        {
+            if (obj == null || string.IsNullOrWhiteSpace(arrowHandle))
+                return;
+
+            using (var rb = new ResultBuffer(
+                new TypedValue((int)DxfCode.ExtendedDataRegAppName, FlowArrowXDataRegAppName),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, arrowHandle.Trim())))
+            {
+                obj.XData = rb;
+            }
+        }
+
+        /// <summary>
+        /// 清除管线上的 PIPE_FLOW_ARROW 扩展数据（用于 Undo 恢复原始未指定状态）。
+        /// </summary>
+        public static void ClearLinkedArrowHandleFromXData(DBObject obj)
+        {
+            if (obj == null)
+                return;
+
+            try
+            {
+                using (ResultBuffer existing = obj.GetXDataForApplication(FlowArrowXDataRegAppName))
+                {
+                    if (existing == null)
+                        return;
+                }
+
+                using (var emptyRb = new ResultBuffer(
+                    new TypedValue((int)DxfCode.ExtendedDataRegAppName, FlowArrowXDataRegAppName)))
+                {
+                    obj.XData = emptyRb;
+                }
+            }
+            catch
+            {
+                // 忽略清除异常
+            }
+        }
+
+        /// <summary>
+        /// 确保数据库中已注册 PIPE_FLOW_ARROW 扩展数据应用名。
+        /// </summary>
+        public static void EnsureFlowArrowRegAppRegistered(AcadDb.Database db, Transaction tr)
+        {
+            if (db == null || tr == null)
+                return;
+
+            RegAppTable rat = (RegAppTable)tr.GetObject(db.RegAppTableId, OpenMode.ForRead);
+            if (!rat.Has(FlowArrowXDataRegAppName))
+            {
+                rat.UpgradeOpen();
+                var record = new RegAppTableRecord { Name = FlowArrowXDataRegAppName };
+                rat.Add(record);
+                tr.AddNewlyCreatedDBObject(record, true);
+            }
         }
 
         public static void UpdatePipeRelation(ObjectId pipeId, IEnumerable<ObjectId> matchedArrowIds)

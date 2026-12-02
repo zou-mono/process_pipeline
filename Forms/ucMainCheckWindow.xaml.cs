@@ -705,6 +705,17 @@ namespace process_pipeline.Forms
 
         private void OnUndoRedoManagerStateChanged(object sender, EventArgs e)
         {
+            if (_grid != null)
+            {
+                var disp = _grid.Dispatcher;
+                if (disp == null || disp.HasShutdownStarted || disp.HasShutdownFinished)
+                    return;
+                if (!disp.CheckAccess())
+                {
+                    disp.BeginInvoke(new Action(NotifyUndoRedoStateChanged));
+                    return;
+                }
+            }
             NotifyUndoRedoStateChanged();
         }
 
@@ -789,6 +800,8 @@ namespace process_pipeline.Forms
         public ICommand MarkToRecheckCommand { get; }
         public ICommand MarkIgnoredCommand { get; }
         public ICommand ReverseSelectedPipeCommand { get; }
+        public ICommand ResolveFlowWithSameArrowCommand { get; }
+        public ICommand ResolveFlowWithReverseArrowCommand { get; }
         public ICommand BindSelectedGroupCommand { get; }
         public ICommand LinkSingleDirectTextCommand { get; }
         public ICommand PickTextAnnotationToLinkCommand { get; }
@@ -1002,6 +1015,8 @@ namespace process_pipeline.Forms
             MarkToRecheckCommand = new RelayCommand(_ => ChangeSelectedRowStatus(IssueReviewStatus.ToRecheck), _ => CanMarkStatus(IssueReviewStatus.ToRecheck));
             MarkIgnoredCommand = new RelayCommand(_ => ChangeSelectedRowStatus(IssueReviewStatus.Ignored), _ => CanMarkStatus(IssueReviewStatus.Ignored));
             ReverseSelectedPipeCommand = new RelayCommand(_ => ReverseSelectedPipe(), _ => CanReverseSelectedPipe());
+            ResolveFlowWithSameArrowCommand = new RelayCommand(_ => ResolveSelectedFlowArrowConflict(useReverseArrow: false), _ => CanResolveSelectedFlowConflict());
+            ResolveFlowWithReverseArrowCommand = new RelayCommand(_ => ResolveSelectedFlowArrowConflict(useReverseArrow: true), _ => CanResolveSelectedFlowConflict());
             BindSelectedGroupCommand = new RelayCommand(_ => BindSelectedPipeGroups(), _ => CanBindSelectedGroup());
             LinkSingleDirectTextCommand = new RelayCommand(_ => ExecuteLinkSingleDirectText(), _ => GetSingleRowTextAnnotationCandidates().Count == 1);
             PickTextAnnotationToLinkCommand = new RelayCommand(_ => RunInCadCommandContext(() => ExecutePickTextAnnotationToLink()), _ => GetLinkablePlanningTextPipeRows().Count > 0);
@@ -1757,6 +1772,47 @@ namespace process_pipeline.Forms
         /// </summary>
         public System.Windows.Visibility ReversePipeMenuVisibility =>
             CanReverseSelectedPipe() ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+
+        /// <summary>
+        /// 一管多箭头方向冲突二选一裁定菜单可见性（仅单选包含同向与反向候选箭头的流向冲突行时显示）。
+        /// </summary>
+        public System.Windows.Visibility ResolveFlowConflictMenuVisibility =>
+            CanResolveSelectedFlowConflict() ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+
+        public System.Windows.Visibility FlowArrowFixSeparatorVisibility =>
+            (CanReverseSelectedPipe() || CanResolveSelectedFlowConflict())
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        public string ResolveFlowSameArrowMenuHeader
+        {
+            get
+            {
+                if (!TryGetSingleFlowConflictArrows(out _, out MatchItem bestSame, out _))
+                    return "采用同向箭头";
+                string lxCode = GeometryHelper.ClassifyFlowDirectionCode(bestSame.ArrowRot);
+                string lxLabel = Core.AttributeEditor.PipeAttributeSchemaReader.FormatForUiDisplay("LX", lxCode);
+                string handle = !bestSame.Id.IsNull ? bestSame.Id.Handle.ToString() : string.Empty;
+                return string.IsNullOrEmpty(handle)
+                    ? $"采用同向箭头（{lxLabel}）"
+                    : $"采用同向箭头（{lxLabel}，绑定 [{handle}]）";
+            }
+        }
+
+        public string ResolveFlowReverseArrowMenuHeader
+        {
+            get
+            {
+                if (!TryGetSingleFlowConflictArrows(out _, out _, out MatchItem bestReverse))
+                    return "采用反向箭头并翻转管线";
+                string lxCode = GeometryHelper.ClassifyFlowDirectionCode(bestReverse.ArrowRot);
+                string lxLabel = Core.AttributeEditor.PipeAttributeSchemaReader.FormatForUiDisplay("LX", lxCode);
+                string handle = !bestReverse.Id.IsNull ? bestReverse.Id.Handle.ToString() : string.Empty;
+                return string.IsNullOrEmpty(handle)
+                    ? $"采用反向箭头并翻转管线（{lxLabel}）"
+                    : $"采用反向箭头并翻转管线（{lxLabel}，绑定 [{handle}]）";
+            }
+        }
 
         /// <summary>
         /// 右键菜单“一键翻转”项的动态标题（单选时显示常规标题，多选时显示批量翻转条数）。
@@ -3393,6 +3449,52 @@ namespace process_pipeline.Forms
             return GetReversibleTargetRows().Count > 0;
         }
 
+        public bool CanResolveSelectedFlowConflict()
+        {
+            return TryGetSingleFlowConflictArrows(out _, out _, out _);
+        }
+
+        private bool TryGetSingleFlowConflictArrows(out PipeRowVm targetRow, out MatchItem bestSameArrow, out MatchItem bestReverseArrow)
+        {
+            targetRow = null;
+            bestSameArrow = null;
+            bestReverseArrow = null;
+
+            var targets = GetActionTargetRows();
+            if (targets == null || targets.Count != 1)
+                return false;
+
+            PipeRowVm row = targets[0];
+            var issue = row?.SourceIssue;
+            if (issue == null || row.TargetObjectId.IsNull)
+                return false;
+
+            if (!string.IsNullOrWhiteSpace(issue.RuleId) &&
+                !string.Equals(issue.RuleId, "FlowArrow", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (issue.Type != ProblemType.OneToMany || issue.PossibleMatches == null || issue.PossibleMatches.Count < 2)
+                return false;
+
+            bestSameArrow = issue.PossibleMatches
+                .Where(m => m != null && !m.IsReverse && !m.Id.IsNull)
+                .OrderBy(m => m.Dist)
+                .FirstOrDefault();
+
+            bestReverseArrow = issue.PossibleMatches
+                .Where(m => m != null && m.IsReverse && !m.Id.IsNull)
+                .OrderBy(m => m.Dist)
+                .FirstOrDefault();
+
+            if (bestSameArrow == null || bestReverseArrow == null)
+                return false;
+
+            targetRow = row;
+            return true;
+        }
+
         /// <summary>
         /// 筛选当前目标行集合中所有适用于“绑定图属 Group 与 XData”的记录（Stage 3 Commit 3.2）。
         /// </summary>
@@ -5024,6 +5126,61 @@ namespace process_pipeline.Forms
         }
 
         /// <summary>
+        /// 裁定单条“一管多箭头方向冲突”管线：选择采用同向箭头（写入 PIPE_FLOW_ARROW），
+        /// 或采用反向箭头并同步翻转管线几何（写入 PIPE_FLOW_ARROW + ReverseCurve），完整接入撤销栈与属性表同步。
+        /// </summary>
+        public void ResolveSelectedFlowArrowConflict(bool useReverseArrow)
+        {
+            if (!TryGetSingleFlowConflictArrows(out PipeRowVm targetRow, out MatchItem bestSame, out MatchItem bestReverse))
+                return;
+
+            ObjectId pipeId = targetRow.TargetObjectId;
+            if (pipeId.IsNull || !pipeId.IsValid || pipeId.IsErased)
+            {
+                StatusText = "选中的管线未关联有效 CAD 图元，无法裁定流向冲突";
+                return;
+            }
+
+            MatchItem chosenArrow = useReverseArrow ? bestReverse : bestSame;
+            if (chosenArrow == null || chosenArrow.Id.IsNull)
+                return;
+
+            string arrowHandle = chosenArrow.Id.Handle.ToString();
+            CheckIssueItem beforeSnapshot = targetRow.SourceIssue.CloneSnapshot();
+
+            ClearCadSelection();
+
+            var op = new ResolveFlowArrowConflictOperation(
+                pipeId,
+                arrowHandle,
+                chosenArrow.ArrowRot,
+                reversePipe: useReverseArrow,
+                beforeSnapshot: beforeSnapshot,
+                onStateRestoredOrChanged: (curveId, snapshot, isUndo) =>
+                {
+                    if (snapshot != null)
+                    {
+                        ApplyIssueSnapshotToRow(targetRow, snapshot, refreshTreeAndFilter: false);
+                    }
+                    PaletteRefreshManager.SuppressIds(new[] { curveId });
+                    GraphicManager.ClearAuxiliaryGraphics();
+                    UpdateTreeCounts();
+                    RefreshFilter();
+                    NotifyUndoRedoStateChanged();
+                });
+
+            _lastUndoRedoTimestampUtc = DateTime.UtcNow;
+            ActiveUndoRedoManager.ExecuteOperation(op);
+            NotifyUndoRedoStateChanged();
+
+            string lxCode = GeometryHelper.ClassifyFlowDirectionCode(chosenArrow.ArrowRot);
+            string lxLabel = Core.AttributeEditor.PipeAttributeSchemaReader.FormatForUiDisplay("LX", lxCode);
+            StatusText = useReverseArrow
+                ? $"管线 [{targetRow.Id}] 已采用反向箭头 [{arrowHandle}]（{lxLabel}）并翻转流向，归档至【已修复】"
+                : $"管线 [{targetRow.Id}] 已确认采用同向箭头 [{arrowHandle}]（{lxLabel}），归档至【已修复】";
+        }
+
+        /// <summary>
         /// 执行核查操作撤销（Ctrl+Z、顶部工具栏按钮或右键菜单触发）。
         /// </summary>
         public void ExecuteUndo()
@@ -5196,6 +5353,12 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(UndoToolTipText));
             OnPropertyChanged(nameof(RedoToolTipText));
             OnPropertyChanged(nameof(ReversePipeMenuVisibility));
+            OnPropertyChanged(nameof(ResolveFlowConflictMenuVisibility));
+            OnPropertyChanged(nameof(FlowArrowFixSeparatorVisibility));
+            OnPropertyChanged(nameof(ResolveFlowSameArrowMenuHeader));
+            OnPropertyChanged(nameof(ResolveFlowReverseArrowMenuHeader));
+            (ResolveFlowWithSameArrowCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (ResolveFlowWithReverseArrowCommand as RelayCommand)?.RaiseCanExecuteChanged();
             OnPropertyChanged(nameof(EditInAttributePaletteVisibility));
             (EditSelectedInAttributePaletteCommand as RelayCommand)?.RaiseCanExecuteChanged();
             OnPropertyChanged(nameof(ReversePipeMenuHeader));

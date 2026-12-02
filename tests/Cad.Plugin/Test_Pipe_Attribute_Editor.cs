@@ -81,6 +81,7 @@ namespace Cad.Plugin
             RunCase("12.10-01 通用结构化搜索引擎（表达式/同义词/拼音首字母与编辑距离容错/性能基准）与内存历史缓冲校验", TestStructuredSearchEngineAndHistoryBuffer);
             RunCase("12.10-02 属性面板通用搜索历史控件 WPF STA 冒烟、表达式筛选、命中单元格高亮与最近10条历史校验", TestPipeAttributeSearchHighlightAndHistoryUi);
             RunCase("12.10-03 主核查窗口复用统一搜索引擎与 SearchHistoryBox（WPF STA + 表达式/容错/历史）校验", TestMainCheckWindowUnifiedSearchReuse);
+            RunCase("12.10-04 CHKFLOW 一管多箭头方向冲突(含25C)右键二选一裁定、防死循环重检、存盘重开与Undo/Redo校验", TestResolveMultiArrowFlowConflictNoLoopAndUndoRedo);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -2309,6 +2310,7 @@ namespace Cad.Plugin
                     vm.RecordSearchHistory();
                     AssertTrue(vm.SearchHistoryItems.Count == 2 && vm.SearchHistoryItems[0] == "壮态=待复核" && vm.SearchHistoryItems[1] == "状态=待核查 图层~现状",
                         "主核查窗口应复用 SearchHistoryBuffer 维护最近 10 条内存搜索历史");
+                    mainWin.DataContext = null;
                 }
                 catch (System.Exception ex)
                 {
@@ -2319,6 +2321,183 @@ namespace Cad.Plugin
             staThread.Start();
             staThread.Join();
             if (wpfEx != null) throw wpfEx;
+        }
+
+        private static void TestResolveMultiArrowFlowConflictNoLoopAndUndoRedo()
+        {
+            string newDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+            string tempSavePath = Path.Combine(Path.GetTempPath(), $"flow_conflict_25c_{Guid.NewGuid():N}.dwg");
+
+            try
+            {
+                string chosenSameHandle;
+                string expectedSameLx;
+
+                using (var workDb = new Database(false, true))
+                {
+                    workDb.ReadDwgFile(newDwgPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                    workDb.CloseInput(true);
+
+                    var session = DocumentSessionManager.GetOrCreateSession(workDb);
+                    session.ClearAll();
+
+                    var flowSvc = new FlowArrowService(workDb, null, false)
+                    {
+                        MaxBufferDistance = CadConfig.MaxBufferDistance,
+                        ArrowLayerName = CadConfig.ArrowLayers,
+                        AngleTolerance = CadConfig.AngleTolerance,
+                        PipeLayerName = CadConfig.PipeLayers,
+                        SuppressBlockingDialog = true
+                    };
+                    var initialIssues = flowSvc.CheckAll();
+                    AssertTrue(initialIssues != null && initialIssues.Count > 0, "新版数据.dwg CHKFLOW 应检出流向问题");
+
+                    var issue25C = initialIssues.Values.FirstOrDefault(i =>
+                        string.Equals(i.TargetHandle, "25C", StringComparison.OrdinalIgnoreCase));
+                    AssertTrue(issue25C != null && issue25C.Type == process_pipeline.Utils.ProblemType.OneToMany,
+                        $"新版数据.dwg 管线 25C 应检出 OneToMany 一管多箭头方向冲突，实际={issue25C?.Type}");
+
+                    ObjectId pipe25CId = issue25C.TargetObjectId;
+                    Point3d origStart, origEnd;
+                    using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                    {
+                        var cv = (Curve)tr.GetObject(pipe25CId, OpenMode.ForRead);
+                        origStart = cv.StartPoint;
+                        origEnd = cv.EndPoint;
+                        tr.Commit();
+                    }
+
+                    var mainVm = new MainCheckWindowViewModel();
+                    mainVm.UpdateFromIssueItems(initialIssues.Values, isIncremental: false);
+                    var row25C = mainVm.Rows.First(r => r.TargetObjectId == pipe25CId);
+                    mainVm.SetSelectedRows(new[] { row25C }, syncCadSelection: false);
+
+                    // 验证右键菜单上下文显隐与文案：普通单翻转隐藏，二选一裁定显示
+                    AssertTrue(mainVm.ReversePipeMenuVisibility == System.Windows.Visibility.Collapsed,
+                        "一管多箭头方向冲突行应隐藏普通单翻转按钮");
+                    AssertTrue(mainVm.ResolveFlowConflictMenuVisibility == System.Windows.Visibility.Visible &&
+                               mainVm.ResolveFlowSameArrowMenuHeader.Contains("采用同向箭头") &&
+                               mainVm.ResolveFlowReverseArrowMenuHeader.Contains("采用反向箭头并翻转管线"),
+                        $"一管多箭头方向冲突行应显示二选一菜单，实际 Same='{mainVm.ResolveFlowSameArrowMenuHeader}', Rev='{mainVm.ResolveFlowReverseArrowMenuHeader}'");
+
+                    var bestRevArrow = issue25C.PossibleMatches.Where(m => m.IsReverse).OrderBy(m => m.Dist).First();
+                    var bestSameArrow = issue25C.PossibleMatches.Where(m => !m.IsReverse).OrderBy(m => m.Dist).First();
+                    string chosenRevHandle = bestRevArrow.Id.Handle.ToString();
+                    string expectedRevLx = process_pipeline.Geometry.GeometryHelper.ClassifyFlowDirectionCode(bestRevArrow.ArrowRot);
+                    chosenSameHandle = bestSameArrow.Id.Handle.ToString();
+                    expectedSameLx = process_pipeline.Geometry.GeometryHelper.ClassifyFlowDirectionCode(bestSameArrow.ArrowRot);
+
+                    // 1. 测试分支一：采用反向箭头并翻转管线
+                    mainVm.ResolveSelectedFlowArrowConflict(useReverseArrow: true);
+
+                    using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                    {
+                        var cv = (Curve)tr.GetObject(pipe25CId, OpenMode.ForRead);
+                        AssertTrue(cv.StartPoint.DistanceTo(origEnd) < 1e-4 && cv.EndPoint.DistanceTo(origStart) < 1e-4,
+                            "采用反向箭头后 25C 管线起终点应精确翻转");
+                        AssertTrue(string.Equals(FlowArrowService.ReadLinkedArrowHandleFromXData(cv), chosenRevHandle, StringComparison.OrdinalIgnoreCase),
+                            $"25C 管线应写入 PIPE_FLOW_ARROW=[{chosenRevHandle}]");
+                        tr.Commit();
+                    }
+                    AssertTrue(row25C.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Resolved,
+                        "裁定后 25C 核查行应立即变为已修复");
+
+                    // 连续 3 次全量 + 增量重跑 CHKFLOW，严防冲突复发或死循环
+                    for (int round = 1; round <= 3; round++)
+                    {
+                        var incRes = flowSvc.CheckIncremental(new List<ObjectId> { pipe25CId });
+                        AssertTrue(!incRes.TryGetValue(pipe25CId, out var inc25C) || inc25C.IsFixed || inc25C.Status == process_pipeline.Models.IssueReviewStatus.Resolved,
+                            $"第 {round} 次增量重检 25C 不得复发冲突");
+                        var fullRes = flowSvc.CheckAll();
+                        AssertTrue(!fullRes.ContainsKey(pipe25CId) || fullRes[pipe25CId].IsFixed,
+                            $"第 {round} 次全量 CHKFLOW 重检 25C 必须通过零冲突");
+                    }
+
+                    // 验证属性汇总引擎实时同步 LX 且移出多箭头冲突
+                    var attrSnapRev = PipeAttributeAggregator.BuildAggregatedSnapshot(workDb, session, explicitPreviousDwgPath: prevDwgPath);
+                    var attr25CRev = attrSnapRev.Records.First(r => string.Equals(r.PipeHandle, "25C", StringComparison.OrdinalIgnoreCase));
+                    AssertTrue(attr25CRev.GetField("LX").Value == expectedRevLx &&
+                               attr25CRev.GetField("LX").State != PipeAttributeFieldState.MissingOrConflict,
+                        $"采用反向箭头后属性面板 25C 的 LX 应自动识别为 '{expectedRevLx}' 且无缺项冲突，实际='{attr25CRev.GetField("LX").Value}' / {attr25CRev.GetField("LX").State}");
+
+                    // 2. Undo 校验：几何翻转、XData 与核查状态全部精确还原
+                    mainVm.ExecuteUndo();
+                    using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                    {
+                        var cv = (Curve)tr.GetObject(pipe25CId, OpenMode.ForRead);
+                        AssertTrue(cv.StartPoint.DistanceTo(origStart) < 1e-4 && cv.EndPoint.DistanceTo(origEnd) < 1e-4,
+                            "Undo 后 25C 管线方向应精确恢复原状");
+                        AssertTrue(string.IsNullOrEmpty(FlowArrowService.ReadLinkedArrowHandleFromXData(cv)),
+                            "Undo 后 25C 的 PIPE_FLOW_ARROW XData 应清空");
+                        tr.Commit();
+                    }
+                    var afterUndoFull = flowSvc.CheckAll();
+                    AssertTrue(afterUndoFull.TryGetValue(pipe25CId, out var undoIssue) &&
+                               undoIssue.Type == process_pipeline.Utils.ProblemType.OneToMany,
+                        "Undo 后重跑 CHKFLOW 应重新检出 25C 的一管多箭头冲突");
+
+                    // 3. Redo 校验：再次精确生效且全量 CHKFLOW 零冲突
+                    mainVm.ExecuteRedo();
+                    var afterRedoFull = flowSvc.CheckAll();
+                    AssertTrue(!afterRedoFull.ContainsKey(pipe25CId) || afterRedoFull[pipe25CId].IsFixed,
+                        "Redo 后全量 CHKFLOW 25C 应再次零冲突通过");
+
+                    // 4. 再次 Undo 后测试分支二：采用同向箭头（不翻转几何）
+                    mainVm.ExecuteUndo();
+                    mainVm.SetSelectedRows(new[] { row25C }, syncCadSelection: false);
+                    mainVm.ResolveSelectedFlowArrowConflict(useReverseArrow: false);
+
+                    using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                    {
+                        var cv = (Curve)tr.GetObject(pipe25CId, OpenMode.ForRead);
+                        AssertTrue(cv.StartPoint.DistanceTo(origStart) < 1e-4 && cv.EndPoint.DistanceTo(origEnd) < 1e-4,
+                            "采用同向箭头时不应改动 25C 管线方向");
+                        AssertTrue(string.Equals(FlowArrowService.ReadLinkedArrowHandleFromXData(cv), chosenSameHandle, StringComparison.OrdinalIgnoreCase),
+                            $"采用同向箭头后应写入 PIPE_FLOW_ARROW=[{chosenSameHandle}]");
+                        tr.Commit();
+                    }
+
+                    var afterSameFull = flowSvc.CheckAll();
+                    AssertTrue(!afterSameFull.ContainsKey(pipe25CId) || afterSameFull[pipe25CId].IsFixed,
+                        "采用同向箭头后重跑全量 CHKFLOW 25C 应零冲突通过");
+
+                    // 存盘供关图重开持久化验证
+                    workDb.SaveAs(tempSavePath, DwgVersion.Current);
+                }
+
+                // 5. 关图重开持久化验证：新侧库清会话重跑 CHKFLOW，25C 不再复发冲突且 LX 精准还原
+                using (var reopenedDb = new Database(false, true))
+                {
+                    reopenedDb.ReadDwgFile(tempSavePath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                    reopenedDb.CloseInput(true);
+
+                    var reopenedSession = DocumentSessionManager.GetOrCreateSession(reopenedDb);
+                    reopenedSession.ClearAll();
+
+                    var reopenedFlowSvc = new FlowArrowService(reopenedDb, null, false)
+                    {
+                        MaxBufferDistance = CadConfig.MaxBufferDistance,
+                        ArrowLayerName = CadConfig.ArrowLayers,
+                        AngleTolerance = CadConfig.AngleTolerance,
+                        PipeLayerName = CadConfig.PipeLayers,
+                        SuppressBlockingDialog = true
+                    };
+                    var reopenedIssues = reopenedFlowSvc.CheckAll();
+                    AssertTrue(!reopenedIssues.Values.Any(i => string.Equals(i.TargetHandle, "25C", StringComparison.OrdinalIgnoreCase) && !i.IsFixed),
+                        "存盘重开后重跑 CHKFLOW，25C 应凭借 PIPE_FLOW_ARROW 持久化绑定零冲突通过");
+
+                    AssertTrue(reopenedSession.DatasetContext.PlanPipesByHandle.TryGetValue("25C", out var info25C) &&
+                               info25C.FlowDirectionCode == expectedSameLx &&
+                               !info25C.HasFlowArrowConflict &&
+                               string.Equals(info25C.MatchedArrowHandle, chosenSameHandle, StringComparison.OrdinalIgnoreCase),
+                        $"存盘重开后 25C 应恢复 LX='{expectedSameLx}' 且绑定箭头 [{chosenSameHandle}]");
+                }
+            }
+            finally
+            {
+                try { if (File.Exists(tempSavePath)) File.Delete(tempSavePath); } catch { }
+            }
         }
 
         private static string ResolveDataFilePath(string fileName)
