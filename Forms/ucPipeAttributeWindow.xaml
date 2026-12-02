@@ -504,6 +504,7 @@
                     CellStyle="{StaticResource AttrDataGridCellStyle}"
                     PreviewMouseLeftButtonDown="DataGrid_PreviewMouseLeftButtonDown"
                     PreviewMouseRightButtonDown="DataGrid_PreviewMouseRightButtonDown"
+                    ContextMenuOpening="DataGrid_ContextMenuOpening"
                     BeginningEdit="DataGrid_BeginningEdit">
             <DataGrid.CommandBindings>
               <CommandBinding Command="Copy" Executed="DataGrid_ExecuteCopy"/>

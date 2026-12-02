@@ -205,14 +205,19 @@ namespace process_pipeline.Forms
             {
                 CommitActiveInlineTextBox(_activeInlineTextBox);
             }
-
-            var dep = e.OriginalSource as DependencyObject;
-            while (dep != null && !(dep is DataGridRow))
+            else if (_activeInlineComboBox != null)
             {
-                dep = VisualTreeHelper.GetParent(dep);
+                CloseAndCommitInlineComboBox(_activeInlineComboBox);
             }
 
-            if (dep is DataGridRow row && !row.IsSelected)
+            var row = FindVisualAncestor<DataGridRow>(e.OriginalSource as DependencyObject);
+            if (row == null)
+            {
+                // 右键点击在属性表空白处或表头：不选中行，交由 ContextMenuOpening 拦截菜单弹出
+                return;
+            }
+
+            if (!row.IsSelected)
             {
                 dgAttributes.SelectedItems.Clear();
                 row.IsSelected = true;
@@ -220,6 +225,16 @@ namespace process_pipeline.Forms
             }
 
             _vm.UpdateActiveAttributeRowContext(GetSelectedAttributeRows().FirstOrDefault());
+        }
+
+        private void DataGrid_ContextMenuOpening(object sender, ContextMenuEventArgs e)
+        {
+            var row = FindVisualAncestor<DataGridRow>(e.OriginalSource as DependencyObject);
+            if (row == null || dgAttributes.SelectedItems.Count == 0)
+            {
+                // 空白区域或表头不弹出针对属性行的右键菜单
+                e.Handled = true;
+            }
         }
 
         private void DataGrid_BeginningEdit(object sender, DataGridBeginningEditEventArgs e)
