@@ -32,6 +32,11 @@ namespace process_pipeline.Forms
     {
         private readonly PipeAttributeWindowViewModel _vm = new PipeAttributeWindowViewModel();
         private bool _isUserKeyboardNavigatingTree;
+        private TextBox _activeInlineTextBox;
+        private ComboBox _activeInlineComboBox;
+        private bool _isComboInitializing;
+        private bool _isCommittingInlineEdit;
+        private bool _isCancelingInlineEdit;
 
         public PipeAttributeWindowViewModel ViewModel => _vm;
 
@@ -124,8 +129,83 @@ namespace process_pipeline.Forms
             }
         }
 
+        private void UserControl_PreviewMouseDown(object sender, MouseButtonEventArgs e)
+        {
+            if (_activeInlineTextBox == null && _activeInlineComboBox == null)
+                return;
+
+            var clicked = e.OriginalSource as DependencyObject;
+            if (_activeInlineTextBox != null && !IsDescendantOf(clicked, _activeInlineTextBox))
+            {
+                CommitActiveInlineTextBox(_activeInlineTextBox);
+            }
+            else if (_activeInlineComboBox != null &&
+                     !IsDescendantOf(clicked, _activeInlineComboBox) &&
+                     !IsInsideComboBoxPopup(clicked))
+            {
+                CloseAndCommitInlineComboBox(_activeInlineComboBox);
+            }
+        }
+
+        private void DataGrid_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            var dep = e.OriginalSource as DependencyObject;
+
+            // 若当前点击位于正在编辑的输入框或下拉框内部，直接放行编辑交互
+            if (_activeInlineTextBox != null && IsDescendantOf(dep, _activeInlineTextBox))
+                return;
+            if (_activeInlineComboBox != null && (IsDescendantOf(dep, _activeInlineComboBox) || IsInsideComboBoxPopup(dep)))
+                return;
+
+            // 先提交任何尚未结束的内联编辑（点击属性表空白处或切到其他单元格时立即生效）
+            if (_activeInlineTextBox != null)
+            {
+                CommitActiveInlineTextBox(_activeInlineTextBox);
+            }
+            else if (_activeInlineComboBox != null)
+            {
+                CloseAndCommitInlineComboBox(_activeInlineComboBox);
+            }
+
+            // 查找是否点在具体单元格上
+            var cell = FindVisualAncestor<DataGridCell>(dep);
+            if (cell == null)
+            {
+                // 点击了属性表空白区域：让表格获得焦点以彻底结束编辑
+                dgAttributes.Focus();
+                return;
+            }
+
+            bool hasMultiRowModifiers =
+                (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control ||
+                (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
+            if (hasMultiRowModifiers)
+                return;
+
+            // 单击“属性值”列即直接进入编辑态（下拉字段单击直接弹出选项，文本字段单击直接可输入）
+            if (cell.Column != null && !cell.Column.IsReadOnly && !cell.IsEditing)
+            {
+                var row = FindVisualAncestor<DataGridRow>(cell);
+                if (row != null)
+                {
+                    dgAttributes.SelectedItems.Clear();
+                    row.IsSelected = true;
+                }
+
+                dgAttributes.CurrentCell = new DataGridCellInfo(cell);
+                cell.Focus();
+                dgAttributes.BeginEdit(e);
+                e.Handled = true;
+            }
+        }
+
         private void DataGrid_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)
         {
+            if (_activeInlineTextBox != null)
+            {
+                CommitActiveInlineTextBox(_activeInlineTextBox);
+            }
+
             var dep = e.OriginalSource as DependencyObject;
             while (dep != null && !(dep is DataGridRow))
             {
@@ -154,13 +234,220 @@ namespace process_pipeline.Forms
         {
             if (sender is TextBox tb && tb.Visibility == Visibility.Visible)
             {
+                _activeInlineTextBox = tb;
+                _activeInlineComboBox = null;
+                _isCancelingInlineEdit = false;
                 tb.Focus();
                 tb.SelectAll();
             }
             else if (sender is ComboBox cb && cb.Visibility == Visibility.Visible)
             {
+                _activeInlineComboBox = cb;
+                _activeInlineTextBox = null;
+                _isComboInitializing = true;
                 cb.Focus();
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _isComboInitializing = false;
+                    if (cb.IsLoaded && cb.Visibility == Visibility.Visible)
+                    {
+                        cb.IsDropDownOpen = true;
+                    }
+                }), System.Windows.Threading.DispatcherPriority.Input);
             }
+        }
+
+        private void InlineTextBox_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (!(sender is TextBox tb))
+                return;
+
+            if (e.Key == Key.Enter)
+            {
+                CommitActiveInlineTextBox(tb);
+                e.Handled = true;
+            }
+            else if (e.Key == Key.Escape)
+            {
+                _isCancelingInlineEdit = true;
+                _activeInlineTextBox = null;
+                try
+                {
+                    dgAttributes.CancelEdit(DataGridEditingUnit.Cell);
+                    dgAttributes.CancelEdit(DataGridEditingUnit.Row);
+                }
+                finally
+                {
+                    _isCancelingInlineEdit = false;
+                }
+                e.Handled = true;
+            }
+        }
+
+        private void InlineTextBox_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+        {
+            if (_isCancelingInlineEdit)
+                return;
+
+            if (sender is TextBox tb)
+            {
+                CommitActiveInlineTextBox(tb);
+            }
+        }
+
+        private void InlineCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isComboInitializing || _isCommittingInlineEdit)
+                return;
+
+            if (sender is ComboBox cb && cb.Visibility == Visibility.Visible && cb.SelectedItem is string chosen)
+            {
+                CommitInlineComboChoice(cb, chosen);
+            }
+        }
+
+        private void InlineCombo_DropDownClosed(object sender, EventArgs e)
+        {
+            if (_isComboInitializing || _isCommittingInlineEdit)
+                return;
+
+            if (sender is ComboBox cb)
+            {
+                CloseAndCommitInlineComboBox(cb);
+            }
+        }
+
+        private void InlineCombo_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+        {
+            if (_isComboInitializing || _isCommittingInlineEdit)
+                return;
+
+            if (sender is ComboBox cb && !cb.IsDropDownOpen)
+            {
+                CloseAndCommitInlineComboBox(cb);
+            }
+        }
+
+        private void CommitActiveInlineTextBox(TextBox tb)
+        {
+            if (_isCommittingInlineEdit || tb == null)
+                return;
+
+            _isCommittingInlineEdit = true;
+            try
+            {
+                string editedText = tb.Text ?? string.Empty;
+                var rowVm = tb.DataContext as PipeAttrFieldRowVm;
+                _activeInlineTextBox = null;
+
+                // 先结束 DataGrid 编辑态，再通过 ViewModel 提交值，避免刷新行集合与 DataGrid 编辑态冲突
+                dgAttributes.CommitEdit(DataGridEditingUnit.Cell, true);
+                dgAttributes.CommitEdit(DataGridEditingUnit.Row, true);
+
+                if (rowVm != null)
+                {
+                    rowVm.EditValue = editedText;
+                }
+            }
+            catch
+            {
+                // 忽略控件已卸载时的提交异常
+            }
+            finally
+            {
+                _isCommittingInlineEdit = false;
+            }
+        }
+
+        private void CommitInlineComboChoice(ComboBox cb, string chosen)
+        {
+            if (_isCommittingInlineEdit || cb == null)
+                return;
+
+            _isCommittingInlineEdit = true;
+            try
+            {
+                var rowVm = cb.DataContext as PipeAttrFieldRowVm;
+                _activeInlineComboBox = null;
+                cb.IsDropDownOpen = false;
+
+                dgAttributes.CommitEdit(DataGridEditingUnit.Cell, true);
+                dgAttributes.CommitEdit(DataGridEditingUnit.Row, true);
+
+                if (rowVm != null)
+                {
+                    rowVm.EditValue = chosen ?? string.Empty;
+                }
+            }
+            catch
+            {
+                // 忽略控件已卸载时的提交异常
+            }
+            finally
+            {
+                _isCommittingInlineEdit = false;
+            }
+        }
+
+        private void CloseAndCommitInlineComboBox(ComboBox cb)
+        {
+            if (_isCommittingInlineEdit || cb == null)
+                return;
+
+            string chosen = cb.SelectedItem as string;
+            if (chosen != null)
+            {
+                CommitInlineComboChoice(cb, chosen);
+                return;
+            }
+
+            _isCommittingInlineEdit = true;
+            try
+            {
+                _activeInlineComboBox = null;
+                cb.IsDropDownOpen = false;
+                dgAttributes.CommitEdit(DataGridEditingUnit.Cell, true);
+                dgAttributes.CommitEdit(DataGridEditingUnit.Row, true);
+            }
+            catch
+            {
+                // Ignore
+            }
+            finally
+            {
+                _isCommittingInlineEdit = false;
+            }
+        }
+
+        private static T FindVisualAncestor<T>(DependencyObject dep) where T : DependencyObject
+        {
+            while (dep != null)
+            {
+                if (dep is T typed)
+                    return typed;
+                dep = VisualTreeHelper.GetParent(dep);
+            }
+            return null;
+        }
+
+        private static bool IsDescendantOf(DependencyObject child, DependencyObject ancestor)
+        {
+            if (child == null || ancestor == null)
+                return false;
+
+            DependencyObject cur = child;
+            while (cur != null)
+            {
+                if (ReferenceEquals(cur, ancestor))
+                    return true;
+                cur = VisualTreeHelper.GetParent(cur);
+            }
+            return false;
+        }
+
+        private static bool IsInsideComboBoxPopup(DependencyObject dep)
+        {
+            return FindVisualAncestor<ComboBoxItem>(dep) != null;
         }
 
         private List<PipeAttrFieldRowVm> GetSelectedAttributeRows()
@@ -1790,7 +2077,28 @@ namespace process_pipeline.Forms
 
                 _editValue = next;
                 OnPropertyChanged();
+                OnPropertyChanged(nameof(SelectedEnumOption));
                 _commitCallback?.Invoke(Tag, next);
+            }
+        }
+
+        /// <summary>
+        /// 下拉框当前选中项（与 CadComboBoxStyle 绑定，单击选中即直接填入并触发提交）。
+        /// </summary>
+        public string SelectedEnumOption
+        {
+            get
+            {
+                if (EnumSuggestions == null || string.IsNullOrEmpty(_editValue))
+                    return null;
+                return EnumSuggestions.FirstOrDefault(opt =>
+                    string.Equals(opt, _editValue, StringComparison.OrdinalIgnoreCase));
+            }
+            set
+            {
+                if (value == null)
+                    return;
+                EditValue = value;
             }
         }
 
@@ -1816,8 +2124,8 @@ namespace process_pipeline.Forms
                     ? $"\n上版原值：{PreviousValue} → 当前值：{valueText}"
                     : $"\n当前值：{valueText}";
                 string guide = State == PipeAttributeFieldState.MissingOrConflict
-                    ? "双击单元格直接输入数值，或在核查视图关联文字标注"
-                    : "双击单元格可修改；右键可复制、恢复自动值或定位来源对象";
+                    ? "单击单元格直接输入或下拉选择（焦点离开自动生效），或在核查视图关联文字标注"
+                    : "单击单元格可修改或下拉选择（焦点离开自动生效）；右键可复制、恢复自动值或定位来源对象";
                 return $"{DisplayName} · {stateLabel}{diffLine}\n【来源说明】{summary}\n【操作指引】{guide}";
             }
         }

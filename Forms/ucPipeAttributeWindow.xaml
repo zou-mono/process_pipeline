@@ -8,6 +8,7 @@
              mc:Ignorable="d"
              d:DesignHeight="620" d:DesignWidth="430"
              Background="{DynamicResource Brush.Palette.ContainerBackground}"
+             PreviewMouseDown="UserControl_PreviewMouseDown"
              SnapsToDevicePixels="True"
              UseLayoutRounding="True">
 
@@ -501,6 +502,7 @@
                     ColumnHeaderStyle="{StaticResource AttrColumnHeaderStyle}"
                     RowStyle="{StaticResource AttrDataGridRowStyle}"
                     CellStyle="{StaticResource AttrDataGridCellStyle}"
+                    PreviewMouseLeftButtonDown="DataGrid_PreviewMouseLeftButtonDown"
                     PreviewMouseRightButtonDown="DataGrid_PreviewMouseRightButtonDown"
                     BeginningEdit="DataGrid_BeginningEdit">
             <DataGrid.CommandBindings>
@@ -565,7 +567,7 @@
                 <DataGridTemplateColumn.CellEditingTemplate>
                   <DataTemplate>
                     <Grid Height="22">
-                      <TextBox Text="{Binding EditValue, Mode=TwoWay, UpdateSourceTrigger=LostFocus}"
+                      <TextBox Text="{Binding EditValue, Mode=TwoWay, UpdateSourceTrigger=Explicit}"
                                Visibility="{Binding TextEditorVisibility}"
                                FontSize="12"
                                Padding="4,0,4,0"
@@ -575,15 +577,20 @@
                                Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}"
                                CaretBrush="{DynamicResource Brush.DataGrid.Text.Foreground}"
                                VerticalContentAlignment="Center"
-                               Loaded="InlineEditor_Loaded"/>
-                      <ComboBox Text="{Binding EditValue, Mode=TwoWay, UpdateSourceTrigger=LostFocus}"
+                               Loaded="InlineEditor_Loaded"
+                               PreviewKeyDown="InlineTextBox_PreviewKeyDown"
+                               LostKeyboardFocus="InlineTextBox_LostKeyboardFocus"/>
+                      <ComboBox SelectedItem="{Binding SelectedEnumOption, Mode=OneWay}"
                                 ItemsSource="{Binding EnumSuggestions}"
                                 Visibility="{Binding ComboEditorVisibility}"
-                                IsEditable="True"
+                                Style="{StaticResource CadComboBoxStyle}"
                                 FontSize="12"
                                 Height="22"
                                 VerticalContentAlignment="Center"
-                                Loaded="InlineEditor_Loaded"/>
+                                Loaded="InlineEditor_Loaded"
+                                SelectionChanged="InlineCombo_SelectionChanged"
+                                DropDownClosed="InlineCombo_DropDownClosed"
+                                LostKeyboardFocus="InlineCombo_LostKeyboardFocus"/>
                     </Grid>
                   </DataTemplate>
                 </DataGridTemplateColumn.CellEditingTemplate>

@@ -472,6 +472,9 @@ namespace Cad.Plugin
                 "相同管材多选时应直接显示公共值 HDPE");
             AssertTrue(ghztRow.HasEnumSuggestions && ghztRow.EnumSuggestions.Contains("规划新建"),
                 "GHZT 应提供标准枚举下拉候选");
+            ghztRow.SelectedEnumOption = "规划改建";
+            AssertTrue(leaves[0].Record.GetField("GHZT").Value == "规划改建" && leaves[1].Record.GetField("GHZT").Value == "规划改建",
+                "下拉单击选定 SelectedEnumOption 后应立即填入并同步到选中管线");
 
             // 批量赋值 WIDTH=500 -> 101 与 102 同步更新为 500，且标记为手工修改
             widthRow.EditValue = "500";
