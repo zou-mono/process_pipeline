@@ -359,9 +359,13 @@ namespace process_pipeline.Core.AttributeEditor
                             throw new InvalidOperationException($"管线 [{record.PipeHandle}] 在图纸中不存在。");
 
                         pipeLayerBefore = pipeEnt.Layer ?? string.Empty;
-                        insertPos = GeometryHelper.RepresentativePoint(pipeEnt);
+                        insertPos = ResolveBlockInsertPosition(pipeEnt);
                         priorPipeLink = PipeSpatialMatcher.ReadLinkedHandleFromXData(pipeEnt) ?? string.Empty;
                     }
+
+                    string attrLayerName = !string.IsNullOrWhiteSpace(profile.AttributeLayer)
+                        ? profile.AttributeLayer.Trim()
+                        : "0污水-属性";
 
                     // 情况 A：管线已存在有效绑定 ws 块 -> 原地同步更新属性值、双层状态色与扩展数据
                     if (record.HasBoundBlock &&
@@ -374,6 +378,7 @@ namespace process_pipeline.Core.AttributeEditor
                             ? profile.AttributeBlockName.Trim()
                             : "ws";
                         CadAttributeLinkAdapter.EnsureBlockGeometrySupportsByBlockColor(targetDb, blockName);
+                        EnsureAttributeLayerVisible(targetDb, attrLayerName);
 
                         var beforeSnap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                         var beforeAttColors = new Dictionary<string, Color>(StringComparer.OrdinalIgnoreCase);
@@ -414,6 +419,7 @@ namespace process_pipeline.Core.AttributeEditor
 
                     // 情况 B：尚未建块（含待核查强制建块）-> 准备模板、新建 ws 块、绑定 1:1 Group + 双向 XData 并执行双层着色与状态持久化
                     EnsureBlockTemplateReady(targetDb, profile, explicitTemplateDb, explicitTemplateDwgPath);
+                    EnsureAttributeLayerVisible(targetDb, attrLayerName);
 
                     var adapter = new CadAttributeLinkAdapter();
                     ObjectId newBlockId = adapter.CreateAndBindAttributeBlock(
@@ -539,6 +545,70 @@ namespace process_pipeline.Core.AttributeEditor
                 {
                     HostApplicationServices.WorkingDatabase = prevWorking;
                 }
+            }
+        }
+
+        private static Point3d ResolveBlockInsertPosition(Entity pipeEnt)
+        {
+            if (pipeEnt != null)
+            {
+                try
+                {
+                    Extents3d ext = pipeEnt.GeometricExtents;
+                    return new Point3d(
+                        (ext.MinPoint.X + ext.MaxPoint.X) * 0.5,
+                        (ext.MinPoint.Y + ext.MaxPoint.Y) * 0.5,
+                        (ext.MinPoint.Z + ext.MaxPoint.Z) * 0.5);
+                }
+                catch
+                {
+                    // 退回代表点计算
+                }
+            }
+
+            return GeometryHelper.RepresentativePoint(pipeEnt);
+        }
+
+        /// <summary>
+        /// 确保属性块目标图层（如 0污水-属性）与 0 层处于打开且解冻状态，避免新建或更新后的 ws 属性块被隐藏在关闭图层中不可见。
+        /// </summary>
+        public static void EnsureAttributeLayerVisible(Database targetDb, string attrLayerName)
+        {
+            if (targetDb == null || targetDb.IsDisposed || string.IsNullOrWhiteSpace(attrLayerName))
+                return;
+
+            try
+            {
+                using (Transaction tr = targetDb.TransactionManager.StartTransaction())
+                {
+                    LayerTable lt = tr.GetObject(targetDb.LayerTableId, OpenMode.ForRead) as LayerTable;
+                    if (lt != null)
+                    {
+                        EnsureSingleLayerOnAndThawed(tr, lt, attrLayerName.Trim());
+                        EnsureSingleLayerOnAndThawed(tr, lt, "0");
+                    }
+                    tr.Commit();
+                }
+            }
+            catch
+            {
+                // 忽略当前图层冻结保护等极端异常
+            }
+        }
+
+        private static void EnsureSingleLayerOnAndThawed(Transaction tr, LayerTable lt, string layerName)
+        {
+            if (!lt.Has(layerName))
+                return;
+
+            if (tr.GetObject(lt[layerName], OpenMode.ForRead, false) is LayerTableRecord ltr &&
+                (ltr.IsOff || ltr.IsFrozen))
+            {
+                ltr.UpgradeOpen();
+                if (ltr.IsOff)
+                    ltr.IsOff = false;
+                if (ltr.IsFrozen)
+                    ltr.IsFrozen = false;
             }
         }
 

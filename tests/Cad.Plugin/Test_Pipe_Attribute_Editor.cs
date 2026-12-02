@@ -633,9 +633,30 @@ namespace Cad.Plugin
                 AssertTrue(string.Equals(originalLayer, layerAfter, StringComparison.OrdinalIgnoreCase),
                     $"建块不应修改管线图层：原 [{originalLayer}]，现 [{layerAfter}]");
 
-                // 校验 19 个 AttributeReference 存在
+                // 校验 19 个 AttributeReference 存在，且 ws 块位于管线外包框中心、0污水-属性图层已自动打开解冻
                 var attrs = ReadWsBlockAttributesFromDb(workDb, targetRec.BlockId);
                 AssertTrue(attrs.Count == 19, $"新建 ws 块属性数预期 19，实际 {attrs.Count}");
+
+                using (var trCheck = workDb.TransactionManager.StartOpenCloseTransaction())
+                {
+                    var pipeEnt = (Entity)trCheck.GetObject(targetRec.PipeId, OpenMode.ForRead);
+                    var pipeExt = pipeEnt.GeometricExtents;
+                    var expectedCenter = new Autodesk.AutoCAD.Geometry.Point3d(
+                        (pipeExt.MinPoint.X + pipeExt.MaxPoint.X) * 0.5,
+                        (pipeExt.MinPoint.Y + pipeExt.MaxPoint.Y) * 0.5,
+                        (pipeExt.MinPoint.Z + pipeExt.MaxPoint.Z) * 0.5);
+
+                    var createdBr = (BlockReference)trCheck.GetObject(targetRec.BlockId, OpenMode.ForRead);
+                    double distToCenter = createdBr.Position.DistanceTo(expectedCenter);
+                    AssertTrue(distToCenter < 1e-4,
+                        $"新建 ws 块应位于管线外包框中心 {expectedCenter}，实际位于 {createdBr.Position}（偏差 {distToCenter:0.0000}）");
+
+                    var lt = (LayerTable)trCheck.GetObject(workDb.LayerTableId, OpenMode.ForRead);
+                    AssertTrue(lt.Has("0污水-属性"), "应存在 0污水-属性 图层");
+                    var attrLtr = (LayerTableRecord)trCheck.GetObject(lt["0污水-属性"], OpenMode.ForRead);
+                    AssertTrue(!attrLtr.IsOff && !attrLtr.IsFrozen,
+                        $"建块后 0污水-属性 图层应处于打开且解冻状态（当前 IsOff={attrLtr.IsOff}, IsFrozen={attrLtr.IsFrozen}）");
+                }
 
                 // Undo 撤销应清除新建块并解绑
                 var session = process_pipeline.Core.DocumentSessionManager.GetOrCreateSession(workDb);

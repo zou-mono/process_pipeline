@@ -448,6 +448,13 @@ namespace process_pipeline.Core.Maintenance
                     else
                     {
                         attrLayerId = lt[attrLayer];
+                        if (tr.GetObject(attrLayerId, OpenMode.ForRead, false) is LayerTableRecord existingLtr &&
+                            (existingLtr.IsOff || existingLtr.IsFrozen))
+                        {
+                            existingLtr.UpgradeOpen();
+                            if (existingLtr.IsOff) existingLtr.IsOff = false;
+                            if (existingLtr.IsFrozen) existingLtr.IsFrozen = false;
+                        }
                     }
 
                     ObjectId btrId = bt[blockName];

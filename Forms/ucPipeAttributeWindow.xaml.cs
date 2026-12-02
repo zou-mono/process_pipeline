@@ -1879,7 +1879,7 @@ namespace process_pipeline.Forms
             {
                 using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(doc.Database))
                 {
-                    // 1. 绘制瞬态高亮（主目标管线 + 已绑定 ws 属性块外框 + 句柄标签）
+                    // 1. 仅高亮主目标管线本体（不再给 ws 块叠加核查风绿色外框与 [句柄] 徽章，避免遮挡 ws 块自身四色文字）
                     var issuePreview = new CheckIssueItem
                     {
                         IssueId = $"PIPEATTR:{record.PipeHandle}",
@@ -1889,10 +1889,6 @@ namespace process_pipeline.Forms
                         TargetHandle = record.PipeHandle,
                         LayerName = record.LayerName
                     };
-                    if (record.HasBoundBlock && !record.BlockId.IsNull && record.BlockId.IsValid && !record.BlockId.IsErased)
-                    {
-                        issuePreview.RelatedObjectIds.Add(record.BlockId);
-                    }
                     GraphicManager.DrawIssueHighlights(doc.Database, new[] { issuePreview });
 
                     // 2. 选中并按需缩放跳转至管线空间范围
