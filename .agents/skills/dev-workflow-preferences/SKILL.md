@@ -193,7 +193,7 @@ description: >-
 2. **无头（Headless）自动化测试防卡死铁律**：
    - **严禁触发任何模态 UI 弹窗**：在无头测试环境（如 `accoreconsole.exe` 或命令行测试运行器）中，**绝对禁止**走到 `SaveFileDialog.ShowDialog()`、`OpenFileDialog.ShowDialog()`、`MessageBox.Show()` 或模态 `Window.ShowDialog()` 分支，否则进程会无限期挂起等待人工点击。测试涉及文件导入/导出或弹窗交互的方法时，必须显式传入测试文件路径参数（如 `explicitFilePath`）或注入无头 Mock 委托（如 `CustomDialogLauncher`）。
    - **严格隔离跨用例的宿主文档/全局会话状态**：在连续执行的集成测试脚本中，前序测试步骤往往已经向当前活动文档（如 `MdiActiveDocument.Database`）的全局会话（`DocumentSessionManager`）写入了激活规则或缓存数据。测试“初始空白状态 / 未执行任务状态”时，**严禁直接依赖默认回退的当前活动文档**，必须显式构造独立的干净实例（如 `using (var freshDb = new Database(true, true))`）或先清空目标会话状态，防止因状态残留误入模态弹窗分支。
-   - **AutoCAD `.scr` 脚本命令与参数严禁单行连写（尤其是退出指令 `_.QUIT` + `Y`）**：编写供 `accoreconsole.exe` 执行的 `.scr` 脚本时，命令名与子参数必须严格**分行书写**；末尾退出指令**绝对禁止写成单行 `QUIT Y`**（当宿主图纸 `DBMOD != 0` 时，单行 `QUIT Y` 会被识别为未知命令而卡死在 `命令:` 提示符等待输入），必须固定按以下标准逐行模板书写：
+   - **AutoCAD `.scr` 脚本命令与参数严禁单行连写（尤其是退出指令 `_.QUIT` + `Y`）**：编写供 `accoreconsole.exe` 执行的 `.scr` 脚本时，命令名与子参数必须严格**分行书写**；末尾退出指令**绝对禁止只写 `QUIT` 漏写 `Y` 或写成单行 `QUIT Y`**（当宿主图纸 `DBMOD != 0` 时，漏写 `Y` 会卡在保存确认提示符，单行 `QUIT Y` 会被识别为未知命令卡死），必须固定按以下标准逐行模板书写：
      ```text
      FILEDIA
      0
@@ -205,6 +205,7 @@ description: >-
      _.QUIT
      Y
      ```
+   - **外部进程防卡死监控与防双管道死锁铁律**：启动 `accoreconsole.exe` 等无界面命令行测试进程时，**必须**采用文件重定向（`Start-Process ... -RedirectStandardOutput <file> -RedirectStandardError <file>`），**严禁**使用无超时等待或易引发缓冲区死锁的 `StandardOutput.ReadToEnd()` + `StandardError.ReadToEnd()` 同步双管道读取；超时判定优先采用**“输出停滞超时 + 分级总上限”双保护**——轮询输出日志增长，只要日志持续有新输出则允许继续运行，若连续无新增输出超过 60 秒（典型卡在提示符/弹窗）则立即 `Kill()` 并回显最后几行日志排障，同时按测试量级设置宽松总上限（如常规单测 120～180 秒、重型全图集成/压测 300 秒以上），避免误杀正常长耗时测试；长对话上下文压缩后首次运行测试前须先复核本节模板。
 3. **不打断调试会话的自动化验证**：
    - 优先通过单元测试或无头（Headless）自动化回归测试验证改动的正确性。
    - 当用户正在进行实机联调导致默认输出目录文件被进程锁定时，自动采用备用构建配置或独立测试输出目录完成编译与测试闭环，不要中断流程或要求用户频繁关闭调试环境。
