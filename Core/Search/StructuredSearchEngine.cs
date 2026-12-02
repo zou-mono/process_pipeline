@@ -23,7 +23,20 @@ namespace process_pipeline.Core.Search
     }
 
     /// <summary>
-    /// 单个可搜索字段的模式定义（含英文代号、中文显示名、同义别名及可选分类字典）。
+    /// 字段搜索匹配模式：区分普通文本、严格编号/句柄与数值/坐标前缀匹配。
+    /// </summary>
+    public enum FieldMatchMode
+    {
+        /// <summary>普通文本字段：不区分大小写子串模糊匹配。</summary>
+        Substring = 0,
+        /// <summary>编号/句柄字段：严格完全一致（忽略大小写），避免搜 99 误命中 199。</summary>
+        ExactIdentifier = 1,
+        /// <summary>数值与坐标字段：整数部分须完全一致，若含小数则小数部分须从第一位起连续前缀匹配。</summary>
+        NumericPrefix = 2
+    }
+
+    /// <summary>
+    /// 单个可搜索字段的模式定义（含英文代号、中文显示名、同义别名、匹配模式及可选分类字典）。
     /// </summary>
     public sealed class FieldSearchFieldDefinition
     {
@@ -31,6 +44,7 @@ namespace process_pipeline.Core.Search
         public string DisplayName { get; }
         public bool IncludeInFreeText { get; }
         public bool IsHighlightable { get; }
+        public FieldMatchMode MatchMode { get; }
         public IReadOnlyList<string> Aliases { get; }
         public IReadOnlyDictionary<string, string> CategoryCodeToLabel { get; }
 
@@ -43,12 +57,14 @@ namespace process_pipeline.Core.Search
             IEnumerable<string> extraAliases = null,
             bool includeInFreeText = true,
             bool isHighlightable = true,
-            IReadOnlyDictionary<string, string> categoryCodeToLabel = null)
+            IReadOnlyDictionary<string, string> categoryCodeToLabel = null,
+            FieldMatchMode matchMode = FieldMatchMode.Substring)
         {
             Key = (key ?? string.Empty).Trim();
             DisplayName = string.IsNullOrWhiteSpace(displayName) ? Key : displayName.Trim();
             IncludeInFreeText = includeInFreeText;
             IsHighlightable = isHighlightable;
+            MatchMode = matchMode;
             CategoryCodeToLabel = categoryCodeToLabel;
 
             var aliasList = new List<string>();
@@ -481,17 +497,34 @@ namespace process_pipeline.Core.Search
             {
                 var field = fields[i];
                 string rawVal = record.GetSearchRawValue(field.Key);
-                bool fieldHit = !string.IsNullOrEmpty(rawVal) &&
-                                rawVal.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0;
+                bool fieldHit = false;
 
-                if (!fieldHit)
+                switch (field.MatchMode)
                 {
-                    string dispVal = record.GetSearchDisplayValue(field.Key);
-                    if (!string.IsNullOrEmpty(dispVal) &&
-                        dispVal.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        fieldHit = true;
-                    }
+                    case FieldMatchMode.ExactIdentifier:
+                        fieldHit = !string.IsNullOrEmpty(rawVal) &&
+                                   string.Equals(rawVal.Trim(), kw, StringComparison.OrdinalIgnoreCase);
+                        break;
+
+                    case FieldMatchMode.NumericPrefix:
+                        fieldHit = !string.IsNullOrEmpty(rawVal) &&
+                                   StructuredSearchTextHelper.MatchesNumericPrefix(rawVal, kw);
+                        break;
+
+                    default:
+                        fieldHit = !string.IsNullOrEmpty(rawVal) &&
+                                   rawVal.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0;
+
+                        if (!fieldHit)
+                        {
+                            string dispVal = record.GetSearchDisplayValue(field.Key);
+                            if (!string.IsNullOrEmpty(dispVal) &&
+                                dispVal.IndexOf(kw, StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                fieldHit = true;
+                            }
+                        }
+                        break;
                 }
 
                 if (fieldHit)
@@ -530,7 +563,7 @@ namespace process_pipeline.Core.Search
             {
                 for (int i = 0; i < clause.TargetValues.Count; i++)
                 {
-                    if (MatchesSingleTargetEqual(rawVal, dispVal, isEmptyVal, clause.TargetValues[i]))
+                    if (MatchesSingleTargetEqual(field.MatchMode, rawVal, dispVal, isEmptyVal, clause.TargetValues[i]))
                         return false;
                 }
                 return true;
@@ -538,7 +571,7 @@ namespace process_pipeline.Core.Search
 
             for (int i = 0; i < clause.TargetValues.Count; i++)
             {
-                if (MatchesSingleTarget(clause.Operator, rawVal, dispVal, isEmptyVal, clause.TargetValues[i]))
+                if (MatchesSingleTarget(field.MatchMode, clause.Operator, rawVal, dispVal, isEmptyVal, clause.TargetValues[i]))
                     return true;
             }
 
@@ -546,6 +579,7 @@ namespace process_pipeline.Core.Search
         }
 
         private static bool MatchesSingleTarget(
+            FieldMatchMode matchMode,
             SearchCompareOperator op,
             string rawVal,
             string dispVal,
@@ -555,7 +589,7 @@ namespace process_pipeline.Core.Search
             switch (op)
             {
                 case SearchCompareOperator.Equal:
-                    return MatchesSingleTargetEqual(rawVal, dispVal, isEmptyVal, target);
+                    return MatchesSingleTargetEqual(matchMode, rawVal, dispVal, isEmptyVal, target);
 
                 case SearchCompareOperator.Contains:
                     if (target.IsEmptyMarker)
@@ -596,6 +630,7 @@ namespace process_pipeline.Core.Search
         }
 
         private static bool MatchesSingleTargetEqual(
+            FieldMatchMode matchMode,
             string rawVal,
             string dispVal,
             bool isEmptyVal,
@@ -616,6 +651,12 @@ namespace process_pipeline.Core.Search
                     dispVal.IndexOf(target.NormalizedCategoryLabel, StringComparison.OrdinalIgnoreCase) >= 0)
                     return true;
                 return false;
+            }
+
+            if (matchMode == FieldMatchMode.NumericPrefix)
+            {
+                if (StructuredSearchTextHelper.MatchesNumericPrefix(rawVal, target.RawText))
+                    return true;
             }
 
             if (string.Equals(rawVal, target.RawText, StringComparison.OrdinalIgnoreCase))
@@ -1223,6 +1264,163 @@ namespace process_pipeline.Core.Search
                     return true;
             }
             return false;
+        }
+
+        /// <summary>
+        /// 数值与坐标精确前缀匹配：
+        /// 1. 查询词须为合法数值串（支持负号与小数点），否则返回 false；
+        /// 2. 扫描字段值中的所有数值片段（支持单数值如 "199.25" 及坐标如 "(13235.123, 34567.23)"）；
+        /// 3. 整数部分必须完全一致（如 235 不匹配 13235.123、99 不匹配 199.25），若查询含小数部分则须从小数第一位起连续前缀匹配（如 123.34567 匹配 123 / 123.3 / 123.34 / 123.345，但不匹配 123.4）。
+        /// </summary>
+        public static bool MatchesNumericPrefix(string fieldText, string queryToken)
+        {
+            if (string.IsNullOrWhiteSpace(fieldText) || string.IsNullOrWhiteSpace(queryToken))
+                return false;
+
+            string cleanedQuery = queryToken.Trim().Trim('(', ')', '（', '）', ',', '，');
+            if (string.IsNullOrEmpty(cleanedQuery))
+                return false;
+
+            // 支持直接粘贴或逗号分隔坐标查询（如 "13235.12,34567.2"）
+            if (cleanedQuery.IndexOf(',') >= 0 || cleanedQuery.IndexOf('，') >= 0)
+            {
+                string[] subParts = cleanedQuery.Split(new[] { ',', '，' }, StringSplitOptions.RemoveEmptyEntries);
+                if (subParts.Length == 0)
+                    return false;
+                for (int p = 0; p < subParts.Length; p++)
+                {
+                    if (!MatchesNumericPrefix(fieldText, subParts[p]))
+                        return false;
+                }
+                return true;
+            }
+
+            if (!TrySplitNumericParts(cleanedQuery, out bool qNeg, out string qInt, out string qFrac))
+                return false;
+
+            int len = fieldText.Length;
+            int idx = 0;
+            while (idx < len)
+            {
+                // 找到数值片段起始位置（可选负号紧跟数字，或直接数字）
+                while (idx < len && !(char.IsDigit(fieldText[idx]) ||
+                                      ((fieldText[idx] == '-' || fieldText[idx] == '+') && idx + 1 < len && char.IsDigit(fieldText[idx + 1]))))
+                {
+                    idx++;
+                }
+
+                if (idx >= len)
+                    break;
+
+                int start = idx;
+                if (fieldText[idx] == '-' || fieldText[idx] == '+')
+                    idx++;
+
+                while (idx < len && char.IsDigit(fieldText[idx]))
+                    idx++;
+
+                if (idx < len && fieldText[idx] == '.')
+                {
+                    idx++;
+                    while (idx < len && char.IsDigit(fieldText[idx]))
+                        idx++;
+                }
+
+                string candidate = fieldText.Substring(start, idx - start);
+                if (TrySplitNumericParts(candidate, out bool vNeg, out string vInt, out string vFrac))
+                {
+                    if (MatchesParsedNumericPrefix(qNeg, qInt, qFrac, vNeg, vInt, vFrac))
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool MatchesParsedNumericPrefix(
+            bool qNeg, string qInt, string qFrac,
+            bool vNeg, string vInt, string vFrac)
+        {
+            bool bothZero = qInt == "0" && vInt == "0" && IsAllZeros(qFrac) && IsAllZeros(vFrac);
+            if (!bothZero && qNeg != vNeg)
+                return false;
+
+            if (!string.Equals(qInt, vInt, StringComparison.Ordinal))
+                return false;
+
+            if (string.IsNullOrEmpty(qFrac))
+                return true;
+
+            if (vFrac.StartsWith(qFrac, StringComparison.Ordinal))
+                return true;
+
+            if (IsAllZeros(qFrac) && IsAllZeros(vFrac))
+                return true;
+
+            return false;
+        }
+
+        private static bool TrySplitNumericParts(string token, out bool isNegative, out string intPart, out string fracPart)
+        {
+            isNegative = false;
+            intPart = string.Empty;
+            fracPart = string.Empty;
+
+            if (string.IsNullOrEmpty(token))
+                return false;
+
+            int i = 0;
+            if (token[i] == '-')
+            {
+                isNegative = true;
+                i++;
+            }
+            else if (token[i] == '+')
+            {
+                i++;
+            }
+
+            int intStart = i;
+            while (i < token.Length && char.IsDigit(token[i]))
+                i++;
+
+            int intEnd = i;
+            if (intEnd == intStart)
+                return false;
+
+            int fracStart = -1;
+            int fracEnd = -1;
+            if (i < token.Length)
+            {
+                if (token[i] != '.')
+                    return false;
+                i++;
+                fracStart = i;
+                while (i < token.Length && char.IsDigit(token[i]))
+                    i++;
+                fracEnd = i;
+                if (i != token.Length)
+                    return false;
+            }
+
+            string rawInt = token.Substring(intStart, intEnd - intStart).TrimStart('0');
+            intPart = rawInt.Length == 0 ? "0" : rawInt;
+            fracPart = (fracStart >= 0 && fracEnd > fracStart)
+                ? token.Substring(fracStart, fracEnd - fracStart)
+                : string.Empty;
+            return true;
+        }
+
+        private static bool IsAllZeros(string s)
+        {
+            if (string.IsNullOrEmpty(s))
+                return true;
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (s[i] != '0')
+                    return false;
+            }
+            return true;
         }
 
         /// <summary>

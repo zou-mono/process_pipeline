@@ -1147,12 +1147,12 @@ namespace process_pipeline.Forms
         {
             return new FieldSearchSchema(new[]
             {
-                new FieldSearchFieldDefinition("ID", "编号", new[] { "句柄", "HANDLE", "管线编号" }),
+                new FieldSearchFieldDefinition("ID", "编号", new[] { "句柄", "HANDLE", "管线编号" }, matchMode: FieldMatchMode.ExactIdentifier),
                 new FieldSearchFieldDefinition("RULE", "核查类型", new[] { "规则", "核查规则", "类型", "类别" }),
                 new FieldSearchFieldDefinition("SOURCE", "数据源", new[] { "数据文件", "来源" }),
                 new FieldSearchFieldDefinition("LAYER", "图层", new[] { "管线图层", "图层名" }),
                 new FieldSearchFieldDefinition("STATUS", "状态", new[] { "核查状态" }),
-                new FieldSearchFieldDefinition("LOC", "位置", new[] { "坐标", "位置坐标" }),
+                new FieldSearchFieldDefinition("LOC", "位置", new[] { "坐标", "位置坐标" }, matchMode: FieldMatchMode.NumericPrefix),
                 new FieldSearchFieldDefinition("REMARK", "备注", new[] { "描述", "问题描述" })
             });
         }
@@ -3289,14 +3289,39 @@ namespace process_pipeline.Forms
         }
 
         /// <summary>
-        /// 实时重算左侧导航树所有节点的数量角标（不销毁树节点，保持选中状态；搜索激活时同步显示 命中/总数、高亮命中节点并自动展开含命中的父节点）。
+        /// 实时重算左侧导航树所有节点的数量角标（不销毁树节点，保持选中状态；搜索激活时同步显示 命中/总数、高亮命中节点与右侧命中单元格，并自动展开含命中的父节点）。
         /// </summary>
         public void UpdateTreeCounts()
         {
             bool hasActiveSearch = _compiledSearchQuery != null && _compiledSearchQuery.HasActiveClauses;
-            List<PipeRowVm> matchedRows = hasActiveSearch
-                ? Rows.Where(FilterRowByKeyword).ToList()
+            List<PipeRowVm> matchedRows = hasActiveSearch ? new List<PipeRowVm>() : null;
+            HashSet<string> matchedFieldKeys = hasActiveSearch
+                ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
                 : null;
+
+            foreach (PipeRowVm row in Rows)
+            {
+                if (row == null)
+                    continue;
+
+                if (!hasActiveSearch)
+                {
+                    row.ClearSearchMatchedFields();
+                }
+                else
+                {
+                    matchedFieldKeys.Clear();
+                    if (_compiledSearchQuery.IsMatch(row, matchedFieldKeys))
+                    {
+                        matchedRows.Add(row);
+                        row.ApplySearchMatchedFields(matchedFieldKeys);
+                    }
+                    else
+                    {
+                        row.ClearSearchMatchedFields();
+                    }
+                }
+            }
 
             foreach (TreeNodeVm topNode in TreeNodes)
             {
@@ -7449,6 +7474,125 @@ namespace process_pipeline.Forms
         private double _diameter;
         private double _height;
         private string _remark;
+
+        private bool _isIdSearchMatched;
+        private bool _isRuleNameSearchMatched;
+        private bool _isStatusSearchMatched;
+        private bool _isDataSourceSearchMatched;
+        private bool _isLayerSearchMatched;
+        private bool _isLocationSearchMatched;
+        private bool _isRemarkSearchMatched;
+        private bool _hasAnySearchMatch;
+
+        private static readonly Brush DarkSearchMatchBorderBrush = CreateFrozenBrush(Color.FromRgb(0x38, 0xBD, 0xF8));
+        private static readonly Brush LightSearchMatchBorderBrush = CreateFrozenBrush(Color.FromRgb(0x00, 0x78, 0xD7));
+        private static readonly Brush DarkSearchMatchBackgroundBrush = CreateFrozenBrush(Color.FromArgb(0x28, 0x38, 0xBD, 0xF8));
+        private static readonly Brush LightSearchMatchBackgroundBrush = CreateFrozenBrush(Color.FromArgb(0x24, 0x00, 0x78, 0xD7));
+
+        private static Brush CreateFrozenBrush(Color c)
+        {
+            var b = new SolidColorBrush(c);
+            b.Freeze();
+            return b;
+        }
+
+        private static bool IsDarkThemeActive()
+        {
+            try
+            {
+                return !string.Equals(CadThemes.CadThemeName(), "Light", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        public Brush SearchMatchBorderBrush => IsDarkThemeActive() ? DarkSearchMatchBorderBrush : LightSearchMatchBorderBrush;
+        public Brush SearchMatchBackgroundBrush => IsDarkThemeActive() ? DarkSearchMatchBackgroundBrush : LightSearchMatchBackgroundBrush;
+
+        public bool IsIdSearchMatched
+        {
+            get => _isIdSearchMatched;
+            private set => SetField(ref _isIdSearchMatched, value);
+        }
+
+        public bool IsRuleNameSearchMatched
+        {
+            get => _isRuleNameSearchMatched;
+            private set => SetField(ref _isRuleNameSearchMatched, value);
+        }
+
+        public bool IsStatusSearchMatched
+        {
+            get => _isStatusSearchMatched;
+            private set => SetField(ref _isStatusSearchMatched, value);
+        }
+
+        public bool IsDataSourceSearchMatched
+        {
+            get => _isDataSourceSearchMatched;
+            private set => SetField(ref _isDataSourceSearchMatched, value);
+        }
+
+        public bool IsLayerSearchMatched
+        {
+            get => _isLayerSearchMatched;
+            private set => SetField(ref _isLayerSearchMatched, value);
+        }
+
+        public bool IsLocationSearchMatched
+        {
+            get => _isLocationSearchMatched;
+            private set => SetField(ref _isLocationSearchMatched, value);
+        }
+
+        public bool IsRemarkSearchMatched
+        {
+            get => _isRemarkSearchMatched;
+            private set => SetField(ref _isRemarkSearchMatched, value);
+        }
+
+        public void ApplySearchMatchedFields(ISet<string> matchedFieldKeys)
+        {
+            if (matchedFieldKeys == null || matchedFieldKeys.Count == 0)
+            {
+                ClearSearchMatchedFields();
+                return;
+            }
+
+            bool idHit = matchedFieldKeys.Contains("ID");
+            bool ruleHit = matchedFieldKeys.Contains("RULE");
+            bool statusHit = matchedFieldKeys.Contains("STATUS");
+            bool sourceHit = matchedFieldKeys.Contains("SOURCE");
+            bool layerHit = matchedFieldKeys.Contains("LAYER");
+            bool locHit = matchedFieldKeys.Contains("LOC");
+            bool remarkHit = matchedFieldKeys.Contains("REMARK");
+
+            IsIdSearchMatched = idHit;
+            IsRuleNameSearchMatched = ruleHit;
+            IsStatusSearchMatched = statusHit;
+            IsDataSourceSearchMatched = sourceHit;
+            IsLayerSearchMatched = layerHit;
+            IsLocationSearchMatched = locHit;
+            IsRemarkSearchMatched = remarkHit;
+            _hasAnySearchMatch = idHit || ruleHit || statusHit || sourceHit || layerHit || locHit || remarkHit;
+        }
+
+        public void ClearSearchMatchedFields()
+        {
+            if (!_hasAnySearchMatch)
+                return;
+
+            IsIdSearchMatched = false;
+            IsRuleNameSearchMatched = false;
+            IsStatusSearchMatched = false;
+            IsDataSourceSearchMatched = false;
+            IsLayerSearchMatched = false;
+            IsLocationSearchMatched = false;
+            IsRemarkSearchMatched = false;
+            _hasAnySearchMatch = false;
+        }
 
         /// <summary>
         /// 关联的底层统一核查问题领域模型。

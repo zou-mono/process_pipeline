@@ -1313,13 +1313,18 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(ActiveSearchFuzzyHint));
         }
 
+        private static readonly HashSet<string> NumericAttributeTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "QSBG", "MDBG", "QSMS", "MDMS", "PD", "LEN", "WIDTH", "HEITH", "YWIDTH", "YHEITH"
+        };
+
         private static FieldSearchSchema BuildPipeAttributeSearchSchema(IReadOnlyList<PipeAttributeFieldSchema> fieldSchemas)
         {
             var defs = new List<FieldSearchFieldDefinition>
             {
-                new FieldSearchFieldDefinition("__HANDLE__", "句柄", new[] { "HANDLE", "编号", "ID", "管线句柄" }, includeInFreeText: true, isHighlightable: false),
+                new FieldSearchFieldDefinition("__HANDLE__", "句柄", new[] { "HANDLE", "编号", "ID", "管线句柄" }, includeInFreeText: true, isHighlightable: false, matchMode: FieldMatchMode.ExactIdentifier),
                 new FieldSearchFieldDefinition("__LAYER__", "图层", new[] { "LAYER", "图层名" }, includeInFreeText: true, isHighlightable: false),
-                new FieldSearchFieldDefinition("__BLOCK__", "块句柄", new[] { "BLOCK", "属性块句柄" }, includeInFreeText: true, isHighlightable: false),
+                new FieldSearchFieldDefinition("__BLOCK__", "块句柄", new[] { "BLOCK", "属性块句柄" }, includeInFreeText: true, isHighlightable: false, matchMode: FieldMatchMode.ExactIdentifier),
                 new FieldSearchFieldDefinition("__GROUP__", "状态", new[] { "GROUP", "分组", "状态分类" }, includeInFreeText: false, isHighlightable: false),
                 new FieldSearchFieldDefinition("__SUMMARY__", "状态摘要", new[] { "SUMMARY", "缺项", "冲突" }, includeInFreeText: true, isHighlightable: false)
             };
@@ -1353,6 +1358,9 @@ namespace process_pipeline.Forms
                 string rawDisplay = PipeAttributeSchemaReader.GetChineseDisplayName(tag);
                 extraAliasesByTag.TryGetValue(tag, out string[] extras);
                 var catMap = PipeAttributeSchemaReader.GetCategoryDictionary(tag);
+                FieldMatchMode mode = NumericAttributeTags.Contains(tag)
+                    ? FieldMatchMode.NumericPrefix
+                    : FieldMatchMode.Substring;
 
                 defs.Add(new FieldSearchFieldDefinition(
                     key: tag,
@@ -1360,7 +1368,8 @@ namespace process_pipeline.Forms
                     extraAliases: extras,
                     includeInFreeText: true,
                     isHighlightable: true,
-                    categoryCodeToLabel: catMap));
+                    categoryCodeToLabel: catMap,
+                    matchMode: mode));
             }
 
             return new FieldSearchSchema(defs);

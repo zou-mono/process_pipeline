@@ -82,6 +82,7 @@ namespace Cad.Plugin
             RunCase("12.10-02 属性面板通用搜索历史控件 WPF STA 冒烟、表达式筛选、命中单元格高亮与最近10条历史校验", TestPipeAttributeSearchHighlightAndHistoryUi);
             RunCase("12.10-03 主核查窗口复用统一搜索引擎与 SearchHistoryBox（WPF STA + 表达式/容错/历史）校验", TestMainCheckWindowUnifiedSearchReuse);
             RunCase("12.10-04 CHKFLOW 一管多箭头方向冲突(含25C)右键二选一裁定、防死循环重检、存盘重开与Undo/Redo校验", TestResolveMultiArrowFlowConflictNoLoopAndUndoRedo);
+            RunCase("12.10-05 数值/坐标精确前缀匹配、编号严格全匹配与主核查窗口单元格搜索高亮校验", TestNumericPrefixExactIdAndMainCheckCellHighlight);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -2562,6 +2563,203 @@ namespace Cad.Plugin
             {
                 try { if (File.Exists(tempSavePath)) File.Delete(tempSavePath); } catch { }
             }
+        }
+
+        private static void TestNumericPrefixExactIdAndMainCheckCellHighlight()
+        {
+            // 1. 直接验证 StructuredSearchTextHelper.MatchesNumericPrefix 规则
+            AssertTrue(process_pipeline.Core.Search.StructuredSearchTextHelper.MatchesNumericPrefix("123.34567", "123"), "123 应匹配 123.34567");
+            AssertTrue(process_pipeline.Core.Search.StructuredSearchTextHelper.MatchesNumericPrefix("123.34567", "123.3"), "123.3 应匹配 123.34567");
+            AssertTrue(process_pipeline.Core.Search.StructuredSearchTextHelper.MatchesNumericPrefix("123.34567", "123.34"), "123.34 应匹配 123.34567");
+            AssertTrue(process_pipeline.Core.Search.StructuredSearchTextHelper.MatchesNumericPrefix("123.34567", "123.345"), "123.345 应匹配 123.34567");
+            AssertTrue(!process_pipeline.Core.Search.StructuredSearchTextHelper.MatchesNumericPrefix("123.34567", "123.4"), "123.4 不应匹配 123.34567");
+            AssertTrue(!process_pipeline.Core.Search.StructuredSearchTextHelper.MatchesNumericPrefix("123.34567", "23"), "23 不应子串匹配 123.34567");
+            AssertTrue(!process_pipeline.Core.Search.StructuredSearchTextHelper.MatchesNumericPrefix("123.34567", "345"), "345 不应子串匹配 123.34567");
+
+            AssertTrue(!process_pipeline.Core.Search.StructuredSearchTextHelper.MatchesNumericPrefix("(13235.123, 34567.23)", "235"), "235 不应子串匹配坐标 (13235.123, 34567.23)");
+            AssertTrue(process_pipeline.Core.Search.StructuredSearchTextHelper.MatchesNumericPrefix("(13235.123, 34567.23)", "13235"), "13235 应匹配坐标 X 整数部分");
+            AssertTrue(process_pipeline.Core.Search.StructuredSearchTextHelper.MatchesNumericPrefix("(13235.123, 34567.23)", "13235.12"), "13235.12 应匹配坐标 X 小数前缀");
+            AssertTrue(process_pipeline.Core.Search.StructuredSearchTextHelper.MatchesNumericPrefix("(13235.123, 34567.23)", "34567.2"), "34567.2 应匹配坐标 Y 小数前缀");
+            AssertTrue(!process_pipeline.Core.Search.StructuredSearchTextHelper.MatchesNumericPrefix("(13235.123, 34567.23)", "34567.3"), "34567.3 不应匹配坐标 Y=34567.23");
+            AssertTrue(process_pipeline.Core.Search.StructuredSearchTextHelper.MatchesNumericPrefix("(13235.123, 34567.23)", "13235.12,34567.2"), "逗号坐标对 13235.12,34567.2 应匹配坐标");
+
+            AssertTrue(!process_pipeline.Core.Search.StructuredSearchTextHelper.MatchesNumericPrefix("199.25", "99"), "99 不应子串匹配 199.25");
+            AssertTrue(process_pipeline.Core.Search.StructuredSearchTextHelper.MatchesNumericPrefix("199.25", "199"), "199 应匹配 199.25");
+            AssertTrue(process_pipeline.Core.Search.StructuredSearchTextHelper.MatchesNumericPrefix("199.25", "199.2"), "199.2 应匹配 199.25");
+
+            // 2. 属性编辑面板：编号严格全匹配 + 数值字段（管线长度等）前缀匹配与高亮
+            var attrVm = new PipeAttributeWindowViewModel();
+            var schemas = PipeAttributeSchemaReader.CreateDefaultSchemas();
+            var snap = new PipeAttributeSnapshot
+            {
+                FieldSchemas = schemas,
+                AvailableLayers = new List<string> { "3-污水管-现状" },
+                Records = new List<PipeAttributeRecord>
+                {
+                    new PipeAttributeRecord
+                    {
+                        PipeHandle = "199",
+                        LayerName = "3-污水管-现状",
+                        GroupState = PipeAttributeGroupState.PendingUpdate,
+                        Fields = new List<PipeAttributeFieldEntry>
+                        {
+                            new PipeAttributeFieldEntry { Tag = "LEN", DisplayName = "管线长度", Value = "199.25", State = PipeAttributeFieldState.AutoMatched },
+                            new PipeAttributeFieldEntry { Tag = "WIDTH", DisplayName = "管径（宽度）", Value = "600", State = PipeAttributeFieldState.AutoMatched }
+                        }
+                    },
+                    new PipeAttributeRecord
+                    {
+                        PipeHandle = "99",
+                        LayerName = "3-污水管-现状",
+                        GroupState = PipeAttributeGroupState.PendingUpdate,
+                        Fields = new List<PipeAttributeFieldEntry>
+                        {
+                            new PipeAttributeFieldEntry { Tag = "LEN", DisplayName = "管线长度", Value = "99.50", State = PipeAttributeFieldState.AutoMatched },
+                            new PipeAttributeFieldEntry { Tag = "WIDTH", DisplayName = "管径（宽度）", Value = "400", State = PipeAttributeFieldState.AutoMatched }
+                        }
+                    },
+                    new PipeAttributeRecord
+                    {
+                        PipeHandle = "299",
+                        LayerName = "3-污水管-现状",
+                        GroupState = PipeAttributeGroupState.PendingUpdate,
+                        Fields = new List<PipeAttributeFieldEntry>
+                        {
+                            new PipeAttributeFieldEntry { Tag = "LEN", DisplayName = "管线长度", Value = "123.34567", State = PipeAttributeFieldState.AutoMatched },
+                            new PipeAttributeFieldEntry { Tag = "WIDTH", DisplayName = "管径（宽度）", Value = "600", State = PipeAttributeFieldState.AutoMatched }
+                        }
+                    }
+                }
+            };
+            attrVm.LoadSnapshot(snap);
+
+            attrVm.SearchKeyword = "99";
+            var puGroup = attrVm.TreeNodes.First(n => n.GroupState == PipeAttributeGroupState.PendingUpdate);
+            AssertTrue(puGroup.TotalRecordCount == 1 && puGroup.Children.Any(c => c.IsPipeLeaf && c.Record.PipeHandle == "99"),
+                $"属性面板搜索 '99' 应仅命中编号 99（绝不误命中 199/199.25/299），实际命中={puGroup.TotalRecordCount}");
+
+            attrVm.SearchKeyword = "123.34";
+            puGroup = attrVm.TreeNodes.First(n => n.GroupState == PipeAttributeGroupState.PendingUpdate);
+            AssertTrue(puGroup.TotalRecordCount == 1 && puGroup.Children.Any(c => c.IsPipeLeaf && c.Record.PipeHandle == "299"),
+                $"属性面板搜索 '123.34' 应仅命中管长 123.34567 的 299，实际命中={puGroup.TotalRecordCount}");
+            var leaf299 = puGroup.Children.First(c => c.IsPipeLeaf && c.Record.PipeHandle == "299");
+            attrVm.HandleTreeNodeClick(leaf299, false, false, userInitiated: false);
+            var lenRow299 = attrVm.CurrentAttributeRows.First(r => r.Tag == "LEN");
+            var widthRow299 = attrVm.CurrentAttributeRows.First(r => r.Tag == "WIDTH");
+            AssertTrue(lenRow299.IsSearchMatched && !widthRow299.IsSearchMatched,
+                "属性面板搜索 '123.34' 后应仅高亮 LEN 单元格");
+
+            attrVm.SearchKeyword = "123.4";
+            puGroup = attrVm.TreeNodes.First(n => n.GroupState == PipeAttributeGroupState.PendingUpdate);
+            AssertTrue(puGroup.TotalRecordCount == 0,
+                $"属性面板搜索 '123.4' 不应匹配 123.34567，实际命中={puGroup.TotalRecordCount}");
+
+            // 3. 主核查窗口：WPF STA 实测坐标精确前缀、编号严格匹配与右侧单元格搜索高亮
+            System.Exception wpfEx = null;
+            var staThread = new Thread(() =>
+            {
+                try
+                {
+                    var mainWin = new ucMainCheckWindow();
+                    var vm = mainWin.DataContext as MainCheckWindowViewModel;
+                    AssertTrue(vm != null, "主核查窗口 ViewModel 不应为空");
+
+                    vm.UpdateFromIssueItems(new[]
+                    {
+                        new process_pipeline.Models.CheckIssueItem
+                        {
+                            IssueId = "FlowArrow:199:0",
+                            RuleId = "FlowArrow",
+                            RuleName = "流向箭头核查",
+                            TargetHandle = "199",
+                            LayerName = "3-污水管-现状",
+                            DataSourceName = "新版数据",
+                            Location = new Point3d(13235.123, 34567.23, 0),
+                            Type = process_pipeline.Utils.ProblemType.DirectionConflict,
+                            Status = process_pipeline.Models.IssueReviewStatus.Pending,
+                            Description = "管线和箭头方向不一致",
+                            Remark = "管线和箭头方向不一致"
+                        },
+                        new process_pipeline.Models.CheckIssueItem
+                        {
+                            IssueId = "FlowArrow:99:0",
+                            RuleId = "FlowArrow",
+                            RuleName = "流向箭头核查",
+                            TargetHandle = "99",
+                            LayerName = "3-雨水管-现状",
+                            DataSourceName = "新版数据",
+                            Location = new Point3d(235.50, 100.00, 0),
+                            Type = process_pipeline.Utils.ProblemType.DirectionConflict,
+                            Status = process_pipeline.Models.IssueReviewStatus.Pending,
+                            Description = "未找到配套流向箭头",
+                            Remark = "未找到配套流向箭头"
+                        }
+                    }, isIncremental: false);
+                    vm.SelectedTreeNode = null;
+
+                    var row199 = vm.Rows.First(r => r.Id == "199");
+                    var row99 = vm.Rows.First(r => r.Id == "99");
+
+                    // 3a. 输入 "235"：绝不能子串命中 199 的 (13235.123, 34567.23)，仅命中 99 的位置坐标并高亮坐标单元格
+                    vm.Keyword = "235";
+                    mainWin.UpdateLayout();
+                    var vis235 = vm.GetVisibleRows();
+                    AssertTrue(vis235.Count == 1 && vis235[0].Id == "99",
+                        $"主核查窗口搜索 '235' 应仅命中坐标 235.50 的 99（不误命中 13235.123），实际命中={vis235.Count}");
+                    AssertTrue(row99.IsLocationSearchMatched && !row99.IsIdSearchMatched && !row99.IsLayerSearchMatched &&
+                               !row199.IsLocationSearchMatched,
+                        "搜索 '235' 后应仅高亮 99 行的位置坐标单元格");
+
+                    // 3b. 输入 "99"：绝不能子串命中 199 编号，仅命中 99 并高亮编号单元格
+                    vm.Keyword = "99";
+                    var vis99 = vm.GetVisibleRows();
+                    AssertTrue(vis99.Count == 1 && vis99[0].Id == "99",
+                        $"主核查窗口搜索 '99' 应严格仅命中编号 99（不误命中 199），实际命中={vis99.Count}");
+                    AssertTrue(row99.IsIdSearchMatched && !row99.IsLocationSearchMatched && !row199.IsIdSearchMatched,
+                        "搜索 '99' 后应仅高亮 99 行的编号单元格");
+
+                    // 3c. 输入 "13235.12"：精确匹配 199 坐标并高亮坐标单元格
+                    vm.Keyword = "13235.12";
+                    var visCoord = vm.GetVisibleRows();
+                    AssertTrue(visCoord.Count == 1 && visCoord[0].Id == "199" && row199.IsLocationSearchMatched && !row199.IsIdSearchMatched,
+                        $"主核查窗口搜索 '13235.12' 应命中 199 并高亮位置坐标单元格，实际命中={visCoord.Count}");
+
+                    // 3d. 直接粘贴展示坐标 "13235.12, 34567.23" 及带括号坐标 "(13235.12, 34567.23)"：也能准确命中并高亮位置坐标单元格
+                    vm.Keyword = row199.LocationText;
+                    var visFullCoord = vm.GetVisibleRows();
+                    AssertTrue(visFullCoord.Count == 1 && visFullCoord[0].Id == "199" && row199.IsLocationSearchMatched,
+                        $"主核查窗口粘贴完整坐标 '{row199.LocationText}' 应命中 199 并高亮位置坐标单元格，实际命中={visFullCoord.Count}");
+
+                    vm.Keyword = "(13235.12, 34567.23)";
+                    var visParenCoord = vm.GetVisibleRows();
+                    AssertTrue(visParenCoord.Count == 1 && visParenCoord[0].Id == "199" && row199.IsLocationSearchMatched,
+                        $"主核查窗口粘贴带括号坐标应命中 199 并高亮位置坐标单元格，实际命中={visParenCoord.Count}");
+
+                    // 3e. 搜索图层关键词 "污水"：高亮图层单元格
+                    vm.Keyword = "污水";
+                    var visLayer = vm.GetVisibleRows();
+                    AssertTrue(visLayer.Count == 1 && visLayer[0].Id == "199" && row199.IsLayerSearchMatched && !row199.IsLocationSearchMatched,
+                        "主核查窗口搜索 '污水' 应命中 199 并仅高亮图层单元格");
+
+                    // 3f. 清空搜索：全部单元格高亮标志归零
+                    vm.Keyword = string.Empty;
+                    AssertTrue(!row199.IsIdSearchMatched && !row199.IsRuleNameSearchMatched && !row199.IsStatusSearchMatched &&
+                               !row199.IsDataSourceSearchMatched && !row199.IsLayerSearchMatched &&
+                               !row199.IsLocationSearchMatched && !row199.IsRemarkSearchMatched &&
+                               !row99.IsIdSearchMatched && !row99.IsLocationSearchMatched,
+                        "清空搜索后主核查窗口所有行单元格搜索高亮标志均应重置为 false");
+
+                    mainWin.DataContext = null;
+                }
+                catch (System.Exception ex)
+                {
+                    wpfEx = ex;
+                }
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.Start();
+            staThread.Join();
+            if (wpfEx != null) throw wpfEx;
         }
 
         private static string ResolveDataFilePath(string fileName)

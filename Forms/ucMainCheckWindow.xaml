@@ -628,27 +628,76 @@
 
       <Style TargetType="DataGridCell" BasedOn="{StaticResource BaseDataGridCellStyle}"/>
 
-      <!-- 将悬停提示直接挂载至整格 DataGridCell（消除文字四周空白盲区，单元格间平滑切换零中断） -->
+      <!-- 将悬停提示直接挂载至整格 DataGridCell（消除文字四周空白盲区，单元格间平滑切换零中断），并支持搜索命中单元格青蓝边框+淡底高亮 -->
       <Style x:Key="IdCellStyle" TargetType="DataGridCell" BasedOn="{StaticResource BaseDataGridCellStyle}">
         <Setter Property="ToolTip" Value="{Binding IdToolTipText}"/>
+        <Style.Triggers>
+          <DataTrigger Binding="{Binding IsIdSearchMatched}" Value="True">
+            <Setter Property="BorderBrush" Value="{Binding SearchMatchBorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1.5"/>
+            <Setter Property="Background" Value="{Binding SearchMatchBackgroundBrush}"/>
+          </DataTrigger>
+        </Style.Triggers>
       </Style>
       <Style x:Key="RuleNameCellStyle" TargetType="DataGridCell" BasedOn="{StaticResource BaseDataGridCellStyle}">
         <Setter Property="ToolTip" Value="{Binding RuleNameToolTipText}"/>
+        <Style.Triggers>
+          <DataTrigger Binding="{Binding IsRuleNameSearchMatched}" Value="True">
+            <Setter Property="BorderBrush" Value="{Binding SearchMatchBorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1.5"/>
+            <Setter Property="Background" Value="{Binding SearchMatchBackgroundBrush}"/>
+          </DataTrigger>
+        </Style.Triggers>
       </Style>
       <Style x:Key="StatusCellStyle" TargetType="DataGridCell" BasedOn="{StaticResource BaseDataGridCellStyle}">
         <Setter Property="ToolTip" Value="{Binding StatusToolTipText}"/>
+        <Style.Triggers>
+          <DataTrigger Binding="{Binding IsStatusSearchMatched}" Value="True">
+            <Setter Property="BorderBrush" Value="{Binding SearchMatchBorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1.5"/>
+            <Setter Property="Background" Value="{Binding SearchMatchBackgroundBrush}"/>
+          </DataTrigger>
+        </Style.Triggers>
       </Style>
       <Style x:Key="DataSourceCellStyle" TargetType="DataGridCell" BasedOn="{StaticResource BaseDataGridCellStyle}">
         <Setter Property="ToolTip" Value="{Binding DataSourceToolTipText}"/>
+        <Style.Triggers>
+          <DataTrigger Binding="{Binding IsDataSourceSearchMatched}" Value="True">
+            <Setter Property="BorderBrush" Value="{Binding SearchMatchBorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1.5"/>
+            <Setter Property="Background" Value="{Binding SearchMatchBackgroundBrush}"/>
+          </DataTrigger>
+        </Style.Triggers>
       </Style>
       <Style x:Key="LayerCellStyle" TargetType="DataGridCell" BasedOn="{StaticResource BaseDataGridCellStyle}">
         <Setter Property="ToolTip" Value="{Binding LayerToolTipText}"/>
+        <Style.Triggers>
+          <DataTrigger Binding="{Binding IsLayerSearchMatched}" Value="True">
+            <Setter Property="BorderBrush" Value="{Binding SearchMatchBorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1.5"/>
+            <Setter Property="Background" Value="{Binding SearchMatchBackgroundBrush}"/>
+          </DataTrigger>
+        </Style.Triggers>
       </Style>
       <Style x:Key="LocationCellStyle" TargetType="DataGridCell" BasedOn="{StaticResource BaseDataGridCellStyle}">
         <Setter Property="ToolTip" Value="{Binding LocationToolTipText}"/>
+        <Style.Triggers>
+          <DataTrigger Binding="{Binding IsLocationSearchMatched}" Value="True">
+            <Setter Property="BorderBrush" Value="{Binding SearchMatchBorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1.5"/>
+            <Setter Property="Background" Value="{Binding SearchMatchBackgroundBrush}"/>
+          </DataTrigger>
+        </Style.Triggers>
       </Style>
       <Style x:Key="RemarkCellStyle" TargetType="DataGridCell" BasedOn="{StaticResource BaseDataGridCellStyle}">
         <Setter Property="ToolTip" Value="{Binding RemarkToolTipText}"/>
+        <Style.Triggers>
+          <DataTrigger Binding="{Binding IsRemarkSearchMatched}" Value="True">
+            <Setter Property="BorderBrush" Value="{Binding SearchMatchBorderBrush}"/>
+            <Setter Property="BorderThickness" Value="1.5"/>
+            <Setter Property="Background" Value="{Binding SearchMatchBackgroundBrush}"/>
+          </DataTrigger>
+        </Style.Triggers>
       </Style>
 
       <Style TargetType="DataGridRow">
