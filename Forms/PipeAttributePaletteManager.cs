@@ -26,6 +26,8 @@ namespace process_pipeline.Forms
         private PaletteSet _paletteSet;
         private ucPipeAttributeWindow _control;
         private Document _listeningDoc;
+        private Database _pendingActivatedDb;
+        private bool _isPendingActivateIdleHooked;
         private bool _pendingSessionRefreshQueued;
         private bool _disposed;
 
@@ -234,11 +236,70 @@ namespace process_pipeline.Forms
                     return;
 
                 _listeningDoc = e.Document;
-                LoadForDatabase(e.Document.Database);
+                // 严禁在 DocumentActivated 同步回调（图纸 OPEN 中途）内执行重型数据库扫描与外部 ReadDwgFile，
+                // 统一推迟至 Application.Idle 空闲帧安全加载，彻底避免打开新 DWG 时与宿主 MDI 初始化死锁卡死
+                ScheduleDeferredLoadOnIdle(e.Document.Database);
             }
             catch (Exception ex)
             {
                 NLog.LogManager.GetCurrentClassLogger().Error(ex, "PipeAttributePaletteManager.OnDocumentActivated 处理异常");
+            }
+        }
+
+        private void ScheduleDeferredLoadOnIdle(Database targetDb)
+        {
+            if (targetDb == null || targetDb.IsDisposed)
+                return;
+
+            _pendingActivatedDb = targetDb;
+            if (!_isPendingActivateIdleHooked)
+            {
+                _isPendingActivateIdleHooked = true;
+                try
+                {
+                    AcadApp.Idle += OnIdleLoadActivatedDocument;
+                }
+                catch
+                {
+                    _isPendingActivateIdleHooked = false;
+                }
+            }
+        }
+
+        private void OnIdleLoadActivatedDocument(object sender, EventArgs e)
+        {
+            if (_isPendingActivateIdleHooked)
+            {
+                _isPendingActivateIdleHooked = false;
+                try { AcadApp.Idle -= OnIdleLoadActivatedDocument; } catch { }
+            }
+
+            Database targetDb = _pendingActivatedDb;
+            _pendingActivatedDb = null;
+            if (targetDb == null || targetDb.IsDisposed || !IsVisible)
+                return;
+
+            try
+            {
+                Document activeDoc = AcadApp.DocumentManager?.MdiActiveDocument;
+                if (activeDoc == null || activeDoc.IsDisposed || activeDoc.Database == null || activeDoc.Database.IsDisposed)
+                    return;
+
+                if (!WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, targetDb))
+                    return;
+
+                // 若此时仍处于命令执行中途，顺延至下一空闲帧再加载
+                if (!string.IsNullOrEmpty(activeDoc.CommandInProgress))
+                {
+                    ScheduleDeferredLoadOnIdle(targetDb);
+                    return;
+                }
+
+                LoadForDatabase(targetDb);
+            }
+            catch (Exception ex)
+            {
+                NLog.LogManager.GetCurrentClassLogger().Error(ex, "PipeAttributePaletteManager.OnIdleLoadActivatedDocument 空闲加载异常");
             }
         }
 
@@ -252,6 +313,11 @@ namespace process_pipeline.Forms
                 if (_listeningDoc == e.Document)
                 {
                     _listeningDoc = null;
+                }
+                if (_pendingActivatedDb != null && e.Document.Database != null &&
+                    WorkbenchXrefManager.IsSameDatabase(_pendingActivatedDb, e.Document.Database))
+                {
+                    _pendingActivatedDb = null;
                 }
 
                 if (AcadApp.DocumentManager != null && AcadApp.DocumentManager.Count <= 1)
@@ -273,6 +339,12 @@ namespace process_pipeline.Forms
             _disposed = true;
             try
             {
+                if (_isPendingActivateIdleHooked)
+                {
+                    _isPendingActivateIdleHooked = false;
+                    AcadApp.Idle -= OnIdleLoadActivatedDocument;
+                }
+                _pendingActivatedDb = null;
                 DocumentSessionManager.SessionDataChanged -= OnSessionDataChanged;
                 if (AcadApp.DocumentManager != null)
                 {
