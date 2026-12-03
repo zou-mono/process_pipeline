@@ -52,6 +52,11 @@
   <Geometry x:Key="Geo.Icon.ExportReport.Primary">M12.5,20.5 L4.5,20.5 L4.5,3.5 L14,3.5 L18,7.5 L18,12.5 M13.8,3.5 L13.8,7.7 L18,7.7 M7,10.5 L14.5,10.5 M7,13.8 L12,13.8</Geometry>
   <Geometry x:Key="Geo.Icon.ExportReport.Accent">M13.5,17.5 L21.5,17.5 M18.3,14.5 L21.5,17.5 L18.3,20.5</Geometry>
 
+  <!-- 2.6b 导出 GIS Shapefile（经纬地球 + 导出箭头，与导出 DWG 文件图标视觉明确区分） -->
+  <Geometry x:Key="Geo.Icon.ExportShapefile.Surface">M11,4 C14.87,4 18,7.13 18,11 C18,14.87 14.87,18 11,18 C7.13,18 4,14.87 4,11 C4,7.13 7.13,4 11,4 Z</Geometry>
+  <Geometry x:Key="Geo.Icon.ExportShapefile.Primary">M11,18 C7.13,18 4,14.87 4,11 C4,7.13 7.13,4 11,4 C14.87,4 18,7.13 18,11 C18,11.6 17.92,12.18 17.78,12.74 M11,4 C9.1,5.9 8.1,8.3 8.1,11 C8.1,13.7 9.1,16.1 11,18 M11,4 C12.9,5.9 13.9,8.3 13.9,11 C13.9,11.8 13.81,12.6 13.63,13.35 M4.3,9.2 L17.7,9.2 M4.5,13.2 L12.8,13.2</Geometry>
+  <Geometry x:Key="Geo.Icon.ExportShapefile.Accent">M13.5,17.5 L21.5,17.5 M18.3,14.5 L21.5,17.5 L18.3,20.5</Geometry>
+
   <!-- 2.7 关键字搜索 (Themes/Svg/search_filter.svg) -->
   <Geometry x:Key="Geo.Icon.SearchFilter.Surface">M10.5,4.5 C13.81,4.5 16.5,7.19 16.5,10.5 C16.5,13.81 13.81,16.5 10.5,16.5 C7.19,16.5 4.5,13.81 4.5,10.5 C4.5,7.19 7.19,4.5 10.5,4.5 Z</Geometry>
   <Geometry x:Key="Geo.Icon.SearchFilter.Primary">M10.5,4.5 C13.81,4.5 16.5,7.19 16.5,10.5 C16.5,13.81 13.81,16.5 10.5,16.5 C7.19,16.5 4.5,13.81 4.5,10.5 C4.5,7.19 7.19,4.5 10.5,4.5 Z M14.8,14.8 L20.5,20.5</Geometry>
@@ -669,6 +674,19 @@
         <Setter TargetName="FallbackVec" Property="Visibility" Value="Visible"/>
       </Trigger>
     </ControlTemplate.Triggers>
+  </ControlTemplate>
+
+  <!-- 3.6b 导出 GIS Shapefile 图标模板 -->
+  <ControlTemplate x:Key="IconTemplate.ExportShapefile">
+    <Grid SnapsToDevicePixels="True" UseLayoutRounding="True">
+      <Viewbox Stretch="Uniform" SnapsToDevicePixels="True" UseLayoutRounding="True">
+        <Canvas Width="24" Height="24">
+          <Path Data="{StaticResource Geo.Icon.ExportShapefile.Surface}" Fill="{DynamicResource Brush.Icon.Surface}"/>
+          <Path Data="{StaticResource Geo.Icon.ExportShapefile.Primary}" Stroke="{DynamicResource Brush.Icon.Primary}" StrokeThickness="1.25" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+          <Path Data="{StaticResource Geo.Icon.ExportShapefile.Accent}" Stroke="{DynamicResource Brush.Icon.Accent}" StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/>
+        </Canvas>
+      </Viewbox>
+    </Grid>
   </ControlTemplate>
 
   <!-- ==================== 4. 兼容旧版 DrawingImage 与 MenuItem 样式 ==================== -->

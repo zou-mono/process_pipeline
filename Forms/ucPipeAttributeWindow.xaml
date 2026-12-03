@@ -440,7 +440,7 @@
       <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
 
-    <!-- Row 0：紧凑单行顶部工具栏（刷新 + 导出标准DWG + 显示所有/仅显示选中切换 + 按图层筛选下拉框 + 关键字搜索框） -->
+    <!-- Row 0：紧凑单行顶部工具栏（刷新 + 导出标准DWG + 导出GIS Shapefile + 显示所有/仅显示选中切换 + 按图层筛选下拉框 + 关键字搜索框） -->
     <Border Grid.Row="0"
             Height="28"
             Background="{DynamicResource Brush.ToolBar.Background}"
@@ -449,6 +449,7 @@
             Padding="3,0,4,0">
       <Grid VerticalAlignment="Center">
         <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="Auto"/>
           <ColumnDefinition Width="Auto"/>
           <ColumnDefinition Width="Auto"/>
           <ColumnDefinition Width="Auto"/>
@@ -477,10 +478,19 @@
           <ContentControl Template="{StaticResource IconTemplate.ExportReport}" Width="18" Height="18" Focusable="False"/>
         </Button>
 
-        <Border Grid.Column="2" Style="{StaticResource CadToolbarSeparatorStyle}" Margin="4,0,4,0"/>
+        <Button x:Name="btnExportShapefile"
+                Grid.Column="2"
+                Style="{StaticResource CadToolbarIconButtonStyle}"
+                Command="{Binding ExportShapefileCommand}"
+                Margin="2,0,0,0"
+                ToolTip="导出 GIS Shapefile (.shp)&#x0a;将全部管线图形与 19 项强类型属性合并导出为单个 Shapefile（附带 LAYER 图层列与 MISS_FLDS 缺值质检列，默认 UTF-8 可切换 GBK），后台异步写入绝不卡顿且不改动当前图纸。">
+          <ContentControl Template="{StaticResource IconTemplate.ExportShapefile}" Width="18" Height="18" Focusable="False"/>
+        </Button>
+
+        <Border Grid.Column="3" Style="{StaticResource CadToolbarSeparatorStyle}" Margin="4,0,4,0"/>
 
         <ToggleButton x:Name="btnShowAllPipes"
-                      Grid.Column="3"
+                      Grid.Column="4"
                       Style="{StaticResource AttrRecordModeToggleStyle}"
                       IsChecked="{Binding IsShowAllPipes, Mode=TwoWay}"
                       ToolTip="显示所有管线&#x0a;展示当前图层与关键字筛选条件下的全部管线，在图纸中点选或框选管线时自动定位并同步选中。">
@@ -488,7 +498,7 @@
         </ToggleButton>
 
         <ToggleButton x:Name="btnShowSelectedOnly"
-                      Grid.Column="4"
+                      Grid.Column="5"
                       Style="{StaticResource AttrRecordModeToggleStyle}"
                       IsChecked="{Binding IsShowSelectedOnly, Mode=TwoWay}"
                       Margin="0"
@@ -496,10 +506,10 @@
           <ContentControl Template="{StaticResource IconTemplate.TableShowSelected}" Width="16" Height="16" Focusable="False"/>
         </ToggleButton>
 
-        <Border Grid.Column="5" Style="{StaticResource CadToolbarSeparatorStyle}" Margin="4,0,5,0"/>
+        <Border Grid.Column="6" Style="{StaticResource CadToolbarSeparatorStyle}" Margin="4,0,5,0"/>
 
         <ComboBox x:Name="cmbLayerFilter"
-                  Grid.Column="6"
+                  Grid.Column="7"
                   Height="20"
                   FontSize="11.5"
                   IsSynchronizedWithCurrentItem="False"
@@ -510,7 +520,7 @@
 
         <!-- 关键字与结构化表达式搜索框（复用通用历史下拉搜索控件，保留原占位与提示文案） -->
         <controls:SearchHistoryBox x:Name="txtSearchBox"
-                                   Grid.Column="8"
+                                   Grid.Column="9"
                                    VerticalAlignment="Center"
                                    Text="{Binding SearchKeyword, Mode=TwoWay}"
                                    PlaceholderText="搜索句柄 / 属性..."

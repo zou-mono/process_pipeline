@@ -10,8 +10,11 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using AcadApp = Autodesk.AutoCAD.ApplicationServices.Application;
@@ -173,6 +176,109 @@ namespace process_pipeline.Utils
         }
     }
 
+    /// <summary>
+    /// AutoCAD 宿主（acad.exe / accoreconsole.exe）不读取插件 DLL 同级的 app.config bindingRedirect，
+    /// 负责将 netstandard2.0 依赖库（如 NetTopologySuite.IO.Esri.Shapefile）引用的旧版 System.Buffers / System.Memory 等
+    /// 安全重定向至插件同目录下的实际版本，彻底避免 FileNotFoundException / FileLoadException。
+    /// </summary>
+    public static class PluginAssemblyResolver
+    {
+        private static int _registered;
+
+        [ThreadStatic]
+        private static bool _isResolving;
+
+        private static readonly HashSet<string> RedirectableNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "System.Buffers",
+            "System.Memory",
+            "System.Numerics.Vectors",
+            "System.Runtime.CompilerServices.Unsafe",
+            "NetTopologySuite",
+            "NetTopologySuite.Features",
+            "NetTopologySuite.IO.Esri.Shapefile"
+        };
+
+        public static void EnsureRegistered()
+        {
+            if (Interlocked.CompareExchange(ref _registered, 1, 0) != 0)
+                return;
+
+            try
+            {
+                AppDomain.CurrentDomain.AssemblyResolve += OnAssemblyResolve;
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _registered, 0);
+            }
+        }
+
+        public static void Unregister()
+        {
+            if (Interlocked.Exchange(ref _registered, 0) == 0)
+                return;
+
+            try
+            {
+                AppDomain.CurrentDomain.AssemblyResolve -= OnAssemblyResolve;
+            }
+            catch
+            {
+                // 忽略卸载异常
+            }
+        }
+
+        private static Assembly OnAssemblyResolve(object sender, ResolveEventArgs args)
+        {
+            if (_isResolving || string.IsNullOrWhiteSpace(args?.Name))
+                return null;
+
+            string simpleName;
+            try
+            {
+                simpleName = new AssemblyName(args.Name).Name;
+            }
+            catch
+            {
+                return null;
+            }
+
+            if (string.IsNullOrWhiteSpace(simpleName) || !RedirectableNames.Contains(simpleName))
+                return null;
+
+            _isResolving = true;
+            try
+            {
+                foreach (Assembly loaded in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    if (string.Equals(loaded.GetName().Name, simpleName, StringComparison.OrdinalIgnoreCase))
+                        return loaded;
+                }
+
+                string pluginDir = Path.GetDirectoryName(typeof(PluginAssemblyResolver).Assembly.Location);
+                if (!string.IsNullOrEmpty(pluginDir))
+                {
+                    string candidate = Path.Combine(pluginDir, simpleName + ".dll");
+                    if (File.Exists(candidate))
+                    {
+                        return Assembly.LoadFrom(candidate);
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略解析异常交由 CLR 默认处理
+            }
+            finally
+            {
+                _isResolving = false;
+            }
+
+            return null;
+        }
+    }
+
     public class PluginStartup : IExtensionApplication
     {
         private static readonly Logger StartupLogger = LogManager.GetCurrentClassLogger();
@@ -185,6 +291,9 @@ namespace process_pipeline.Utils
         {
             try
             {
+                // 注册托管依赖程序集版本重定向（解决 AutoCAD 宿主忽略 DLL bindingRedirect 的问题）
+                PluginAssemblyResolver.EnsureRegistered();
+
                 // 强制唤醒配置类，立刻读取 Config.json 并检查错误
                 CadConfig.EnsureLoaded();
 
@@ -293,6 +402,7 @@ namespace process_pipeline.Utils
         {
             try { GraphicManager.Shutdown(); } catch { }
             UnregisterGlobalDiagnosticHooks();
+            PluginAssemblyResolver.Unregister();
             try { LogManager.Flush(); } catch { }
         }
     }

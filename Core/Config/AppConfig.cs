@@ -90,6 +90,11 @@ namespace process_pipeline.Core.Config
         public int BackgroundExportPipeThreshold { get; set; } = DefaultBackgroundExportPipeThreshold;
 
         /// <summary>
+        /// GIS Shapefile 导出可选坐标系定义（WKT 字符串或本地 .prj 文件路径；默认留空不生成 .prj，保持平面原坐标与既有 GIS 数据一致）。
+        /// </summary>
+        public string ShapefilePrjWkt { get; set; } = string.Empty;
+
+        /// <summary>
         /// 获取经合法性校验后的后台异步导出管线数量阈值（非正数回退默认 2000）。
         /// </summary>
         public int GetEffectiveBackgroundExportPipeThreshold()

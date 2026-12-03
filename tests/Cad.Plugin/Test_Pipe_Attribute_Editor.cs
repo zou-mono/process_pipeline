@@ -85,6 +85,8 @@ namespace Cad.Plugin
             RunCase("12.10-05 数值/坐标精确前缀匹配、编号严格全匹配与主核查窗口单元格搜索高亮校验", TestNumericPrefixExactIdAndMainCheckCellHighlight);
             RunCase("12.11-01 标准成果 DWG 导出（2004～2019全版本、严格5业务图层、待更新/待核查仅导出强绑且零侵入源图）校验", TestExportStandardDwgAllVersionsAndZeroSourceMutation);
             RunCase("12.11-02 后台异步导出阈值配置（默认2000）与独立 accoreconsole.exe 进程端到端导出及进度回传校验", TestBackgroundStandardDwgExportThresholdAndWorkerProcess);
+            RunCase("12.12-01 GIS Shapefile 合并导出（UTF-8/GBK双编码、强类型数值NULL与MISS_FLDS缺值列、中文无乱码及源图零侵入）校验", TestExportShapefileRealDrawingUtf8AndGbkAndUi);
+            RunCase("12.12-02 GIS Shapefile 边界防坑（Bulge/Arc曲线平滑离散、超254字节中文截断不劈半字、退化过滤、PRJ与取消清理）校验", TestShapefileEdgeCasesBulgeArcByteTruncationPrjAndCancel);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -3241,6 +3243,451 @@ namespace Cad.Plugin
                 try { if (!string.IsNullOrWhiteSpace(prevActiveCfg)) ConfigManager.Load(prevActiveCfg, suppressUiAlerts: true); } catch { }
                 try { if (File.Exists(tempCfgPath)) File.Delete(tempCfgPath); } catch { }
                 try { if (File.Exists(bgOutPath)) File.Delete(bgOutPath); } catch { }
+            }
+        }
+
+        private static void TestExportShapefileRealDrawingUtf8AndGbkAndUi()
+        {
+            // 1. 验证 WPF STA 实例化：顶部工具栏并列存在 btnExportStandardDwg 与 btnExportShapefile，空台账前置拦截不弹保存框
+            System.Exception wpfEx = null;
+            var staThread = new Thread(() =>
+            {
+                try
+                {
+                    var ctrl = new ucPipeAttributeWindow();
+                    ctrl.Measure(new System.Windows.Size(460, 620));
+                    ctrl.Arrange(new System.Windows.Rect(0, 0, 460, 620));
+                    ctrl.UpdateLayout();
+
+                    var btnDwg = ctrl.FindName("btnExportStandardDwg") as System.Windows.Controls.Button;
+                    var btnShp = ctrl.FindName("btnExportShapefile") as System.Windows.Controls.Button;
+                    AssertTrue(btnDwg != null && btnShp != null,
+                        "顶部工具栏应并列存在导出标准 DWG 与导出 GIS Shapefile 两个图标按钮");
+
+                    bool dlgOpened = false;
+                    ctrl.ViewModel.CustomExportShapefileDialogLauncher = (defName, defIdx) =>
+                    {
+                        dlgOpened = true;
+                        return null;
+                    };
+                    ctrl.ViewModel.ExportShapefileCommand.Execute(null);
+                    AssertTrue(!dlgOpened, "空属性台账点击导出 Shapefile 时应前置拦截，绝不弹出保存对话框");
+                    AssertTrue(ctrl.ViewModel.StatusSummaryText.Contains("无活动图纸") ||
+                               ctrl.ViewModel.StatusSummaryText.Contains("暂无可导出"),
+                        $"空台账点击导出 Shapefile 应给出明确提示，实际='{ctrl.ViewModel.StatusSummaryText}'");
+                }
+                catch (System.Exception ex)
+                {
+                    wpfEx = ex;
+                }
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.Start();
+            staThread.Join();
+            if (wpfEx != null) throw wpfEx;
+
+            // 2. 验证编码选项清单默认 UTF-8 且可切换 GBK
+            AssertTrue(PipeShapefileExporter.SupportedEncodings.Count == 2 &&
+                       PipeShapefileExporter.ResolveEncodingByFilterIndex(1).EncodingOption == ShapefileEncodingOption.Utf8 &&
+                       PipeShapefileExporter.ResolveEncodingByFilterIndex(2).EncodingOption == ShapefileEncodingOption.Gbk,
+                "Shapefile 编码选项应默认 FilterIndex=1 为 UTF-8，FilterIndex=2 为 GBK");
+
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+            string newDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string utf8Shp = Path.Combine(Path.GetTempPath(), $"pipe_gis_utf8_{Guid.NewGuid():N}.shp");
+            string gbkShp = Path.Combine(Path.GetTempPath(), $"pipe_gis_gbk_{Guid.NewGuid():N}.shp");
+            var expectedStandardLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "0污水-待补测现状管",
+                "0污水-规划新建",
+                "0污水-规划改建",
+                "0污水-已核实需新增"
+            };
+            var expectedNumericCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "QSBG", "MDBG", "QSMS", "MDMS", "PD", "LEN", "WIDTH", "HEITH", "YWIDTH", "YHEITH"
+            };
+
+            try
+            {
+                using (var workDb = new Database(false, true))
+                {
+                    workDb.ReadDwgFile(newDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                    workDb.CloseInput(true);
+
+                    var session = DocumentSessionManager.GetOrCreateSession(workDb);
+                    session.ClearAll();
+
+                    var vm = new PipeAttributeWindowViewModel();
+                    vm.LoadFromDatabase(workDb, explicitTemplateDwgPath: prevDwgPath);
+
+                    // 将前 2 条待更新管线建块进入已更新，对 1 条未建块待更新管线仅在面板手改含中文与标点的 BZH
+                    var puGroup = vm.TreeNodes.First(n => n.GroupState == PipeAttributeGroupState.PendingUpdate);
+                    foreach (var rec in puGroup.BackingRecords.Take(2).ToList())
+                    {
+                        PipeAttributeBlockService.UpsertPipeBlock(workDb, rec, explicitTemplateDwgPath: prevDwgPath);
+                    }
+                    vm.LoadFromDatabase(workDb, explicitTemplateDwgPath: prevDwgPath);
+
+                    puGroup = vm.TreeNodes.First(n => n.GroupState == PipeAttributeGroupState.PendingUpdate);
+                    var pcGroup = vm.TreeNodes.First(n => n.GroupState == PipeAttributeGroupState.PendingCheck);
+                    var unboundRec = puGroup.BackingRecords.First(r => !r.HasBoundBlock);
+                    string chineseMarker = "中文测试：污水改造（一期）DN600—核查通过";
+                    AssertTrue(vm.SelectPipeByHandle(unboundRec.PipeHandle), $"应能选中管线 {unboundRec.PipeHandle}");
+                    vm.ApplyFieldEdit("BZH", chineseMarker);
+
+                    var srcBefore = CaptureDatabaseSnapshot(workDb);
+
+                    // 3. 分别导出 UTF-8（默认）与 GBK（通过后台异步 API）并逐项反读核验
+                    var utf8Res = vm.ExportShapefile(explicitOutputPath: utf8Shp, explicitEncoding: ShapefileEncodingOption.Utf8);
+                    AssertTrue(utf8Res != null && utf8Res.Succeeded && utf8Res.TotalExportedCount > 100 && utf8Res.MissingRecordCount >= pcGroup.TotalRecordCount,
+                        $"UTF-8 Shapefile 导出失败或统计异常：{utf8Res?.SummaryMessage}");
+
+                    var pkgForBg = PipeStandardDwgExporter.CaptureExportPackage(
+                        workDb,
+                        PipeAttributeAggregator.BuildAggregatedSnapshot(workDb, session, explicitPreviousDwgPath: prevDwgPath),
+                        gbkShp,
+                        DwgVersion.AC1021,
+                        explicitTemplateDwgPath: prevDwgPath);
+                    var bgProgress = new List<int>();
+                    var gbkRes = PipeShapefileExporter.WriteFromPackageAsync(
+                        pkgForBg,
+                        gbkShp,
+                        ShapefileEncodingOption.Gbk,
+                        progressCallback: (pct, st) => { lock (bgProgress) { bgProgress.Add(pct); } }).GetAwaiter().GetResult();
+                    AssertTrue(gbkRes != null && gbkRes.Succeeded && gbkRes.ExportedInBackground &&
+                               bgProgress.Count >= 3 && bgProgress[bgProgress.Count - 1] == 100,
+                        $"GBK 异步 Shapefile 导出失败或进度异常：count={bgProgress.Count}, msg={gbkRes?.SummaryMessage}");
+
+                    foreach (var pair in new[]
+                    {
+                        (Path: utf8Shp, Opt: ShapefileEncodingOption.Utf8, Cpg: "UTF-8", Ldid: (byte)0x00, Enc: (System.Text.Encoding)new System.Text.UTF8Encoding(false), CheckManualBzh: true),
+                        (Path: gbkShp, Opt: ShapefileEncodingOption.Gbk, Cpg: "GBK", Ldid: (byte)0x4D, Enc: System.Text.Encoding.GetEncoding(936), CheckManualBzh: false)
+                    })
+                    {
+                        string shxPath = Path.ChangeExtension(pair.Path, ".shx");
+                        string dbfPath = Path.ChangeExtension(pair.Path, ".dbf");
+                        string cpgPath = Path.ChangeExtension(pair.Path, ".cpg");
+                        string prjPath = Path.ChangeExtension(pair.Path, ".prj");
+
+                        AssertTrue(File.Exists(pair.Path) && File.Exists(shxPath) && File.Exists(dbfPath) && File.Exists(cpgPath),
+                            $"[{pair.Opt}] 应完整产出 .shp/.shx/.dbf/.cpg 四个配套文件");
+                        AssertTrue(!File.Exists(prjPath), $"[{pair.Opt}] 未配置坐标系 WKT 时不应臆造 .prj 文件");
+
+                        // 校验 .cpg 文本无 BOM 且内容精确
+                        byte[] cpgBytes = File.ReadAllBytes(cpgPath);
+                        AssertTrue(!(cpgBytes.Length >= 3 && cpgBytes[0] == 0xEF && cpgBytes[1] == 0xBB && cpgBytes[2] == 0xBF),
+                            $"[{pair.Opt}] .cpg 不应携带 UTF-8 BOM 头");
+                        string cpgText = System.Text.Encoding.ASCII.GetString(cpgBytes).Trim();
+                        AssertTrue(string.Equals(cpgText, pair.Cpg, StringComparison.Ordinal),
+                            $"[{pair.Opt}] .cpg 预期 '{pair.Cpg}'，实际 '{cpgText}'");
+
+                        // 校验 .dbf 第 29 字节 LDID 与 .shp 头魔数 9994 (Big-Endian) + ShapeType=3 (PolyLine)
+                        byte[] dbfHeader = File.ReadAllBytes(dbfPath);
+                        AssertTrue(dbfHeader.Length > 32 && dbfHeader[29] == pair.Ldid,
+                            $"[{pair.Opt}] .dbf 头字节 29 (LDID) 预期 0x{pair.Ldid:X2}，实际 0x{dbfHeader[29]:X2}");
+
+                        byte[] shpHeader = new byte[36];
+                        using (var fs = new FileStream(pair.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                        {
+                            AssertTrue(fs.Read(shpHeader, 0, 36) == 36, "读取 .shp 文件头不足 36 字节");
+                        }
+                        AssertTrue(shpHeader[0] == 0x00 && shpHeader[1] == 0x00 && shpHeader[2] == 0x27 && shpHeader[3] == 0x0A,
+                            $"[{pair.Opt}] .shp 魔数应为大端 9994");
+                        int shapeType = BitConverter.ToInt32(shpHeader, 32);
+                        AssertTrue(shapeType == 3, $"[{pair.Opt}] .shp ShapeType 应为 3 (PolyLine)，实际={shapeType}");
+
+                        // 使用 NetTopologySuite.IO.Esri.Shapefile 反读全部要素并逐字段核验
+                        var readerOpts = new NetTopologySuite.IO.Esri.Shapefiles.Readers.ShapefileReaderOptions
+                        {
+                            Encoding = pair.Enc
+                        };
+                        var features = NetTopologySuite.IO.Esri.Shapefile.ReadAllFeatures(pair.Path, readerOpts);
+                        AssertTrue(features.Length == utf8Res.TotalExportedCount,
+                            $"[{pair.Opt}] 反读要素数量({features.Length})与导出统计({utf8Res.TotalExportedCount})不一致");
+
+                        var colNames = features[0].Attributes.GetNames();
+                        AssertTrue(colNames.Length == 21 &&
+                                   colNames.All(n => n.Length <= 10) &&
+                                   colNames.Contains(PipeShapefileExporter.LayerColumnName) &&
+                                   colNames.Contains(PipeShapefileExporter.MissingFieldsColumnName),
+                            $"[{pair.Opt}] 应为 21 列且全部字段名 <= 10 字节，实际列数={colNames.Length}");
+
+                        bool foundChineseBzh = false;
+                        int nullWidthCount = 0;
+                        int missingLxMarkerCount = 0;
+                        int validWidthCount = 0;
+                        int missFldsPopulatedCount = 0;
+
+                        foreach (var feat in features)
+                        {
+                            AssertTrue(feat.Geometry != null && !feat.Geometry.IsEmpty && feat.Geometry.Length > 1e-6,
+                                $"[{pair.Opt}] 反读几何不应为空或退化零长度");
+
+                            string layerVal = feat.Attributes[PipeShapefileExporter.LayerColumnName]?.ToString() ?? string.Empty;
+                            AssertTrue(expectedStandardLayers.Contains(layerVal),
+                                $"[{pair.Opt}] LAYER 列应为 4 个标准业务图层之一，实际='{layerVal}'");
+
+                            string missFlds = feat.Attributes[PipeShapefileExporter.MissingFieldsColumnName]?.ToString()?.Trim() ?? string.Empty;
+                            var missSet = new HashSet<string>(
+                                missFlds.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries).Select(s => s.Trim()),
+                                StringComparer.OrdinalIgnoreCase);
+                            if (missSet.Count > 0)
+                                missFldsPopulatedCount++;
+
+                            // 校验数值列强类型读取与缺值 NULL 契约
+                            object widthObj = feat.Attributes["WIDTH"];
+                            if (missSet.Contains("WIDTH"))
+                            {
+                                AssertTrue(widthObj == null, $"[{pair.Opt}] MISS_FLDS 含 WIDTH 时，数值列 WIDTH 应为标准空值 null，实际='{widthObj}'");
+                                nullWidthCount++;
+                            }
+                            else
+                            {
+                                AssertTrue(widthObj is double wd && wd > 0, $"[{pair.Opt}] 正常记录 WIDTH 应为正 double 数值，实际='{widthObj}' ({widthObj?.GetType().Name})");
+                                validWidthCount++;
+                            }
+
+                            // 校验文本必填列缺值标 ???
+                            string lxVal = feat.Attributes["LX"]?.ToString()?.Trim() ?? string.Empty;
+                            if (missSet.Contains("LX"))
+                            {
+                                AssertTrue(string.Equals(lxVal, PipeStandardDwgExporter.MissingRequiredPlaceholder, StringComparison.Ordinal),
+                                    $"[{pair.Opt}] MISS_FLDS 含 LX 时，文本列 LX 应标 '???'，实际='{lxVal}'");
+                                missingLxMarkerCount++;
+                            }
+
+                            foreach (string numCol in expectedNumericCols)
+                            {
+                                object v = feat.Attributes[numCol];
+                                AssertTrue(v == null || v is double || v is int || v is long || v is decimal,
+                                    $"[{pair.Opt}] 数值列 {numCol} 反读类型异常：{v?.GetType().Name}");
+                            }
+
+                            if (pair.CheckManualBzh &&
+                                string.Equals(feat.Attributes["BZH"]?.ToString(), chineseMarker, StringComparison.Ordinal))
+                            {
+                                foundChineseBzh = true;
+                            }
+                        }
+
+                        AssertTrue(validWidthCount > 50 && missFldsPopulatedCount >= pcGroup.TotalRecordCount && (nullWidthCount > 0 || missingLxMarkerCount > 0),
+                            $"[{pair.Opt}] 正常管径与缺值记录校验不足：validW={validWidthCount}, missRecs={missFldsPopulatedCount}, nullW={nullWidthCount}, missLx={missingLxMarkerCount}");
+                        if (pair.CheckManualBzh)
+                        {
+                            AssertTrue(foundChineseBzh, $"[{pair.Opt}] 面板手改含中文与全角标点的 BZH 应 100% 无损往返读取");
+                        }
+                    }
+
+                    // 校验源图 100% 零修改
+                    var srcAfter = CaptureDatabaseSnapshot(workDb);
+                    AssertTrue(srcBefore.ModelSpaceEntityCount == srcAfter.ModelSpaceEntityCount &&
+                               srcBefore.WsBlockCount == srcAfter.WsBlockCount &&
+                               srcBefore.GroupCount == srcAfter.GroupCount &&
+                               srcBefore.LayerCount == srcAfter.LayerCount,
+                        "导出 GIS Shapefile 严禁改动源工作图");
+                }
+            }
+            finally
+            {
+                foreach (string stem in new[] { utf8Shp, gbkShp })
+                {
+                    foreach (string ext in new[] { ".shp", ".shx", ".dbf", ".cpg", ".prj" })
+                    {
+                        try { string f = Path.ChangeExtension(stem, ext); if (File.Exists(f)) File.Delete(f); } catch { }
+                    }
+                }
+            }
+        }
+
+        private static void TestShapefileEdgeCasesBulgeArcByteTruncationPrjAndCancel()
+        {
+            string tempShpUtf8 = Path.Combine(Path.GetTempPath(), $"pipe_edge_utf8_{Guid.NewGuid():N}.shp");
+            string tempShpGbk = Path.Combine(Path.GetTempPath(), $"pipe_edge_gbk_{Guid.NewGuid():N}.shp");
+            string tempShpCancel = Path.Combine(Path.GetTempPath(), $"pipe_edge_cancel_{Guid.NewGuid():N}.shp");
+
+            try
+            {
+                // 构造超 254 字节的中文备注（120 个汉字 = UTF-8 360 字节 / GBK 240 字节，再追加 30 汉字 = GBK 300 字节）
+                string longChineseBzh = string.Concat(Enumerable.Repeat("市政污水管网改造工程测绘备注测试", 12)); // 192 汉字 -> UTF-8 576B, GBK 384B
+                const string sampleWkt = "PROJCS[\"CGCS2000_3_Degree_GK_CM_114E\",GEOGCS[\"GCS_China_Geodetic_Coordinate_System_2000\",DATUM[\"D_China_2000\",SPHEROID[\"CGCS2000\",6378137.0,298.257222101]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]],PROJECTION[\"Gauss_Kruger\"],PARAMETER[\"False_Easting\",500000.0],PARAMETER[\"False_Northing\",0.0],PARAMETER[\"Central_Meridian\",114.0],PARAMETER[\"Scale_Factor\",1.0],PARAMETER[\"Latitude_Of_Origin\",0.0],UNIT[\"Meter\",1.0]]";
+
+                // 1. 90° Bulge 弯管多段线：起点 (0,0) 到终点 (10,10)，圆心 (0,10)，半径 10，逆时针 90° -> Bulge = tan(90°/4) = tan(22.5°)
+                double bulge90 = Math.Tan(Math.PI / 8.0);
+                var bulgeItem = new PipeStandardDwgExporter.ExportPipeItemSnapshot
+                {
+                    GroupState = (int)PipeAttributeGroupState.Updated,
+                    TargetPipeLayer = "0污水-规划新建",
+                    Geometry = new PipeStandardDwgExporter.PipeGeometrySnapshot
+                    {
+                        Kind = PipeStandardDwgExporter.PipeGeometryKind.LwPolyline,
+                        Vertices = new List<PipeStandardDwgExporter.PolylineVertexSnapshot>
+                        {
+                            new PipeStandardDwgExporter.PolylineVertexSnapshot { X = 0, Y = 0, Bulge = bulge90 },
+                            new PipeStandardDwgExporter.PolylineVertexSnapshot { X = 10, Y = 10, Bulge = 0 }
+                        }
+                    },
+                    FormattedAttributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["WIDTH"] = "800",
+                        ["LEN"] = "15.708",
+                        ["PD"] = "NOT_A_NUMBER", // 测试非数字容错，应安全转为 null 不崩溃
+                        ["GHZT"] = "规划新建",
+                        ["SJLY"] = "新增入库",
+                        ["LX"] = "自西向东",
+                        ["BZH"] = longChineseBzh,
+                        ["SHAPE_TYPE"] = "LINE"
+                    },
+                    MissingAttributeTags = new List<string>()
+                };
+
+                // 2. 独立 Arc 圆弧（圆心 (100,100), 半径 20, 0°~90°）+ 缺 WIDTH 与 LX
+                var arcItem = new PipeStandardDwgExporter.ExportPipeItemSnapshot
+                {
+                    GroupState = (int)PipeAttributeGroupState.PendingCheck,
+                    TargetPipeLayer = "0污水-待补测现状管",
+                    Geometry = new PipeStandardDwgExporter.PipeGeometrySnapshot
+                    {
+                        Kind = PipeStandardDwgExporter.PipeGeometryKind.Arc,
+                        Center = new PipeStandardDwgExporter.ExportPoint3dDto { X = 100, Y = 100, Z = 0 },
+                        Radius = 20.0,
+                        StartAngle = 0.0,
+                        EndAngle = Math.PI * 0.5
+                    },
+                    FormattedAttributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["WIDTH"] = "???",
+                        ["LEN"] = "31.416",
+                        ["GHZT"] = "待补测现状",
+                        ["SJLY"] = "无任何调整",
+                        ["LX"] = "???",
+                        ["BZH"] = "弧形测试管段",
+                        ["SHAPE_TYPE"] = "LINE"
+                    },
+                    MissingAttributeTags = new List<string> { "WIDTH", "LX" }
+                };
+
+                // 3. 退化零长度多段线 -> 应被自动安全过滤，不写出非法几何
+                var degenerateItem = new PipeStandardDwgExporter.ExportPipeItemSnapshot
+                {
+                    GroupState = (int)PipeAttributeGroupState.PendingUpdate,
+                    TargetPipeLayer = "0污水-规划改建",
+                    Geometry = new PipeStandardDwgExporter.PipeGeometrySnapshot
+                    {
+                        Kind = PipeStandardDwgExporter.PipeGeometryKind.LwPolyline,
+                        Vertices = new List<PipeStandardDwgExporter.PolylineVertexSnapshot>
+                        {
+                            new PipeStandardDwgExporter.PolylineVertexSnapshot { X = 50, Y = 50 },
+                            new PipeStandardDwgExporter.PolylineVertexSnapshot { X = 50, Y = 50 }
+                        }
+                    },
+                    FormattedAttributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["WIDTH"] = "400",
+                        ["LEN"] = "0"
+                    },
+                    MissingAttributeTags = new List<string>()
+                };
+
+                var pkg = new PipeStandardDwgExporter.PipeStandardDwgExportPackage
+                {
+                    OutputPath = tempShpUtf8,
+                    TargetVersion = (int)DwgVersion.AC1021,
+                    BlockName = "ws",
+                    PendingSurveyLayer = "0污水-待补测现状管",
+                    PlanNewLayer = "0污水-规划新建",
+                    PlanExpandLayer = "0污水-规划改建",
+                    NewlyAddedLayer = "0污水-已核实需新增",
+                    AttributeLayer = "0污水-属性",
+                    Items = new List<PipeStandardDwgExporter.ExportPipeItemSnapshot> { bulgeItem, arcItem, degenerateItem }
+                };
+
+                // 验证 UTF-8 + 显式 PRJ 导出
+                var resUtf8 = PipeShapefileExporter.WriteFromPackage(pkg, tempShpUtf8, ShapefileEncodingOption.Utf8, explicitPrjWkt: sampleWkt);
+                AssertTrue(resUtf8.Succeeded && resUtf8.TotalExportedCount == 2 && resUtf8.SkippedInvalidCount == 1 && resUtf8.TessellatedArcSegmentCount == 2,
+                    $"边界用例导出计数不符：exported={resUtf8.TotalExportedCount}, skipped={resUtf8.SkippedInvalidCount}, arcs={resUtf8.TessellatedArcSegmentCount}");
+
+                string prjFile = Path.ChangeExtension(tempShpUtf8, ".prj");
+                AssertTrue(File.Exists(prjFile) && File.ReadAllText(prjFile).Contains("CGCS2000"),
+                    "显式传入 PRJ WKT 时应同步生成正确的 .prj 文件");
+
+                var utf8Feats = NetTopologySuite.IO.Esri.Shapefile.ReadAllFeatures(
+                    tempShpUtf8,
+                    new NetTopologySuite.IO.Esri.Shapefiles.Readers.ShapefileReaderOptions { Encoding = new System.Text.UTF8Encoding(false) });
+                AssertTrue(utf8Feats.Length == 2, $"反读应仅含 2 条有效曲线，实际={utf8Feats.Length}");
+
+                // 校验 Bulge 弯管离散精度（所有点距圆心 (0,10) 半径误差 <= 1e-4，且顶点数 >= 10）
+                var bulgeCoords = utf8Feats[0].Geometry.Coordinates;
+                AssertTrue(bulgeCoords.Length >= 10, $"90° Bulge 弯管应平滑加密为至少 10 个顶点，实际={bulgeCoords.Length}");
+                foreach (var c in bulgeCoords)
+                {
+                    double distToCenter = Math.Sqrt((c.X - 0.0) * (c.X - 0.0) + (c.Y - 10.0) * (c.Y - 10.0));
+                    AssertTrue(Math.Abs(distToCenter - 10.0) <= 1e-3,
+                        $"Bulge 离散点 ({c.X:F3},{c.Y:F3}) 应精确落在半径 10 的圆弧上，实际半径={distToCenter:F4}");
+                }
+
+                // 校验超 254 字节中文截断绝不劈半字（无 U+FFFD 乱码字符，且为原文精确前缀）
+                string bzhUtf8Read = utf8Feats[0].Attributes["BZH"]?.ToString() ?? string.Empty;
+                int bzhUtf8Bytes = new System.Text.UTF8Encoding(false).GetByteCount(bzhUtf8Read);
+                AssertTrue(bzhUtf8Bytes > 240 && bzhUtf8Bytes <= 254 &&
+                           !bzhUtf8Read.Contains('\uFFFD') &&
+                           longChineseBzh.StartsWith(bzhUtf8Read, StringComparison.Ordinal),
+                    $"UTF-8 超长中文截断异常：bytes={bzhUtf8Bytes}, len={bzhUtf8Read.Length}");
+                AssertTrue(utf8Feats[0].Attributes["PD"] == null, "非数字 PD='NOT_A_NUMBER' 应安全降级为 null");
+
+                // 校验 Arc 离散精度与缺值列
+                var arcCoords = utf8Feats[1].Geometry.Coordinates;
+                AssertTrue(arcCoords.Length >= 18, $"半径 20m 的 90° Arc 应加密为 >= 18 个顶点，实际={arcCoords.Length}");
+                foreach (var c in arcCoords)
+                {
+                    double r = Math.Sqrt((c.X - 100.0) * (c.X - 100.0) + (c.Y - 100.0) * (c.Y - 100.0));
+                    AssertTrue(Math.Abs(r - 20.0) <= 1e-3, $"Arc 离散点半径误差超限：{r:F4}");
+                }
+                AssertTrue(utf8Feats[1].Attributes["WIDTH"] == null &&
+                           string.Equals(utf8Feats[1].Attributes["LX"]?.ToString(), "???", StringComparison.Ordinal) &&
+                           string.Equals(utf8Feats[1].Attributes[PipeShapefileExporter.MissingFieldsColumnName]?.ToString(), "WIDTH,LX", StringComparison.Ordinal),
+                    $"Arc 缺值属性不符：WIDTH={utf8Feats[1].Attributes["WIDTH"]}, LX={utf8Feats[1].Attributes["LX"]}, MISS={utf8Feats[1].Attributes[PipeShapefileExporter.MissingFieldsColumnName]}");
+
+                // 验证 GBK 超 254 字节中文截断同样不劈半字
+                var resGbk = PipeShapefileExporter.WriteFromPackage(pkg, tempShpGbk, ShapefileEncodingOption.Gbk);
+                AssertTrue(resGbk.Succeeded, "GBK 边界用例导出应成功");
+                var gbkEnc = System.Text.Encoding.GetEncoding(936);
+                var gbkFeats = NetTopologySuite.IO.Esri.Shapefile.ReadAllFeatures(
+                    tempShpGbk,
+                    new NetTopologySuite.IO.Esri.Shapefiles.Readers.ShapefileReaderOptions { Encoding = gbkEnc });
+                string bzhGbkRead = gbkFeats[0].Attributes["BZH"]?.ToString() ?? string.Empty;
+                int bzhGbkBytes = gbkEnc.GetByteCount(bzhGbkRead);
+                AssertTrue(bzhGbkBytes > 240 && bzhGbkBytes <= 254 &&
+                           !bzhGbkRead.Contains('?') &&
+                           longChineseBzh.StartsWith(bzhGbkRead, StringComparison.Ordinal),
+                    $"GBK 超长中文截断异常：bytes={bzhGbkBytes}, len={bzhGbkRead.Length}");
+
+                // 验证取消导出绝不残留任何文件
+                bool cancelledThrown = false;
+                using (var cts = new CancellationTokenSource())
+                {
+                    cts.Cancel();
+                    try
+                    {
+                        PipeShapefileExporter.WriteFromPackage(pkg, tempShpCancel, ShapefileEncodingOption.Utf8, cancellationToken: cts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        cancelledThrown = true;
+                    }
+                }
+                AssertTrue(cancelledThrown && !File.Exists(tempShpCancel) && !File.Exists(Path.ChangeExtension(tempShpCancel, ".dbf")),
+                    "取消导出应抛出 OperationCanceledException 且不残留任何目标文件");
+            }
+            finally
+            {
+                foreach (string stem in new[] { tempShpUtf8, tempShpGbk, tempShpCancel })
+                {
+                    foreach (string ext in new[] { ".shp", ".shx", ".dbf", ".cpg", ".prj" })
+                    {
+                        try { string f = Path.ChangeExtension(stem, ext); if (File.Exists(f)) File.Delete(f); } catch { }
+                    }
+                }
             }
         }
 

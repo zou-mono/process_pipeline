@@ -140,7 +140,7 @@ namespace process_pipeline.Core.AttributeEditor
         }
 
         /// <summary>
-        /// 启动后台异步导出并在 CAD 右下角原生状态栏实时展示进度，完成后弹出右下角原生通知气泡（带打开文件夹链接）。
+        /// 启动标准成果 DWG 后台异步导出并在 CAD 右下角原生状态栏实时展示进度，完成后弹出常驻通知气泡（带打开文件夹链接）。
         /// </summary>
         public static bool TryStartBackgroundExportWithStatusBar(
             PipeStandardDwgExporter.PipeStandardDwgExportPackage package,
@@ -151,26 +151,58 @@ namespace process_pipeline.Core.AttributeEditor
             if (package == null)
                 throw new ArgumentNullException(nameof(package));
 
+            return TryRunCustomBackgroundExportWithStatusBar(
+                taskShortLabel: "导出 DWG",
+                taskFullTitle: "标准成果 DWG",
+                outputFileName: Path.GetFileName(package.OutputPath),
+                pipeCount: package.Items?.Count ?? 0,
+                uiDispatcher: uiDispatcher,
+                onPanelStatusChanged: onPanelStatusChanged,
+                workFunc: (reportProgress, ct) => RunWorkerProcessAsync(
+                    package,
+                    onProgress: reportProgress,
+                    cancellationToken: ct),
+                onCompleted: onCompleted);
+        }
+
+        /// <summary>
+        /// 通用后台异步导出调度器（供标准成果 DWG 后台进程与 GIS Shapefile 后台线程共同复用 CAD 右下角原生状态栏进度与常驻完成气泡）。
+        /// </summary>
+        internal static bool TryRunCustomBackgroundExportWithStatusBar(
+            string taskShortLabel,
+            string taskFullTitle,
+            string outputFileName,
+            int pipeCount,
+            Dispatcher uiDispatcher,
+            Action<string> onPanelStatusChanged,
+            Func<Action<int, string>, CancellationToken, Task<PipeStandardDwgExportResult>> workFunc,
+            Action<PipeStandardDwgExportResult, Exception, bool> onCompleted = null)
+        {
+            if (workFunc == null)
+                throw new ArgumentNullException(nameof(workFunc));
+
             if (Interlocked.CompareExchange(ref _activeBackgroundJobs, 1, 0) != 0)
             {
-                onPanelStatusChanged?.Invoke("已有标准成果 DWG 正在后台导出，请等待当前任务完成或右键状态栏取消");
+                onPanelStatusChanged?.Invoke("已有导出任务正在后台运行，请等待当前任务完成或右键状态栏取消");
                 return false;
             }
 
-            string fileName = Path.GetFileName(package.OutputPath);
-            int pipeCount = package.Items?.Count ?? 0;
+            string shortLabel = !string.IsNullOrWhiteSpace(taskShortLabel) ? taskShortLabel.Trim() : "导出";
+            string fullTitle = !string.IsNullOrWhiteSpace(taskFullTitle) ? taskFullTitle.Trim() : "成果文件";
             var cts = new CancellationTokenSource();
             var statusHost = new NativeStatusBarProgressHost(
                 uiDispatcher ?? Dispatcher.CurrentDispatcher,
-                fileName,
+                outputFileName,
                 pipeCount,
                 cancelAction: () =>
                 {
                     try { cts.Cancel(); } catch { }
-                });
+                },
+                taskShortLabel: shortLabel,
+                taskFullTitle: fullTitle);
 
             statusHost.Attach();
-            onPanelStatusChanged?.Invoke($"已转入后台导出（{pipeCount} 条管线 → {fileName}），可继续操作图纸，进度见 CAD 右下角状态栏");
+            onPanelStatusChanged?.Invoke($"已转入后台导出 {fullTitle}（{pipeCount} 条管线 → {outputFileName}），可继续操作图纸，进度见 CAD 右下角状态栏");
 
             Task.Run(async () =>
             {
@@ -179,17 +211,16 @@ namespace process_pipeline.Core.AttributeEditor
                 bool cancelled = false;
                 try
                 {
-                    result = await RunWorkerProcessAsync(
-                        package,
-                        onProgress: (pct, stage) =>
+                    result = await workFunc(
+                        (pct, stage) =>
                         {
                             statusHost.UpdateProgress(pct, stage);
                             DispatchUi(uiDispatcher, () =>
                             {
-                                onPanelStatusChanged?.Invoke($"后台导出 DWG {pct}%：{stage}（可继续操作图纸）");
+                                onPanelStatusChanged?.Invoke($"后台{shortLabel} {pct}%：{stage}（可继续操作图纸）");
                             });
                         },
-                        cancellationToken: cts.Token).ConfigureAwait(false);
+                        cts.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -198,7 +229,7 @@ namespace process_pipeline.Core.AttributeEditor
                 catch (Exception ex)
                 {
                     error = ex;
-                    Log.Error(ex, "后台导出标准成果 DWG 失败");
+                    Log.Error(ex, $"后台导出 {fullTitle} 失败");
                 }
                 finally
                 {
@@ -211,16 +242,16 @@ namespace process_pipeline.Core.AttributeEditor
                     if (cancelled)
                     {
                         statusHost.CompleteCancelled();
-                        onPanelStatusChanged?.Invoke("已取消后台导出标准成果 DWG");
+                        onPanelStatusChanged?.Invoke($"已取消后台导出 {fullTitle}");
                     }
                     else if (error != null || result == null || !result.Succeeded)
                     {
-                        string errMsg = error?.Message ?? result?.SummaryMessage ?? "后台导出进程异常中止";
+                        string errMsg = error?.Message ?? result?.SummaryMessage ?? "后台导出任务异常中止";
                         if (!ReferenceEquals(_activeToastHost, statusHost))
                             _activeToastHost?.CompleteCancelled();
                         _activeToastHost = statusHost;
                         statusHost.CompleteFailed(errMsg);
-                        onPanelStatusChanged?.Invoke($"后台导出标准成果 DWG 失败：{errMsg}");
+                        onPanelStatusChanged?.Invoke($"后台导出 {fullTitle} 失败：{errMsg}");
                     }
                     else
                     {
@@ -562,6 +593,8 @@ namespace process_pipeline.Core.AttributeEditor
             private readonly string _fileName;
             private readonly int _pipeCount;
             private readonly Action _cancelAction;
+            private readonly string _taskShortLabel;
+            private readonly string _taskFullTitle;
             private readonly Stopwatch _updateWatch = Stopwatch.StartNew();
 
             private Pane _pane;
@@ -577,12 +610,16 @@ namespace process_pipeline.Core.AttributeEditor
                 Dispatcher uiDispatcher,
                 string fileName,
                 int pipeCount,
-                Action cancelAction)
+                Action cancelAction,
+                string taskShortLabel = "导出 DWG",
+                string taskFullTitle = "标准成果 DWG")
             {
                 _uiDispatcher = uiDispatcher;
                 _fileName = fileName;
                 _pipeCount = pipeCount;
                 _cancelAction = cancelAction;
+                _taskShortLabel = string.IsNullOrWhiteSpace(taskShortLabel) ? "导出 DWG" : taskShortLabel;
+                _taskFullTitle = string.IsNullOrWhiteSpace(taskFullTitle) ? "标准成果 DWG" : taskFullTitle;
             }
 
             public void Attach()
@@ -605,8 +642,8 @@ namespace process_pipeline.Core.AttributeEditor
                             Style = PaneStyles.Normal,
                             MinimumWidth = 170,
                             MaximumWidth = 260,
-                            Text = "导出 DWG: 0%",
-                            ToolTipText = $"正在后台导出标准成果 DWG（{_pipeCount} 条管线 → {_fileName}）\n右键可取消导出"
+                            Text = $"{_taskShortLabel}: 0%",
+                            ToolTipText = $"正在后台导出 {_taskFullTitle}（{_pipeCount} 条管线 → {_fileName}）\n右键可取消导出"
                         };
                         _pane.MouseDown += OnStatusItemMouseDown;
                         sb.Panes.Add(_pane);
@@ -617,7 +654,7 @@ namespace process_pipeline.Core.AttributeEditor
                             Icon = _trayIcon,
                             Visible = true,
                             Enabled = true,
-                            ToolTipText = $"后台导出标准成果 DWG：{_fileName}（0%）\n右键可取消导出"
+                            ToolTipText = $"后台导出 {_taskFullTitle}：{_fileName}（0%）\n右键可取消导出"
                         };
                         _trayItem.MouseDown += OnStatusItemMouseDown;
                         sb.TrayItems.Add(_trayItem);
@@ -648,7 +685,7 @@ namespace process_pipeline.Core.AttributeEditor
                         Icon = _trayIcon,
                         Visible = true,
                         Enabled = true,
-                        ToolTipText = $"标准成果 DWG 导出完成：{_fileName}"
+                        ToolTipText = $"{_taskFullTitle} 导出完成：{_fileName}"
                     };
                     sb.TrayItems.Add(_trayItem);
                     sb.Update();
@@ -681,12 +718,12 @@ namespace process_pipeline.Core.AttributeEditor
                         var sb = AcadApp.StatusBar;
                         if (_pane != null)
                         {
-                            _pane.Text = $"导出 DWG: {percent}%";
-                            _pane.ToolTipText = $"后台导出标准成果 DWG（{_fileName}）\n当前进度：{percent}% - {stage}\n右键可取消导出";
+                            _pane.Text = $"{_taskShortLabel}: {percent}%";
+                            _pane.ToolTipText = $"后台导出 {_taskFullTitle}（{_fileName}）\n当前进度：{percent}% - {stage}\n右键可取消导出";
                         }
                         if (_trayItem != null)
                         {
-                            _trayItem.ToolTipText = $"后台导出 DWG {percent}%：{stage}\n目标文件：{_fileName}\n右键可取消导出";
+                            _trayItem.ToolTipText = $"后台{_taskShortLabel} {percent}%：{stage}\n目标文件：{_fileName}\n右键可取消导出";
                         }
                         sb?.Update();
                     }
@@ -714,7 +751,7 @@ namespace process_pipeline.Core.AttributeEditor
                     var bubble = new TrayItemBubbleWindow
                     {
                         IconType = IconType.Information,
-                        Title = "标准成果 DWG 导出完成",
+                        Title = $"{_taskFullTitle} 导出完成",
                         Text = result?.SummaryMessage ?? $"已成功导出 {_fileName}",
                         HyperText = !string.IsNullOrWhiteSpace(outputPath) ? "打开导出文件所在文件夹" : string.Empty,
                         HyperLink = !string.IsNullOrWhiteSpace(outputPath) ? Path.GetDirectoryName(outputPath) : string.Empty
@@ -756,8 +793,8 @@ namespace process_pipeline.Core.AttributeEditor
                     var bubble = new TrayItemBubbleWindow
                     {
                         IconType = IconType.Critical,
-                        Title = "标准成果 DWG 导出失败",
-                        Text = errorMessage ?? "后台导出进程异常中止"
+                        Title = $"{_taskFullTitle} 导出失败",
+                        Text = errorMessage ?? "后台导出任务异常中止"
                     };
                     bubble.Closed += (s, args) => RemoveTrayItem();
                     ApplyPersistentBubbleTimeout();

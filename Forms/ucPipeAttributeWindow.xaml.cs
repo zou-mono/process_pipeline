@@ -980,6 +980,11 @@ namespace process_pipeline.Forms
         /// </summary>
         public Func<string, int, (string OutputPath, DwgVersion Version)?> CustomExportDwgDialogLauncher { get; set; }
 
+        /// <summary>
+        /// 测试可注入 Shapefile 导出保存对话框委托（参数为默认文件名与默认 1-based 编码索引，返回目标路径与编码；返回 null 表示取消）。
+        /// </summary>
+        public Func<string, int, (string OutputPath, ShapefileEncodingOption EncodingOption)?> CustomExportShapefileDialogLauncher { get; set; }
+
         public ObservableCollection<string> LayerFilterOptions { get; } = new ObservableCollection<string> { AllLayersOption };
         public ObservableCollection<string> SearchHistoryItems => _searchHistory.Items;
         public ObservableCollection<PipeAttrTreeNodeVm> TreeNodes { get; } = new ObservableCollection<PipeAttrTreeNodeVm>();
@@ -987,6 +992,7 @@ namespace process_pipeline.Forms
 
         public ICommand RefreshCommand { get; }
         public ICommand ExportStandardDwgCommand { get; }
+        public ICommand ExportShapefileCommand { get; }
         public ICommand ClearSearchCommand { get; }
         public ICommand CommitSearchHistoryCommand { get; }
         public ICommand LocateSelectedPipeCommand { get; }
@@ -1008,6 +1014,7 @@ namespace process_pipeline.Forms
 
             RefreshCommand = new RelayCommand(_ => RefreshCurrentDatabase());
             ExportStandardDwgCommand = new RelayCommand(_ => ExportStandardDwg());
+            ExportShapefileCommand = new RelayCommand(_ => ExportShapefile());
             ClearSearchCommand = new RelayCommand(_ => SearchKeyword = string.Empty);
             CommitSearchHistoryCommand = new RelayCommand(p => RecordSearchHistory(p as string ?? _searchKeyword));
             LocateSelectedPipeCommand = new RelayCommand(_ => LocateSelectedPipe(forceZoom: true), _ => HasSinglePipeSelection);
@@ -1649,6 +1656,190 @@ namespace process_pipeline.Forms
                 StatusSummaryText = $"导出标准成果 DWG 失败：{ex.Message}";
                 return null;
             }
+        }
+
+        /// <summary>
+        /// 将当前台账中的全部有效管线图形及 19 项强类型属性合并导出为单个 GIS Shapefile（.shp/.shx/.dbf/.cpg）：
+        /// 附带 LAYER 业务图层列与 MISS_FLDS 缺值质检列，默认 UTF-8 可切换 GBK；互动模式在纯 C# 后台线程执行并弹出右下角常驻气泡。
+        /// </summary>
+        public PipeShapefileExportResult ExportShapefile(
+            string explicitOutputPath = null,
+            ShapefileEncodingOption? explicitEncoding = null)
+        {
+            Database sourceDb = _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            if (sourceDb == null || sourceDb.IsDisposed)
+            {
+                StatusSummaryText = "当前无活动图纸，无法导出 GIS Shapefile";
+                return null;
+            }
+
+            if (_snapshot == null || _snapshot.Records == null || _snapshot.Records.Count == 0)
+            {
+                StatusSummaryText = "当前图纸暂无可导出的管线数据，请先加载或刷新属性台账";
+                return null;
+            }
+
+            if (PipeStandardDwgBackgroundExporter.IsBackgroundExportRunning)
+            {
+                StatusSummaryText = "已有导出任务正在后台运行，请等待当前任务完成或右键 CAD 右下角状态栏取消";
+                return null;
+            }
+
+            string targetPath = explicitOutputPath;
+            ShapefileEncodingOption targetEncoding = explicitEncoding ?? ShapefileEncodingOption.Utf8;
+
+            if (string.IsNullOrWhiteSpace(targetPath))
+            {
+                string defaultFileName = BuildDefaultExportShapefileName(sourceDb);
+                if (CustomExportShapefileDialogLauncher != null)
+                {
+                    var dialogResult = CustomExportShapefileDialogLauncher(defaultFileName, 1);
+                    if (!dialogResult.HasValue || string.IsNullOrWhiteSpace(dialogResult.Value.OutputPath))
+                    {
+                        StatusSummaryText = "已取消导出 GIS Shapefile";
+                        return null;
+                    }
+                    targetPath = dialogResult.Value.OutputPath;
+                    targetEncoding = explicitEncoding ?? dialogResult.Value.EncodingOption;
+                }
+                else
+                {
+                    if (ConfigManager.IsHeadlessOrSuppressedUi)
+                    {
+                        StatusSummaryText = "无界面测试模式须显式指定 Shapefile 导出路径";
+                        return null;
+                    }
+
+                    var dlg = new Microsoft.Win32.SaveFileDialog
+                    {
+                        Title = "导出 GIS Shapefile（含 LAYER 图层列与 MISS_FLDS 缺值列）",
+                        Filter = PipeShapefileExporter.BuildSaveFileDialogFilter(),
+                        FilterIndex = 1, // 默认 UTF-8
+                        DefaultExt = ".shp",
+                        AddExtension = true,
+                        OverwritePrompt = true,
+                        FileName = defaultFileName
+                    };
+
+                    try
+                    {
+                        string srcFile = sourceDb.Filename;
+                        if (!string.IsNullOrWhiteSpace(srcFile))
+                        {
+                            string srcDir = System.IO.Path.GetDirectoryName(srcFile);
+                            if (!string.IsNullOrEmpty(srcDir) && System.IO.Directory.Exists(srcDir))
+                            {
+                                dlg.InitialDirectory = srcDir;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // 忽略未保存内存图的初始路径读取
+                    }
+
+                    if (dlg.ShowDialog() != true || string.IsNullOrWhiteSpace(dlg.FileName))
+                    {
+                        StatusSummaryText = "已取消导出 GIS Shapefile";
+                        return null;
+                    }
+
+                    targetPath = dlg.FileName;
+                    targetEncoding = explicitEncoding ?? PipeShapefileExporter.ResolveEncodingByFilterIndex(dlg.FilterIndex).EncodingOption;
+                }
+            }
+
+            string templatePath = ResolveActivePreviousTemplatePath(sourceDb);
+            var profile = CadConfig.Maintenance?.GetSpecialtyProfile();
+
+            try
+            {
+                bool runAsyncInUi = string.IsNullOrWhiteSpace(explicitOutputPath) && !ConfigManager.IsHeadlessOrSuppressedUi;
+                if (runAsyncInUi)
+                {
+                    PipeStandardDwgExporter.PipeStandardDwgExportPackage package;
+                    using (var captureProgress = ProgressContext.StartScope("正在采集 Shapefile 导出数据", allowCancel: true))
+                    {
+                        package = PipeStandardDwgExporter.CaptureExportPackage(
+                            sourceDb,
+                            _snapshot,
+                            targetPath,
+                            DwgVersion.AC1021,
+                            profile: profile,
+                            explicitTemplateDb: _explicitTemplateDb,
+                            explicitTemplateDwgPath: templatePath,
+                            progressContext: captureProgress,
+                            cancellationToken: captureProgress.Token);
+                    }
+
+                    bool started = PipeShapefileExporter.TryStartBackgroundExportWithStatusBar(
+                        package,
+                        targetPath,
+                        targetEncoding,
+                        System.Windows.Threading.Dispatcher.CurrentDispatcher,
+                        status => StatusSummaryText = status);
+
+                    return started
+                        ? new PipeShapefileExportResult
+                        {
+                            Succeeded = true,
+                            ExportedInBackground = true,
+                            OutputPath = targetPath,
+                            EncodingOption = targetEncoding,
+                            EncodingDisplayName = PipeShapefileExporter.FindEncodingOption(targetEncoding).DisplayName,
+                            TotalExportedCount = package.Items?.Count ?? 0,
+                            SummaryMessage = StatusSummaryText
+                        }
+                        : null;
+                }
+
+                var shpResult = PipeShapefileExporter.Export(
+                    sourceDb,
+                    _snapshot,
+                    targetPath,
+                    encodingOption: targetEncoding,
+                    profile: profile,
+                    explicitTemplateDb: _explicitTemplateDb,
+                    explicitTemplateDwgPath: templatePath);
+
+                StatusSummaryText = shpResult.SummaryMessage;
+                return shpResult;
+            }
+            catch (OperationCanceledException)
+            {
+                StatusSummaryText = "已取消导出 GIS Shapefile";
+                return new PipeShapefileExportResult
+                {
+                    Succeeded = false,
+                    WasCancelled = true,
+                    SummaryMessage = StatusSummaryText
+                };
+            }
+            catch (Exception ex)
+            {
+                NLog.LogManager.GetCurrentClassLogger().Error(ex, "导出 GIS Shapefile 失败");
+                StatusSummaryText = $"导出 GIS Shapefile 失败：{ex.Message}";
+                return null;
+            }
+        }
+
+        private static string BuildDefaultExportShapefileName(Database sourceDb)
+        {
+            try
+            {
+                string srcFile = sourceDb?.Filename;
+                if (!string.IsNullOrWhiteSpace(srcFile))
+                {
+                    string stem = System.IO.Path.GetFileNameWithoutExtension(srcFile);
+                    if (!string.IsNullOrWhiteSpace(stem))
+                        return $"{stem}_GIS成果.shp";
+                }
+            }
+            catch
+            {
+                // 忽略异常回退默认名
+            }
+            return "管线GIS成果.shp";
         }
 
         private string ResolveActivePreviousTemplatePath(Database sourceDb)
