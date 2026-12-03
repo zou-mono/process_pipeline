@@ -89,3 +89,6 @@ fabric.properties
 ~WRL*.tmp
 *.wbk
 .~lock.*
+
+# Local AutoCAD reference DLL copies (same-drive workaround for C# Dev Kit lscache cross-drive bug)
+/libs/AutoCAD2019/

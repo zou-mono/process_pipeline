@@ -77,18 +77,22 @@
     <PackageReference Include="System.Runtime.CompilerServices.Unsafe" Version="6.1.0" />
   </ItemGroup>
 
-  <!-- 5. AutoCAD 2019 本地 DLL 引用（Private=False 对应原配置，不复制到输出目录） -->
+  <!-- 5. AutoCAD 2019 本地 DLL 引用（优先使用同盘 libs\AutoCAD2019\ 避免 C# Dev Kit 跨盘符 .lscache 路径 Bug，缺失时自动回退 C 盘安装目录；Private=False 不复制到输出目录） -->
+  <PropertyGroup>
+    <AutoCadRefDir Condition="Exists('$(MSBuildThisFileDirectory)libs\AutoCAD2019\accoremgd.dll')">$(MSBuildThisFileDirectory)libs\AutoCAD2019\</AutoCadRefDir>
+    <AutoCadRefDir Condition="'$(AutoCadRefDir)' == ''">C:\Program Files\Autodesk\AutoCAD 2019\</AutoCadRefDir>
+  </PropertyGroup>
   <ItemGroup>
     <Reference Include="accoremgd">
-      <HintPath>C:\Program Files\Autodesk\AutoCAD 2019\accoremgd.dll</HintPath>
+      <HintPath>$(AutoCadRefDir)accoremgd.dll</HintPath>
       <Private>False</Private>
     </Reference>
     <Reference Include="acdbmgd">
-      <HintPath>C:\Program Files\Autodesk\AutoCAD 2019\acdbmgd.dll</HintPath>
+      <HintPath>$(AutoCadRefDir)acdbmgd.dll</HintPath>
       <Private>False</Private>
     </Reference>
     <Reference Include="acmgd">
-      <HintPath>C:\Program Files\Autodesk\AutoCAD 2019\acmgd.dll</HintPath>
+      <HintPath>$(AutoCadRefDir)acmgd.dll</HintPath>
       <Private>False</Private>
     </Reference>
     <!-- 原项目显式引用的系统程序集 -->

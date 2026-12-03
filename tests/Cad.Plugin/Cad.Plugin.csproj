@@ -68,17 +68,22 @@
     <ProjectReference Include="..\..\process_pipeline.csproj" />
   </ItemGroup>
 
+  <PropertyGroup>
+    <AutoCadRefDir Condition="Exists('$(MSBuildThisFileDirectory)..\..\libs\AutoCAD2019\accoremgd.dll')">$(MSBuildThisFileDirectory)..\..\libs\AutoCAD2019\</AutoCadRefDir>
+    <AutoCadRefDir Condition="'$(AutoCadRefDir)' == ''">C:\Program Files\Autodesk\AutoCAD 2019\</AutoCadRefDir>
+  </PropertyGroup>
+
   <ItemGroup>
     <Reference Include="accoremgd">
-      <HintPath>C:\Program Files\Autodesk\AutoCAD 2019\accoremgd.dll</HintPath>
+      <HintPath>$(AutoCadRefDir)accoremgd.dll</HintPath>
       <Private>False</Private>
     </Reference>
     <Reference Include="acdbmgd">
-      <HintPath>C:\Program Files\Autodesk\AutoCAD 2019\acdbmgd.dll</HintPath>
+      <HintPath>$(AutoCadRefDir)acdbmgd.dll</HintPath>
       <Private>False</Private>
     </Reference>
     <Reference Include="acmgd">
-      <HintPath>C:\Program Files\Autodesk\AutoCAD 2019\acmgd.dll</HintPath>
+      <HintPath>$(AutoCadRefDir)acmgd.dll</HintPath>
       <Private>False</Private>
     </Reference>
     <Reference Include="System.Configuration" />
