@@ -602,6 +602,29 @@
                   </MenuItem.Icon>
                 </MenuItem>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}"/>
+                <MenuItem x:Name="mnuShowAllPipes"
+                          Header="显示所有管线"
+                          Command="{Binding ShowAllPipesCommand}">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.CheckMarkSmall}"
+                                    Width="12" Height="12"
+                                    HorizontalAlignment="Center" VerticalAlignment="Center"
+                                    Focusable="False"
+                                    Visibility="{Binding ShowAllPipesCheckVisibility}"/>
+                  </MenuItem.Icon>
+                </MenuItem>
+                <MenuItem x:Name="mnuShowSelectedOnly"
+                          Header="仅显示选中管线"
+                          Command="{Binding ShowSelectedOnlyCommand}">
+                  <MenuItem.Icon>
+                    <ContentControl Template="{StaticResource IconTemplate.CheckMarkSmall}"
+                                    Width="12" Height="12"
+                                    HorizontalAlignment="Center" VerticalAlignment="Center"
+                                    Focusable="False"
+                                    Visibility="{Binding ShowSelectedOnlyCheckVisibility}"/>
+                  </MenuItem.Icon>
+                </MenuItem>
+                <Separator Style="{StaticResource CadContextMenuSeparatorStyle}"/>
                 <MenuItem Header="恢复全图全部 ws 块为标准随层色 (ByLayer)"
                           Command="{Binding ResetAllBlockColorsCommand}"
                           Visibility="{Binding ResetAllColorsMenuVisibility}"/>

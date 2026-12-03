@@ -1863,9 +1863,17 @@ namespace Cad.Plugin
                     var cmbLayer = ctrl.FindName("cmbLayerFilter") as System.Windows.Controls.ComboBox;
                     var btnAll = ctrl.FindName("btnShowAllPipes") as System.Windows.Controls.Primitives.ToggleButton;
                     var btnSel = ctrl.FindName("btnShowSelectedOnly") as System.Windows.Controls.Primitives.ToggleButton;
+                    var tvPipes = ctrl.FindName("tvPipes") as System.Windows.Controls.TreeView;
 
                     AssertTrue(cmbLayer != null, "工具栏应存在 cmbLayerFilter 图层筛选下拉框");
-                    AssertTrue(btnAll != null && btnSel != null, "工具栏应存在显示所有管线与仅显示选中管线两个切换按钮");
+                    AssertTrue(btnAll != null && btnSel != null,
+                        "顶部工具栏应保留【显示所有管线】与【仅显示选中管线】两个切换按钮");
+                    AssertTrue(tvPipes?.ContextMenu != null, "左侧 TreeView 应具备右键菜单");
+
+                    var treeMenuItems = tvPipes.ContextMenu.Items.OfType<System.Windows.Controls.MenuItem>().ToList();
+                    var mnuAll = treeMenuItems.FirstOrDefault(m => string.Equals(m.Header as string, "显示所有管线", StringComparison.Ordinal));
+                    var mnuSel = treeMenuItems.FirstOrDefault(m => string.Equals(m.Header as string, "仅显示选中管线", StringComparison.Ordinal));
+                    AssertTrue(mnuAll != null && mnuSel != null, "左侧 TreeView 右键菜单应同步包含【显示所有管线】与【仅显示选中管线】菜单项");
 
                     var items = cmbLayer.Items.Cast<object>().Select(x => x as string).ToList();
                     AssertTrue(items.Count >= 3 && items.All(s => !string.IsNullOrWhiteSpace(s)),
@@ -1890,20 +1898,33 @@ namespace Cad.Plugin
                                string.Equals(cmbLayer.SelectedItem as string, PipeAttributeWindowViewModel.AllLayersOption, StringComparison.Ordinal),
                         $"原选中图层不存在后应回落至'全部图层'，实际 SelectedIndex={cmbLayer.SelectedIndex}, SelectedItem='{cmbLayer.SelectedItem}'");
 
-                    // 验证双模式切换按钮默认态与互斥单选页签行为
-                    AssertTrue(btnAll.IsChecked == true && btnSel.IsChecked == false,
-                        "默认应激活【显示所有管线】按钮，【仅显示选中管线】未激活");
+                    // 验证顶部按钮与左侧树右键菜单默认勾选态同步一致
+                    AssertTrue(btnAll.IsChecked == true && btnSel.IsChecked == false &&
+                               ctrl.ViewModel.ShowAllPipesCheckVisibility == System.Windows.Visibility.Visible &&
+                               ctrl.ViewModel.ShowSelectedOnlyCheckVisibility == System.Windows.Visibility.Hidden,
+                        "默认应同步激活工具栏与右键菜单的【显示所有管线】项，【仅显示选中管线】未激活");
                     ctrl.ViewModel.IsShowAllPipes = false;
                     AssertTrue(ctrl.ViewModel.IsShowAllPipes && !ctrl.ViewModel.IsShowSelectedOnly,
-                        "重复点击已激活的【显示所有管线】应保持激活状态");
+                        "重复触发已激活的【显示所有管线】应保持激活状态");
 
-                    // 零选中切换至【仅显示选中管线】-> 列表为 0 并给出清晰提示
-                    ctrl.ViewModel.IsShowSelectedOnly = true;
-                    AssertTrue(!ctrl.ViewModel.IsShowAllPipes && ctrl.ViewModel.IsShowSelectedOnly,
-                        "切换至【仅显示选中管线】后按钮状态应互斥切换");
+                    // 零选中通过右键菜单命令切换至【仅显示选中管线】-> 工具栏按钮与右键勾选同步互斥切换，列表为 0 并给出清晰提示
+                    ctrl.ViewModel.ShowSelectedOnlyCommand.Execute(null);
+                    AssertTrue(btnAll.IsChecked == false && btnSel.IsChecked == true &&
+                               !ctrl.ViewModel.IsShowAllPipes && ctrl.ViewModel.IsShowSelectedOnly &&
+                               ctrl.ViewModel.ShowAllPipesCheckVisibility == System.Windows.Visibility.Hidden &&
+                               ctrl.ViewModel.ShowSelectedOnlyCheckVisibility == System.Windows.Visibility.Visible,
+                        "通过右键菜单切换至【仅显示选中管线】后工具栏按钮与右键勾选应同步互斥切换");
                     AssertTrue(ctrl.ViewModel.TreeNodes.Sum(g => g.TotalRecordCount) == 0 &&
                                ctrl.ViewModel.EmptyDetailHintText.Contains("当前未选中任何管线"),
-                        "无选中管线时切换至【仅显示选中管线】应显示 0 条及引导提示");
+                        $"无选中管线时切换至【仅显示选中管线】应显示 0 条及引导提示，实际='{ctrl.ViewModel.EmptyDetailHintText}'");
+
+                    // 通过右键菜单命令切回【显示所有管线】-> 工具栏与右键同步还原
+                    ctrl.ViewModel.ShowAllPipesCommand.Execute(null);
+                    AssertTrue(btnAll.IsChecked == true && btnSel.IsChecked == false &&
+                               ctrl.ViewModel.IsShowAllPipes &&
+                               ctrl.ViewModel.ShowAllPipesCheckVisibility == System.Windows.Visibility.Visible &&
+                               ctrl.ViewModel.TreeNodes.Sum(g => g.TotalRecordCount) == 3,
+                        "通过右键菜单切回【显示所有管线】后工具栏与列表应同步恢复全部 3 条管线");
                 }
                 catch (System.Exception ex)
                 {

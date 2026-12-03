@@ -247,7 +247,7 @@ namespace process_pipeline.Forms
         private void TreeView_ContextMenuOpening(object sender, ContextMenuEventArgs e)
         {
             var item = FindVisualAncestor<TreeViewItem>(e.OriginalSource as DependencyObject);
-            if (item?.DataContext is PipeAttrTreeNodeVm node && (node.IsPlaceholder || node.IsLoadMoreSentinel))
+            if (item?.DataContext is PipeAttrTreeNodeVm node && node.IsLoadMoreSentinel)
             {
                 e.Handled = true;
             }
@@ -991,6 +991,8 @@ namespace process_pipeline.Forms
         public ICommand CommitSearchHistoryCommand { get; }
         public ICommand LocateSelectedPipeCommand { get; }
         public ICommand ToggleAutoZoomCommand { get; }
+        public ICommand ShowAllPipesCommand { get; }
+        public ICommand ShowSelectedOnlyCommand { get; }
         public ICommand CadSelectionChangedCommand { get; }
         public ICommand UpsertSelectedBlocksCommand { get; }
         public ICommand ResetSelectedPipeToAutoCommand { get; }
@@ -1010,6 +1012,8 @@ namespace process_pipeline.Forms
             CommitSearchHistoryCommand = new RelayCommand(p => RecordSearchHistory(p as string ?? _searchKeyword));
             LocateSelectedPipeCommand = new RelayCommand(_ => LocateSelectedPipe(forceZoom: true), _ => HasSinglePipeSelection);
             ToggleAutoZoomCommand = new RelayCommand(_ => AutoZoomOnSelect = !AutoZoomOnSelect);
+            ShowAllPipesCommand = new RelayCommand(_ => SetShowSelectedOnlyMode(false));
+            ShowSelectedOnlyCommand = new RelayCommand(_ => SetShowSelectedOnlyMode(true));
             CadSelectionChangedCommand = new RelayCommand(_ => OnCadImpliedSelectionChanged());
             UpsertSelectedBlocksCommand = new RelayCommand(_ => ExecuteUpsertSelectedBlocks(), _ => GetTargetRecordsForUpsert().Count > 0);
             ResetSelectedPipeToAutoCommand = new RelayCommand(_ => ResetSelectedPipesToAuto(), _ => HasAnyManualEditsInSelection());
@@ -1161,20 +1165,26 @@ namespace process_pipeline.Forms
             }
         }
 
+        public Visibility ShowAllPipesCheckVisibility =>
+            !_isShowSelectedOnly ? Visibility.Visible : Visibility.Hidden;
+
+        public Visibility ShowSelectedOnlyCheckVisibility =>
+            _isShowSelectedOnly ? Visibility.Visible : Visibility.Hidden;
+
         /// <summary>
         /// 当前“仅显示选中管线”模式下持久保留的选中管线句柄集合。
         /// </summary>
         public IReadOnlyCollection<string> SelectedFilterHandles => _selectedFilterHandles;
 
         /// <summary>
-        /// 切换顶部工具栏“显示所有管线 / 仅显示选中管线”过滤模式。
+        /// 切换左侧管线树右键菜单中的“显示所有管线 / 仅显示选中管线”过滤模式。
         /// 切换至“仅显示选中管线”时优先同步当前 CAD 图纸选择集（或面板已选中节点）并自动展开非空分组罗列。
         /// </summary>
         public void SetShowSelectedOnlyMode(bool showSelectedOnly)
         {
             if (showSelectedOnly)
             {
-                // 1. 优先探测 CAD 图面当前选中的管线或绑定属性块，便于“先图面选管、再点按钮快速罗列”
+                // 1. 优先探测 CAD 图面当前选中的管线或绑定属性块，便于“先图面选管、再点菜单快速罗列”
                 var cadHandles = TryReadActiveCadSelectedPipeHandles();
                 if (cadHandles.Count > 0)
                 {
@@ -1212,6 +1222,8 @@ namespace process_pipeline.Forms
                 _isShowSelectedOnly = true;
                 OnPropertyChanged(nameof(IsShowSelectedOnly));
                 OnPropertyChanged(nameof(IsShowAllPipes));
+                OnPropertyChanged(nameof(ShowAllPipesCheckVisibility));
+                OnPropertyChanged(nameof(ShowSelectedOnlyCheckVisibility));
                 RebuildFilteredTree(preserveSelectedHandle: true);
             }
             else
@@ -1219,6 +1231,8 @@ namespace process_pipeline.Forms
                 _isShowSelectedOnly = false;
                 OnPropertyChanged(nameof(IsShowSelectedOnly));
                 OnPropertyChanged(nameof(IsShowAllPipes));
+                OnPropertyChanged(nameof(ShowAllPipesCheckVisibility));
+                OnPropertyChanged(nameof(ShowSelectedOnlyCheckVisibility));
                 RebuildFilteredTree(preserveSelectedHandle: true);
             }
         }
@@ -3158,7 +3172,7 @@ namespace process_pipeline.Forms
                 else if (shown == 0)
                 {
                     EmptyDetailHintText = _isShowSelectedOnly
-                        ? "当前未选中任何管线\n请在图纸中点选或框选管线，或点击上方【显示所有管线】切回全量列表"
+                        ? "当前未选中任何管线\n请在图纸中点选或框选管线，或点击上方/左侧右键【显示所有管线】切回全量列表"
                         : "当前筛选条件下无匹配管线";
                 }
                 else
