@@ -1,5 +1,6 @@
 using Autodesk.AutoCAD.Runtime;
 using process_pipeline.Core;
+using process_pipeline.Core.AttributeEditor;
 using process_pipeline.Core.Config;
 using process_pipeline.Forms;
 
@@ -32,6 +33,15 @@ namespace process_pipeline.Commands
 
             PipeAttributePaletteManager.Instance.ShowForActiveDocument();
             Ed?.WriteMessage("\n[PIPEATTR] 已完成基础自动匹配并打开核查窗口与管线属性编辑面板。\n");
+        }
+
+        /// <summary>
+        /// 供后台隔离进程（accoreconsole.exe）内部调用的标准成果 DWG 导出工作命令。
+        /// </summary>
+        [CommandMethod(PipeStandardDwgBackgroundExporter.WorkerCommandName, CommandFlags.Modal | CommandFlags.NoUndoMarker)]
+        public void ExecuteBackgroundStandardDwgExportWorker()
+        {
+            PipeStandardDwgBackgroundExporter.ExecuteWorkerCommand(msg => Ed?.WriteMessage(msg));
         }
     }
 }

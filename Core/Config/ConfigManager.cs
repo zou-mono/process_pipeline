@@ -484,6 +484,8 @@ namespace process_pipeline.Core.Config
 
             if (config.General.GripLimit <= 0)
                 config.General.GripLimit = 500;
+
+            config.General.BackgroundExportPipeThreshold = config.General.GetEffectiveBackgroundExportPipeThreshold();
         }
 
         /// <summary>
@@ -587,7 +589,7 @@ namespace process_pipeline.Core.Config
             sb.AppendLine("{");
 
             // 1. General
-            sb.AppendLine("  // 通用系统参数配置");
+            sb.AppendLine("  // 通用系统参数配置（BackgroundExportPipeThreshold：标准成果 DWG 导出超过该管线数量时自动切换至后台独立进程异步导出，默认 2000，设为 1 可始终后台导出）");
             sb.AppendLine("  \"General\": " + IndentJson(cfg.General, 2) + ",");
             sb.AppendLine();
 

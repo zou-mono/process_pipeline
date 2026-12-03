@@ -83,6 +83,8 @@ namespace Cad.Plugin
             RunCase("12.10-03 主核查窗口复用统一搜索引擎与 SearchHistoryBox（WPF STA + 表达式/容错/历史）校验", TestMainCheckWindowUnifiedSearchReuse);
             RunCase("12.10-04 CHKFLOW 一管多箭头方向冲突(含25C)右键二选一裁定、防死循环重检、存盘重开与Undo/Redo校验", TestResolveMultiArrowFlowConflictNoLoopAndUndoRedo);
             RunCase("12.10-05 数值/坐标精确前缀匹配、编号严格全匹配与主核查窗口单元格搜索高亮校验", TestNumericPrefixExactIdAndMainCheckCellHighlight);
+            RunCase("12.11-01 标准成果 DWG 导出（2004～2019全版本、严格5业务图层、待更新/待核查仅导出强绑且零侵入源图）校验", TestExportStandardDwgAllVersionsAndZeroSourceMutation);
+            RunCase("12.11-02 后台异步导出阈值配置（默认2000）与独立 accoreconsole.exe 进程端到端导出及进度回传校验", TestBackgroundStandardDwgExportThresholdAndWorkerProcess);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -2760,6 +2762,494 @@ namespace Cad.Plugin
             staThread.Start();
             staThread.Join();
             if (wpfEx != null) throw wpfEx;
+        }
+
+        private static void TestExportStandardDwgAllVersionsAndZeroSourceMutation()
+        {
+            // 1. 验证 WPF STA 控件实例化与空台账前置拦截（不弹出保存框）
+            System.Exception wpfEx = null;
+            var staThread = new Thread(() =>
+            {
+                try
+                {
+                    var ctrl = new ucPipeAttributeWindow();
+                    ctrl.UpdateLayout();
+                    bool dialogInvoked = false;
+                    ctrl.ViewModel.CustomExportDwgDialogLauncher = (defName, defIdx) =>
+                    {
+                        dialogInvoked = true;
+                        return null;
+                    };
+                    ctrl.ViewModel.ExportStandardDwgCommand.Execute(null);
+                    AssertTrue(!dialogInvoked, "空属性台账点击导出按钮时应前置拦截，绝不弹出保存对话框");
+                    AssertTrue(ctrl.ViewModel.StatusSummaryText.Contains("无活动图纸") || ctrl.ViewModel.StatusSummaryText.Contains("暂无可导出"),
+                        $"空台账点击导出应给出明确提示，实际='{ctrl.ViewModel.StatusSummaryText}'");
+                }
+                catch (System.Exception ex)
+                {
+                    wpfEx = ex;
+                }
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.Start();
+            staThread.Join();
+            if (wpfEx != null) throw wpfEx;
+
+            // 2. 验证 2004～2019 版本列表与过滤器完整性
+            AssertTrue(PipeStandardDwgExporter.SupportedVersions.Count == 5,
+                $"应覆盖 2004~2019 全部 5 个 DWG 格式代次，实际={PipeStandardDwgExporter.SupportedVersions.Count}");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+            string newDwgPath = ResolveDataFilePath("新版数据.dwg");
+            int detectedFilterIdx = PipeStandardDwgExporter.ResolveDefaultFilterIndex(prevDwgPath);
+            AssertTrue(PipeStandardDwgExporter.ResolveOptionByFilterIndex(detectedFilterIdx).Version == DwgVersion.AC1021,
+                $"上版数据.dwg 为 AC1021 格式，默认 FilterIndex 应命中 AutoCAD 2007~2009，实际={PipeStandardDwgExporter.ResolveOptionByFilterIndex(detectedFilterIdx).Version}");
+
+            var tempFiles = new List<string>();
+            try
+            {
+                using (var workDb = new Database(false, true))
+                {
+                    workDb.ReadDwgFile(newDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                    workDb.CloseInput(true);
+
+                    var session = DocumentSessionManager.GetOrCreateSession(workDb);
+                    session.ClearAll();
+
+                    var vm = new PipeAttributeWindowViewModel();
+                    vm.LoadFromDatabase(workDb, explicitTemplateDwgPath: prevDwgPath);
+
+                    var pendingUpdateGroup = vm.TreeNodes.First(n => n.GroupState == PipeAttributeGroupState.PendingUpdate);
+                    var pendingCheckGroup = vm.TreeNodes.First(n => n.GroupState == PipeAttributeGroupState.PendingCheck);
+                    AssertTrue(pendingUpdateGroup.TotalRecordCount >= 3 && pendingCheckGroup.TotalRecordCount >= 1,
+                        $"新版数据.dwg 应同时包含待更新与待核查管线，实际 待更新={pendingUpdateGroup.TotalRecordCount}, 待核查={pendingCheckGroup.TotalRecordCount}");
+
+                    // 将前 2 条待更新管线真实建块使其进入“已更新”，其余保持“待更新”与“待核查”未建块
+                    var recordsToBind = pendingUpdateGroup.BackingRecords.Take(2).ToList();
+                    foreach (var rec in recordsToBind)
+                    {
+                        PipeAttributeBlockService.UpsertPipeBlock(workDb, rec, explicitTemplateDwgPath: prevDwgPath);
+                    }
+                    vm.LoadFromDatabase(workDb, explicitTemplateDwgPath: prevDwgPath);
+
+                    var updatedGroup = vm.TreeNodes.First(n => n.GroupState == PipeAttributeGroupState.Updated);
+                    pendingUpdateGroup = vm.TreeNodes.First(n => n.GroupState == PipeAttributeGroupState.PendingUpdate);
+                    pendingCheckGroup = vm.TreeNodes.First(n => n.GroupState == PipeAttributeGroupState.PendingCheck);
+                    int initUpdated = updatedGroup.TotalRecordCount;
+                    int initPendingUpdate = pendingUpdateGroup.TotalRecordCount;
+                    int initPendingCheck = pendingCheckGroup.TotalRecordCount;
+                    int totalPipes = initUpdated + initPendingUpdate + initPendingCheck;
+                    AssertTrue(initUpdated >= 2 && initPendingUpdate >= 1 && initPendingCheck >= 1,
+                        $"导出前应同时存在三态管线，实际 已更新={initUpdated}, 待更新={initPendingUpdate}, 待核查={initPendingCheck}");
+
+                    // 对一条未建块的待更新管线仅在面板内存中手改 BZH 字段（不写回源图），验证导出文件能带上最新值而源图仍无块
+                    var unboundTargetRec = pendingUpdateGroup.BackingRecords.First(r => !r.HasBoundBlock);
+                    string editedPipeHandle = unboundTargetRec.PipeHandle;
+                    string editedMarker = "EXPORT_ONLY_MARKER_1211";
+                    AssertTrue(vm.SelectPipeByHandle(editedPipeHandle), $"应能选中未建块管线 {editedPipeHandle}");
+                    vm.ApplyFieldEdit("BZH", editedMarker);
+
+                    // 记录导出前源工作图完整状态快照
+                    var srcSnapBefore = CaptureDatabaseSnapshot(workDb);
+
+                    var expectedFiveLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        "0",
+                        "0污水-待补测现状管",
+                        "0污水-规划新建",
+                        "0污水-规划改建",
+                        "0污水-已核实需新增",
+                        "0污水-属性"
+                    };
+
+                    // 3. 依次按 2004～2019 全部 5 个格式代次导出并逐一验证
+                    foreach (var verOpt in PipeStandardDwgExporter.SupportedVersions)
+                    {
+                        string outPath = Path.Combine(Path.GetTempPath(), $"std_export_{verOpt.Version}_{Guid.NewGuid():N}.dwg");
+                        tempFiles.Add(outPath);
+
+                        var expResult = vm.ExportStandardDwg(explicitOutputPath: outPath, explicitVersion: verOpt.Version);
+                        AssertTrue(expResult != null && expResult.Succeeded && File.Exists(outPath),
+                            $"导出 {verOpt.DisplayName} ({verOpt.Version}) 失败");
+                        AssertTrue(expResult.TotalExportedCount == totalPipes &&
+                                   expResult.UpdatedCount == initUpdated &&
+                                   expResult.ForceBoundPendingUpdateCount == initPendingUpdate &&
+                                   expResult.ForceBoundPendingCheckCount == initPendingCheck &&
+                                   expResult.CreatedGroupCount == totalPipes &&
+                                   expResult.MissingPlaceholderBlockCount >= initPendingCheck &&
+                                   expResult.MissingPlaceholderFieldCount >= initPendingCheck &&
+                                   expResult.SummaryMessage.Contains(PipeStandardDwgExporter.MissingRequiredPlaceholder),
+                            $"导出计数不匹配：total={expResult.TotalExportedCount}/{totalPipes}, upd={expResult.UpdatedCount}/{initUpdated}, pu={expResult.ForceBoundPendingUpdateCount}/{initPendingUpdate}, pc={expResult.ForceBoundPendingCheckCount}/{initPendingCheck}, grp={expResult.CreatedGroupCount}, missingBlocks={expResult.MissingPlaceholderBlockCount}, missingFields={expResult.MissingPlaceholderFieldCount}");
+
+                        // 校验 DWG 文件头 6 字节精确匹配目标版本（AC1018 / AC1021 / AC1024 / AC1027 / AC1032）
+                        byte[] headerBytes = new byte[6];
+                        using (var fs = new FileStream(outPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                        {
+                            AssertTrue(fs.Read(headerBytes, 0, 6) == 6, $"导出文件 {outPath} 长度不足 6 字节");
+                        }
+                        string actualHeader = System.Text.Encoding.ASCII.GetString(headerBytes);
+                        AssertTrue(string.Equals(actualHeader, verOpt.ExpectedHeaderTag, StringComparison.Ordinal),
+                            $"版本 {verOpt.DisplayName} 预期文件头 {verOpt.ExpectedHeaderTag}，实际为 {actualHeader}");
+
+                        // 对 2004(AC1800)、2007(AC1021)、2018/2019(AC1032) 重新打开执行深度结构核验
+                        if (verOpt.Version == DwgVersion.AC1800 ||
+                            verOpt.Version == DwgVersion.AC1021 ||
+                            verOpt.Version == DwgVersion.AC1032)
+                        {
+                            using (var verifyDb = new Database(false, true))
+                            {
+                                verifyDb.ReadDwgFile(outPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                                verifyDb.CloseInput(true);
+
+                                using (var tr = verifyDb.TransactionManager.StartOpenCloseTransaction())
+                                {
+                                    // 校验图层表：严格仅含 0 层 + 5 个标准业务图层（无任何 3-污水管-* 或标注残留层）
+                                    var lt = (LayerTable)tr.GetObject(verifyDb.LayerTableId, OpenMode.ForRead);
+                                    var actualLayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                    foreach (ObjectId lid in lt)
+                                    {
+                                        if (lid.IsNull || lid.IsErased) continue;
+                                        if (tr.GetObject(lid, OpenMode.ForRead, false) is LayerTableRecord ltr)
+                                        {
+                                            actualLayers.Add(ltr.Name.Trim());
+                                        }
+                                    }
+                                    AssertTrue(actualLayers.SetEquals(expectedFiveLayers),
+                                        $"[{verOpt.Version}] 导出 DWG 图层集合不合规，实际=[{string.Join(", ", actualLayers)}]");
+
+                                    // 校验模型空间图元：仅含标准管线与 ws 属性块，且 1:1 数量守恒、全 ByLayer、无作业 XData、含手改标记
+                                    var bt = (BlockTable)tr.GetObject(verifyDb.BlockTableId, OpenMode.ForRead);
+                                    var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+                                    int pipeCnt = 0;
+                                    int blockCnt = 0;
+                                    int missingPlaceholderBlockCnt = 0;
+                                    int missingPlaceholderFieldCnt = 0;
+                                    bool foundManualEditMarker = false;
+                                    foreach (ObjectId entId in ms)
+                                    {
+                                        if (entId.IsNull || entId.IsErased) continue;
+                                        var ent = tr.GetObject(entId, OpenMode.ForRead, false) as Entity;
+                                        AssertTrue(ent != null, "导出模型空间存在无效图元");
+                                        AssertTrue(ent.Color.IsByLayer, $"[{verOpt.Version}] 导出图元 {ent.Handle} 颜色应为 ByLayer");
+
+                                        if (ent is BlockReference br)
+                                        {
+                                            blockCnt++;
+                                            AssertTrue(string.Equals(br.Layer, "0污水-属性", StringComparison.OrdinalIgnoreCase),
+                                                $"导出属性块应在 0污水-属性 层，实际={br.Layer}");
+                                            AssertTrue(PipeAttributeStateXDataCodec.ReadFieldStates(br).Count == 0,
+                                                "导出属性块不应残留 PIPE_ATTR_STATE 作业高亮状态扩展数据");
+                                            AssertTrue(!string.IsNullOrWhiteSpace(process_pipeline.Geometry.PipeSpatialMatcher.ReadLinkedHandleFromXData(br)),
+                                                "导出属性块应具备指向新管线句柄的 PIPE_CHECK_LINK 关联");
+
+                                            int attCount = 0;
+                                            bool blockHasMissingPlaceholder = false;
+                                            foreach (ObjectId attId in br.AttributeCollection)
+                                            {
+                                                if (tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference att)
+                                                {
+                                                    attCount++;
+                                                    AssertTrue(!string.IsNullOrWhiteSpace(att.TextString),
+                                                        $"[{verOpt.Version}] 导出属性文字 {att.Tag} 不应留空（缺值须标 ???）");
+                                                    if (string.Equals(att.TextString, PipeStandardDwgExporter.MissingRequiredPlaceholder, StringComparison.Ordinal))
+                                                    {
+                                                        AssertTrue(att.Color.ColorIndex == 1,
+                                                            $"[{verOpt.Version}] 缺值占位符属性 {att.Tag} 应标红 ACI 1，实际 ColorIndex={att.Color.ColorIndex}");
+                                                        missingPlaceholderFieldCnt++;
+                                                        blockHasMissingPlaceholder = true;
+                                                    }
+                                                    else
+                                                    {
+                                                        AssertTrue(att.Color.IsByLayer, $"导出正常属性文字 {att.Tag} 颜色应为 ByLayer");
+                                                    }
+                                                    if (string.Equals(att.Tag, "BZH", StringComparison.OrdinalIgnoreCase) &&
+                                                        string.Equals(att.TextString, editedMarker, StringComparison.Ordinal))
+                                                    {
+                                                        foundManualEditMarker = true;
+                                                    }
+                                                }
+                                            }
+                                            if (blockHasMissingPlaceholder)
+                                                missingPlaceholderBlockCnt++;
+                                            AssertTrue(attCount == 19, $"导出 ws 块应含完整 19 项属性，实际={attCount}");
+                                        }
+                                        else
+                                        {
+                                            pipeCnt++;
+                                            AssertTrue(expectedFiveLayers.Contains(ent.Layer) &&
+                                                       !string.Equals(ent.Layer, "0污水-属性", StringComparison.OrdinalIgnoreCase) &&
+                                                       !string.Equals(ent.Layer, "0", StringComparison.OrdinalIgnoreCase),
+                                                $"导出管线应在 4 个标准业务管线层之一，实际={ent.Layer}");
+                                            AssertTrue(!string.IsNullOrWhiteSpace(process_pipeline.Geometry.PipeSpatialMatcher.ReadLinkedHandleFromXData(ent)),
+                                                "导出管线应具备指向新属性块句柄的 PIPE_CHECK_LINK 关联");
+                                            if (ent is Polyline expPl)
+                                            {
+                                                AssertTrue(Math.Abs(expPl.ConstantWidth - 3.0) <= 1e-4,
+                                                    $"[{verOpt.Version}] 导出管线宽度应统一对齐上版数据 3.0，实际={expPl.ConstantWidth}");
+                                                AssertTrue(Math.Abs(expPl.LinetypeScale - 1.0) <= 1e-4,
+                                                    $"[{verOpt.Version}] 导出管线线型比例应为 1.0，实际={expPl.LinetypeScale}");
+                                            }
+                                        }
+                                    }
+
+                                    AssertTrue(pipeCnt == totalPipes && blockCnt == totalPipes,
+                                        $"[{verOpt.Version}] 导出管线与 ws 块应严格 1:1 守恒（预期 {totalPipes}），实际 pipe={pipeCnt}, ws={blockCnt}");
+                                    AssertTrue(missingPlaceholderBlockCnt == expResult.MissingPlaceholderBlockCount &&
+                                               missingPlaceholderFieldCnt == expResult.MissingPlaceholderFieldCount &&
+                                               missingPlaceholderBlockCnt >= initPendingCheck &&
+                                               missingPlaceholderFieldCnt >= initPendingCheck,
+                                        $"[{verOpt.Version}] 缺值红字 ??? 标记计数应与导出结果严格一致，实际块={missingPlaceholderBlockCnt}/{expResult.MissingPlaceholderBlockCount}, 字段={missingPlaceholderFieldCnt}/{expResult.MissingPlaceholderFieldCount}");
+                                    AssertTrue(foundManualEditMarker,
+                                        $"[{verOpt.Version}] 导出 DWG 应完整包含待更新管线在面板中手改但未写回源图的 BZH 值");
+
+                                    // 校验属性图层 0污水-属性 为标准白色 (ACI 7)，确保随层 ws 块文字呈白色
+                                    var attrLayerRec = (LayerTableRecord)tr.GetObject(lt["0污水-属性"], OpenMode.ForRead);
+                                    AssertTrue(attrLayerRec.Color.ColorIndex == 7,
+                                        $"[{verOpt.Version}] 0污水-属性 图层颜色应为白色 ACI 7，实际={attrLayerRec.Color.ColorIndex}");
+
+                                    // 校验 1:1 CAD Group 编组完整性
+                                    var grpDict = (DBDictionary)tr.GetObject(verifyDb.GroupDictionaryId, OpenMode.ForRead);
+                                    AssertTrue(grpDict.Count == totalPipes,
+                                        $"[{verOpt.Version}] 导出 DWG 应为每条管线建立 1:1 CAD 编组（预期 {totalPipes}），实际={grpDict.Count}");
+
+                                    // 校验全部文字样式均对齐 TrueType 中文字体（零 txt.shx 残留）
+                                    var tst = (TextStyleTable)tr.GetObject(verifyDb.TextStyleTableId, OpenMode.ForRead);
+                                    foreach (ObjectId sid in tst)
+                                    {
+                                        if (sid.IsNull || sid.IsErased) continue;
+                                        var tsRec = (TextStyleTableRecord)tr.GetObject(sid, OpenMode.ForRead);
+                                        AssertTrue(!string.Equals(tsRec.FileName, "txt", StringComparison.OrdinalIgnoreCase) &&
+                                                   !string.Equals(tsRec.FileName, "txt.shx", StringComparison.OrdinalIgnoreCase) &&
+                                                   (!string.IsNullOrWhiteSpace(tsRec.Font.TypeFace) ||
+                                                    tsRec.FileName.EndsWith(".ttf", StringComparison.OrdinalIgnoreCase)),
+                                            $"[{verOpt.Version}] 导出 DWG 文字样式 [{tsRec.Name}] 不应残留 txt.shx，实际 FileName='{tsRec.FileName}', TypeFace='{tsRec.Font.TypeFace}'");
+                                    }
+
+                                    // 校验 RegAppTable 无临时作业/源图垃圾 AppId 泄漏
+                                    var rat = (RegAppTable)tr.GetObject(verifyDb.RegAppTableId, OpenMode.ForRead);
+                                    AssertTrue(rat.Has(process_pipeline.Geometry.PipeSpatialMatcher.XDataRegAppName) &&
+                                               !rat.Has(PipeAttributeStateXDataCodec.RegAppName) &&
+                                               !rat.Has("PIPE_MAINT_ROLE") &&
+                                               !rat.Has("PIPE_FLOW_ARROW") &&
+                                               !rat.Has("路名"),
+                                        $"[{verOpt.Version}] 导出 DWG 不应残留临时作业或源图无关 RegApp");
+                                }
+                            }
+                        }
+                    }
+
+                    // 4. 严格校验源工作图零侵入（实体总数、ws块总数、Group 数、原图层及未建块状态 100% 不变）
+                    var srcSnapAfter = CaptureDatabaseSnapshot(workDb);
+                    AssertTrue(srcSnapBefore.ModelSpaceEntityCount == srcSnapAfter.ModelSpaceEntityCount &&
+                               srcSnapBefore.WsBlockCount == srcSnapAfter.WsBlockCount &&
+                               srcSnapBefore.GroupCount == srcSnapAfter.GroupCount &&
+                               srcSnapBefore.LayerCount == srcSnapAfter.LayerCount,
+                        $"导出操作严禁改动源工作图！前=({srcSnapBefore.ModelSpaceEntityCount},{srcSnapBefore.WsBlockCount},{srcSnapBefore.GroupCount},{srcSnapBefore.LayerCount}), 后=({srcSnapAfter.ModelSpaceEntityCount},{srcSnapAfter.WsBlockCount},{srcSnapAfter.GroupCount},{srcSnapAfter.LayerCount})");
+
+                    // 确认此前未建块的那条待更新管线在源工作图中仍然未绑定 ws 块
+                    var refreshedSnap = PipeAttributeBasicLoader.LoadSnapshot(workDb, explicitTemplateDwgPath: prevDwgPath);
+                    var srcEditedRec = refreshedSnap.Records.First(r => string.Equals(r.PipeHandle, editedPipeHandle, StringComparison.OrdinalIgnoreCase));
+                    AssertTrue(!srcEditedRec.HasBoundBlock,
+                        $"待更新管线 [{editedPipeHandle}] 仅在导出文件中强绑，源工作图中绝不能被写入 ws 块");
+                }
+            }
+            finally
+            {
+                foreach (string f in tempFiles)
+                {
+                    try { if (File.Exists(f)) File.Delete(f); } catch { }
+                }
+            }
+        }
+
+        private static void TestBackgroundStandardDwgExportThresholdAndWorkerProcess()
+        {
+            // 1. 校验 Config.json General.BackgroundExportPipeThreshold 默认值 2000、非法值回退与磁盘读写持久化
+            var defCfg = AppConfig.CreateDefault();
+            AssertTrue(defCfg.General.BackgroundExportPipeThreshold == 2000 &&
+                       defCfg.General.GetEffectiveBackgroundExportPipeThreshold() == 2000,
+                $"后台异步导出阈值默认应为 2000，实际={defCfg.General.BackgroundExportPipeThreshold}");
+
+            defCfg.General.BackgroundExportPipeThreshold = 0;
+            AssertTrue(defCfg.General.GetEffectiveBackgroundExportPipeThreshold() == 2000,
+                "后台导出阈值 <= 0 时应安全回退默认值 2000");
+
+            defCfg.General.BackgroundExportPipeThreshold = 500;
+            AssertTrue(defCfg.General.GetEffectiveBackgroundExportPipeThreshold() == 500,
+                "自定义正整数阈值 500 应原样生效");
+
+            string tempCfgPath = Path.Combine(Path.GetTempPath(), $"bg_export_cfg_{Guid.NewGuid():N}.json");
+            string bgOutPath = Path.Combine(Path.GetTempPath(), $"bg_std_export_{Guid.NewGuid():N}.dwg");
+            string prevActiveCfg = ConfigManager.ActiveConfigFilePath;
+            try
+            {
+                AssertTrue(ConfigManager.TryWriteCommentedConfigFile(tempCfgPath, defCfg), "写入带注释 Config.json 应成功");
+                string cfgText = File.ReadAllText(tempCfgPath, System.Text.Encoding.UTF8);
+                AssertTrue(cfgText.Contains("BackgroundExportPipeThreshold") && cfgText.Contains("500"),
+                    "生成的 Config.json 应包含 BackgroundExportPipeThreshold 配置项及值 500");
+
+                var loadedCfg = ConfigManager.Load(tempCfgPath, suppressUiAlerts: true);
+                AssertTrue(loadedCfg.General.BackgroundExportPipeThreshold == 500,
+                    $"重读 Config.json 后 BackgroundExportPipeThreshold 应为 500，实际={loadedCfg.General.BackgroundExportPipeThreshold}");
+
+                // 2. 校验后台工作命令注册与 accoreconsole.exe 自动探测
+                MethodInfo workerMethod = typeof(PipeAttributeEditorCommands).GetMethod(
+                    "ExecuteBackgroundStandardDwgExportWorker",
+                    BindingFlags.Public | BindingFlags.Instance);
+                var workerAttr = workerMethod?.GetCustomAttribute<CommandMethodAttribute>();
+                AssertTrue(workerAttr != null &&
+                           string.Equals(workerAttr.GlobalName, PipeStandardDwgBackgroundExporter.WorkerCommandName, StringComparison.OrdinalIgnoreCase),
+                    $"未检测到后台导出工作命令 [{PipeStandardDwgBackgroundExporter.WorkerCommandName}] 注册");
+
+                string accorePath = PipeStandardDwgBackgroundExporter.ResolveAcCoreConsolePath();
+                AssertTrue(!string.IsNullOrWhiteSpace(accorePath) && File.Exists(accorePath),
+                    $"应能自动探测到同目录 accoreconsole.exe，实际='{accorePath}'");
+
+                // 3. 真实端到端测试：主进程采集纯数据包 -> 后台独立 accoreconsole.exe 进程生成标准 DWG -> 实时进度回传 -> 打开校验
+                string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+                string newDwgPath = ResolveDataFilePath("新版数据.dwg");
+                using (var workDb = new Database(false, true))
+                {
+                    workDb.ReadDwgFile(newDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                    workDb.CloseInput(true);
+
+                    var session = DocumentSessionManager.GetOrCreateSession(workDb);
+                    session.ClearAll();
+
+                    var snap = PipeAttributeAggregator.BuildAggregatedSnapshot(workDb, session, explicitPreviousDwgPath: prevDwgPath);
+                    var srcBefore = CaptureDatabaseSnapshot(workDb);
+
+                    var package = PipeStandardDwgExporter.CaptureExportPackage(
+                        workDb,
+                        snap,
+                        bgOutPath,
+                        DwgVersion.AC1021,
+                        explicitTemplateDwgPath: prevDwgPath);
+
+                    AssertTrue(package != null && package.Items != null && package.Items.Count == snap.Records.Count,
+                        $"数据包采集管线数应与台账一致（{snap.Records.Count}），实际={package?.Items?.Count}");
+
+                    var progressSnapshots = new List<(int Pct, string Stage)>();
+                    var bgResult = PipeStandardDwgBackgroundExporter.RunWorkerProcessAsync(
+                        package,
+                        onProgress: (pct, stage) =>
+                        {
+                            lock (progressSnapshots)
+                            {
+                                progressSnapshots.Add((pct, stage));
+                            }
+                        },
+                        timeoutMs: 120000).GetAwaiter().GetResult();
+
+                    AssertTrue(bgResult != null && bgResult.Succeeded && bgResult.ExportedInBackground && File.Exists(bgOutPath),
+                        $"后台 accoreconsole.exe 导出失败：{bgResult?.SummaryMessage}");
+                    AssertTrue(bgResult.TotalExportedCount == snap.Records.Count &&
+                               bgResult.CreatedGroupCount == snap.Records.Count &&
+                               bgResult.MissingPlaceholderFieldCount > 0,
+                        $"后台导出统计不符：total={bgResult.TotalExportedCount}/{snap.Records.Count}, grp={bgResult.CreatedGroupCount}, missing={bgResult.MissingPlaceholderFieldCount}");
+                    AssertTrue(progressSnapshots.Count >= 3 && progressSnapshots[progressSnapshots.Count - 1].Pct == 100,
+                        $"后台导出应实时回传多段进度直至 100%，实际回传次数={progressSnapshots.Count}, 末值={progressSnapshots.LastOrDefault().Pct}");
+
+                    // 校验后台导出文件结构纯净度、3.0 线宽、白色属性层与缺值红字 ??? 标记
+                    using (var verifyDb = new Database(false, true))
+                    {
+                        verifyDb.ReadDwgFile(bgOutPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                        verifyDb.CloseInput(true);
+
+                        using (var tr = verifyDb.TransactionManager.StartOpenCloseTransaction())
+                        {
+                            var lt = (LayerTable)tr.GetObject(verifyDb.LayerTableId, OpenMode.ForRead);
+                            var layers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            foreach (ObjectId lid in lt)
+                            {
+                                if (tr.GetObject(lid, OpenMode.ForRead, false) is LayerTableRecord ltr)
+                                    layers.Add(ltr.Name.Trim());
+                            }
+                            AssertTrue(layers.Count == 6 && layers.Contains("0污水-属性"),
+                                $"后台导出 DWG 应严格仅含 0 层 + 5 标准业务层，实际={layers.Count}");
+                            var attrLtr = (LayerTableRecord)tr.GetObject(lt["0污水-属性"], OpenMode.ForRead);
+                            AssertTrue(attrLtr.Color.ColorIndex == 7,
+                                $"后台导出 0污水-属性 应为白色 ACI 7，实际={attrLtr.Color.ColorIndex}");
+
+                            var bt = (BlockTable)tr.GetObject(verifyDb.BlockTableId, OpenMode.ForRead);
+                            var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+                            int redMissingCount = 0;
+                            int pipeCount = 0;
+                            int wsCount = 0;
+                            foreach (ObjectId eid in ms)
+                            {
+                                var ent = tr.GetObject(eid, OpenMode.ForRead, false) as Entity;
+                                if (ent is BlockReference br)
+                                {
+                                    wsCount++;
+                                    foreach (ObjectId aid in br.AttributeCollection)
+                                    {
+                                        if (tr.GetObject(aid, OpenMode.ForRead, false) is AttributeReference att)
+                                        {
+                                            if (string.Equals(att.TextString, PipeStandardDwgExporter.MissingRequiredPlaceholder, StringComparison.Ordinal))
+                                            {
+                                                AssertTrue(att.Color.ColorIndex == 1, "后台导出缺值 ??? 应标红 ACI 1");
+                                                redMissingCount++;
+                                            }
+                                        }
+                                    }
+                                }
+                                else if (ent is Polyline pl)
+                                {
+                                    pipeCount++;
+                                    AssertTrue(Math.Abs(pl.ConstantWidth - 3.0) <= 1e-4, $"后台导出管线宽度应为 3.0，实际={pl.ConstantWidth}");
+                                }
+                            }
+
+                            AssertTrue(pipeCount == snap.Records.Count && wsCount == snap.Records.Count,
+                                $"后台导出管线/属性块 1:1 数量不匹配：pipe={pipeCount}, ws={wsCount}, expected={snap.Records.Count}");
+                            AssertTrue(redMissingCount == bgResult.MissingPlaceholderFieldCount && redMissingCount > 0,
+                                $"后台导出红字 ??? 缺值数不匹配：{redMissingCount} vs {bgResult.MissingPlaceholderFieldCount}");
+                        }
+                    }
+
+                    var srcAfter = CaptureDatabaseSnapshot(workDb);
+                    AssertTrue(srcBefore.ModelSpaceEntityCount == srcAfter.ModelSpaceEntityCount &&
+                               srcBefore.WsBlockCount == srcAfter.WsBlockCount &&
+                               srcBefore.GroupCount == srcAfter.GroupCount &&
+                               srcBefore.LayerCount == srcAfter.LayerCount,
+                        "后台导出过程严禁修改源工作图");
+                }
+            }
+            finally
+            {
+                try { if (!string.IsNullOrWhiteSpace(prevActiveCfg)) ConfigManager.Load(prevActiveCfg, suppressUiAlerts: true); } catch { }
+                try { if (File.Exists(tempCfgPath)) File.Delete(tempCfgPath); } catch { }
+                try { if (File.Exists(bgOutPath)) File.Delete(bgOutPath); } catch { }
+            }
+        }
+
+        private static (int ModelSpaceEntityCount, int WsBlockCount, int GroupCount, int LayerCount) CaptureDatabaseSnapshot(Database db)
+        {
+            using (var tr = db.TransactionManager.StartOpenCloseTransaction())
+            {
+                var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+                var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+                int entCount = 0;
+                int wsCount = 0;
+                foreach (ObjectId id in ms)
+                {
+                    if (id.IsNull || id.IsErased) continue;
+                    entCount++;
+                    if (tr.GetObject(id, OpenMode.ForRead, false) is BlockReference br &&
+                        string.Equals(br.Name, "ws", StringComparison.OrdinalIgnoreCase))
+                    {
+                        wsCount++;
+                    }
+                }
+                var grpDict = (DBDictionary)tr.GetObject(db.GroupDictionaryId, OpenMode.ForRead);
+                var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+                int layerCount = 0;
+                foreach (ObjectId lid in lt)
+                {
+                    if (!lid.IsNull && !lid.IsErased) layerCount++;
+                }
+                return (entCount, wsCount, grpDict.Count, layerCount);
+            }
         }
 
         private static string ResolveDataFilePath(string fileName)

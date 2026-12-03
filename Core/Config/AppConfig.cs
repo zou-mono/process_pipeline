@@ -70,6 +70,11 @@ namespace process_pipeline.Core.Config
     public class GeneralSettings
     {
         /// <summary>
+        /// 标准成果 DWG 导出自动切换至后台独立进程异步导出的默认管线数量阈值。
+        /// </summary>
+        public const int DefaultBackgroundExportPipeThreshold = 2000;
+
+        /// <summary>
         /// 选中实体时 CAD 夹点显示数量上限（对应系统变量 GRIPOBJLIMIT）。
         /// </summary>
         public short GripLimit { get; set; } = 500;
@@ -78,6 +83,21 @@ namespace process_pipeline.Core.Config
         /// 跨图纸预核查时，平面坐标范围（Extents3d）最小重叠比例阈值（0~1）。
         /// </summary>
         public double MinExtentOverlapRatio { get; set; } = 0.05;
+
+        /// <summary>
+        /// 标准成果 DWG 导出自动切换至后台独立进程（accoreconsole.exe）异步导出的管线数量阈值（默认 2000 条；超过该数量改用后台进程避免主界面卡顿，设为 1 可始终后台导出，非正数回退默认 2000）。
+        /// </summary>
+        public int BackgroundExportPipeThreshold { get; set; } = DefaultBackgroundExportPipeThreshold;
+
+        /// <summary>
+        /// 获取经合法性校验后的后台异步导出管线数量阈值（非正数回退默认 2000）。
+        /// </summary>
+        public int GetEffectiveBackgroundExportPipeThreshold()
+        {
+            return BackgroundExportPipeThreshold > 0
+                ? BackgroundExportPipeThreshold
+                : DefaultBackgroundExportPipeThreshold;
+        }
     }
 
     /// <summary>

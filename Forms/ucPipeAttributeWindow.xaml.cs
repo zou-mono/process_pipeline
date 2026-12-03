@@ -975,12 +975,18 @@ namespace process_pipeline.Forms
         /// </summary>
         public Action<PipeAttributeRecord, bool> LocateInCadHook { get; set; }
 
+        /// <summary>
+        /// 测试可注入导出保存对话框委托（参数为默认文件名与默认 1-based 版本索引，返回目标路径与版本；返回 null 表示取消）。
+        /// </summary>
+        public Func<string, int, (string OutputPath, DwgVersion Version)?> CustomExportDwgDialogLauncher { get; set; }
+
         public ObservableCollection<string> LayerFilterOptions { get; } = new ObservableCollection<string> { AllLayersOption };
         public ObservableCollection<string> SearchHistoryItems => _searchHistory.Items;
         public ObservableCollection<PipeAttrTreeNodeVm> TreeNodes { get; } = new ObservableCollection<PipeAttrTreeNodeVm>();
         public ObservableCollection<PipeAttrFieldRowVm> CurrentAttributeRows { get; } = new ObservableCollection<PipeAttrFieldRowVm>();
 
         public ICommand RefreshCommand { get; }
+        public ICommand ExportStandardDwgCommand { get; }
         public ICommand ClearSearchCommand { get; }
         public ICommand CommitSearchHistoryCommand { get; }
         public ICommand LocateSelectedPipeCommand { get; }
@@ -999,6 +1005,7 @@ namespace process_pipeline.Forms
             _compiledSearchQuery = FieldSearchQuery.Parse(string.Empty, _searchSchema);
 
             RefreshCommand = new RelayCommand(_ => RefreshCurrentDatabase());
+            ExportStandardDwgCommand = new RelayCommand(_ => ExportStandardDwg());
             ClearSearchCommand = new RelayCommand(_ => SearchKeyword = string.Empty);
             CommitSearchHistoryCommand = new RelayCommand(p => RecordSearchHistory(p as string ?? _searchKeyword));
             LocateSelectedPipeCommand = new RelayCommand(_ => LocateSelectedPipe(forceZoom: true), _ => HasSinglePipeSelection);
@@ -1451,6 +1458,215 @@ namespace process_pipeline.Forms
             }
 
             LoadFromDatabase(targetDb, _explicitTemplateDb, _explicitTemplateDwgPath, preserveSelectedHandle: true);
+        }
+
+        /// <summary>
+        /// 将当前台账中的新版管线与关联属性块导出为与上版数据标准一致的独立纯净 DWG（含 5 个标准业务图层，支持 AutoCAD 2004～2019 全版本）：
+        /// 已更新管线正常导出，待更新与待核查管线仅在导出文件内强制绑定属性块，绝不改动当前正在编辑的源图纸。
+        /// </summary>
+        public PipeStandardDwgExportResult ExportStandardDwg(string explicitOutputPath = null, DwgVersion? explicitVersion = null)
+        {
+            Database sourceDb = _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            if (sourceDb == null || sourceDb.IsDisposed)
+            {
+                StatusSummaryText = "当前无活动图纸，无法导出标准成果 DWG";
+                return null;
+            }
+
+            if (_snapshot == null || _snapshot.Records == null || _snapshot.Records.Count == 0)
+            {
+                StatusSummaryText = "当前图纸暂无可导出的管线数据，请先加载或刷新属性台账";
+                return null;
+            }
+
+            if (PipeStandardDwgBackgroundExporter.IsBackgroundExportRunning)
+            {
+                StatusSummaryText = "已有标准成果 DWG 正在后台导出，请等待当前任务完成或右键 CAD 右下角状态栏取消";
+                return null;
+            }
+
+            string templatePath = ResolveActivePreviousTemplatePath(sourceDb);
+            int defaultFilterIndex = PipeStandardDwgExporter.ResolveDefaultFilterIndex(templatePath, _explicitTemplateDb);
+
+            string targetPath = explicitOutputPath;
+            DwgVersion targetVersion = explicitVersion ?? PipeStandardDwgExporter.ResolveOptionByFilterIndex(defaultFilterIndex).Version;
+
+            if (string.IsNullOrWhiteSpace(targetPath))
+            {
+                string defaultFileName = BuildDefaultExportDwgFileName(sourceDb);
+                if (CustomExportDwgDialogLauncher != null)
+                {
+                    var dialogResult = CustomExportDwgDialogLauncher(defaultFileName, defaultFilterIndex);
+                    if (!dialogResult.HasValue || string.IsNullOrWhiteSpace(dialogResult.Value.OutputPath))
+                    {
+                        StatusSummaryText = "已取消导出标准成果 DWG";
+                        return null;
+                    }
+                    targetPath = dialogResult.Value.OutputPath;
+                    targetVersion = explicitVersion ?? dialogResult.Value.Version;
+                }
+                else
+                {
+                    if (ConfigManager.IsHeadlessOrSuppressedUi)
+                    {
+                        StatusSummaryText = "无界面测试模式须显式指定导出文件路径";
+                        return null;
+                    }
+
+                    var dlg = new Microsoft.Win32.SaveFileDialog
+                    {
+                        Title = "导出标准成果 DWG（与上版数据标准一致）",
+                        Filter = PipeStandardDwgExporter.BuildSaveFileDialogFilter(),
+                        FilterIndex = defaultFilterIndex,
+                        DefaultExt = ".dwg",
+                        AddExtension = true,
+                        OverwritePrompt = true,
+                        FileName = defaultFileName
+                    };
+
+                    try
+                    {
+                        string srcFile = sourceDb.Filename;
+                        if (!string.IsNullOrWhiteSpace(srcFile))
+                        {
+                            string srcDir = System.IO.Path.GetDirectoryName(srcFile);
+                            if (!string.IsNullOrEmpty(srcDir) && System.IO.Directory.Exists(srcDir))
+                            {
+                                dlg.InitialDirectory = srcDir;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // 忽略未保存内存图的初始路径读取
+                    }
+
+                    if (dlg.ShowDialog() != true || string.IsNullOrWhiteSpace(dlg.FileName))
+                    {
+                        StatusSummaryText = "已取消导出标准成果 DWG";
+                        return null;
+                    }
+
+                    targetPath = dlg.FileName;
+                    targetVersion = explicitVersion ?? PipeStandardDwgExporter.ResolveOptionByFilterIndex(dlg.FilterIndex).Version;
+                }
+            }
+
+            try
+            {
+                var profile = CadConfig.Maintenance?.GetSpecialtyProfile();
+                bool useBackground = string.IsNullOrWhiteSpace(explicitOutputPath) &&
+                                     PipeStandardDwgBackgroundExporter.ShouldUseBackgroundExport(_snapshot.Records.Count);
+
+                if (useBackground)
+                {
+                    PipeStandardDwgExporter.PipeStandardDwgExportPackage package;
+                    using (var captureProgress = ProgressContext.StartScope("正在采集导出数据包", allowCancel: true))
+                    {
+                        package = PipeStandardDwgExporter.CaptureExportPackage(
+                            sourceDb,
+                            _snapshot,
+                            targetPath,
+                            targetVersion,
+                            profile: profile,
+                            explicitTemplateDb: _explicitTemplateDb,
+                            explicitTemplateDwgPath: templatePath,
+                            progressContext: captureProgress,
+                            cancellationToken: captureProgress.Token);
+                    }
+
+                    bool started = PipeStandardDwgBackgroundExporter.TryStartBackgroundExportWithStatusBar(
+                        package,
+                        System.Windows.Threading.Dispatcher.CurrentDispatcher,
+                        status => StatusSummaryText = status);
+
+                    return started
+                        ? new PipeStandardDwgExportResult
+                        {
+                            Succeeded = true,
+                            ExportedInBackground = true,
+                            OutputPath = package.OutputPath,
+                            TargetVersion = (DwgVersion)package.TargetVersion,
+                            TargetVersionDisplayName = package.TargetVersionDisplayName,
+                            TotalExportedCount = package.Items?.Count ?? 0,
+                            SummaryMessage = StatusSummaryText
+                        }
+                        : null;
+                }
+
+                PipeStandardDwgExportResult exportResult;
+                using (var progress = ProgressContext.StartScope("正在导出标准成果 DWG", allowCancel: true))
+                {
+                    exportResult = PipeStandardDwgExporter.Export(
+                        sourceDb,
+                        _snapshot,
+                        targetPath,
+                        targetVersion,
+                        profile: profile,
+                        explicitTemplateDb: _explicitTemplateDb,
+                        explicitTemplateDwgPath: templatePath,
+                        progressStageCallback: stage => progress?.SetStage(stage),
+                        progressContext: progress,
+                        cancellationToken: progress.Token);
+                }
+
+                StatusSummaryText = exportResult.SummaryMessage;
+                if (exportResult.Succeeded && string.IsNullOrWhiteSpace(explicitOutputPath))
+                {
+                    PipeStandardDwgBackgroundExporter.ShowCompletionBubble(
+                        exportResult,
+                        System.Windows.Threading.Dispatcher.CurrentDispatcher);
+                }
+                return exportResult;
+            }
+            catch (OperationCanceledException)
+            {
+                StatusSummaryText = "已取消导出标准成果 DWG";
+                return new PipeStandardDwgExportResult
+                {
+                    Succeeded = false,
+                    WasCancelled = true,
+                    SummaryMessage = StatusSummaryText
+                };
+            }
+            catch (Exception ex)
+            {
+                NLog.LogManager.GetCurrentClassLogger().Error(ex, "导出标准成果 DWG 失败");
+                StatusSummaryText = $"导出标准成果 DWG 失败：{ex.Message}";
+                return null;
+            }
+        }
+
+        private string ResolveActivePreviousTemplatePath(Database sourceDb)
+        {
+            if (!string.IsNullOrWhiteSpace(_explicitTemplateDwgPath))
+                return _explicitTemplateDwgPath;
+
+            var session = DocumentSessionManager.TryGetSession(sourceDb);
+            string sessionPrevPath = session?.DatasetContext?.PreviousDataSource?.FilePath;
+            if (!string.IsNullOrWhiteSpace(sessionPrevPath))
+                return sessionPrevPath;
+
+            return CadConfig.DataSources?.LastPreviousDataDwgPath ?? string.Empty;
+        }
+
+        private static string BuildDefaultExportDwgFileName(Database sourceDb)
+        {
+            try
+            {
+                string srcFile = sourceDb?.Filename;
+                if (!string.IsNullOrWhiteSpace(srcFile))
+                {
+                    string stem = System.IO.Path.GetFileNameWithoutExtension(srcFile);
+                    if (!string.IsNullOrWhiteSpace(stem))
+                        return $"{stem}_标准成果.dwg";
+                }
+            }
+            catch
+            {
+                // 忽略异常回退默认名
+            }
+            return "管线标准成果.dwg";
         }
 
         /// <summary>
