@@ -104,7 +104,8 @@ namespace process_pipeline.Core.Maintenance.Rules
             double widthMm,
             double? yWidthMm,
             string ghztChinese,
-            string sjlyNumericCode)
+            string sjlyNumericCode,
+            double heightMm = 0.0)
         {
             var attrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
@@ -152,7 +153,7 @@ namespace process_pipeline.Core.Maintenance.Rules
 
             // 4. 强制写入业务规则核心控制字段（GHZT 写中文，SJLY 写数字代码 "1"/"2"/"3"）
             attrs["WIDTH"] = $"{widthMm:0}";
-            attrs["HEITH"] = "0";
+            attrs["HEITH"] = heightMm > 1e-3 ? $"{heightMm:0}" : "0";
             if (yWidthMm.HasValue && yWidthMm.Value > 0)
             {
                 attrs["YWIDTH"] = $"{yWidthMm.Value:0}";
@@ -161,6 +162,7 @@ namespace process_pipeline.Core.Maintenance.Rules
             attrs["SJLY"] = sjlyNumericCode;
             attrs["SHAPE_TYPE"] = "LINE";
 
+            string sizeDesc = heightMm > 1e-3 ? $"WIDTH={widthMm:0}, HEITH={heightMm:0}" : $"WIDTH={widthMm:0}";
             string ywDesc = (yWidthMm.HasValue && yWidthMm.Value > 0) ? $", YWIDTH={yWidthMm.Value:0}" : string.Empty;
 
             return new MaintenanceActionItem
@@ -171,7 +173,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                 TargetHandle = planA?.Handle ?? string.Empty,
                 TargetLayer = profile.AttributeLayer,
                 AttributeUpdates = attrs,
-                SummaryText = $"为 A[{planA?.Handle}] 新建关联 [{profile.AttributeBlockName}] 属性块（WIDTH={widthMm:0}{ywDesc}, GHZT={ghztChinese}, SJLY={sjlyNumericCode}）"
+                SummaryText = $"为 A[{planA?.Handle}] 新建关联 [{profile.AttributeBlockName}] 属性块（{sizeDesc}{ywDesc}, GHZT={ghztChinese}, SJLY={sjlyNumericCode}）"
             };
         }
     }

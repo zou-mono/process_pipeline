@@ -109,7 +109,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                     context,
                     ErrorUncomparableDiameter,
                     $"[{ErrorUncomparableDiameter}] 规划管 [{a.Handle}] 管径无法自动比较：{diag}",
-                    "需人工核查和编辑（核实规划管径标注单位或非圆管断面规格，手工选定处置方式）");
+                    "需人工核实规格（矩形渠箱等非圆管可右键【指定维护方案】直接选定入库方式；若为缺标或不规范标注请先关联/修正标注）");
             }
 
             if (context.HasResolvedSingleB && context.MatchedB != null)
@@ -120,7 +120,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                         context,
                         ErrorUncomparableDiameter,
                         $"[{ErrorUncomparableDiameter}] 同路由上版管 B[{context.MatchedB.Handle}] 管径无法比较：{context.MatchedB.Diameter?.DiagnosticMessage}",
-                        "需人工核查和编辑（核对上版属性块 WIDTH/HEITH 字段规格后重新核查）");
+                        "矩形渠箱或特殊断面不自动比大小；可在右键菜单【指定维护方案】中选定入库方式，或核对上版属性块 WIDTH/HEITH 字段后重新核查");
                 }
             }
 
@@ -132,7 +132,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                         context,
                         ErrorUncomparableDiameter,
                         $"[{ErrorUncomparableDiameter}] 同路由勘测管 C[{context.MatchedC.Handle}] 规格无法按单圆管比较：{context.MatchedC.Diameter?.DiagnosticMessage}",
-                        "需人工核查和编辑（矩形渠箱或特殊勘测断面不自动比大小，请人工核实后选择处置方案）");
+                        "矩形渠箱或特殊勘测断面不自动比大小；请在右键菜单【指定维护方案】中人工核实后选定入库方案");
                 }
             }
 
@@ -225,6 +225,213 @@ namespace process_pipeline.Core.Maintenance.Rules
                 ObjectiveDescription = $"[{primary.CaseId} 推荐->{primary.PlanResultCategory}] {FormatFactSummary(context)}{warnSuffix}",
                 HelpSolution = $"推荐执行 {primary.FormatActionPreview()}；点击行可查看三方高亮对比，{confirmNote}"
             };
+        }
+
+        /// <summary>
+        /// 为无法自动比大小的 E001（如矩形渠箱 3000x3000）或零候选/三方冲突 E005 记录构建可供人工右键选定的合法处置方案清单（BUG-23）。
+        /// 严格遵守红线：绝不生成修改只读勘测管 C 的动作；仅在同路由上版 B 具备唯一合法属性块且非只读时才提供涉及修改 B 的方案。
+        /// </summary>
+        public List<ReviewCaseCandidate> BuildManualOverrideCandidates(RouteMatchContext context, string specialtyCode = null)
+        {
+            var result = new List<ReviewCaseCandidate>();
+            PipeFeature a = context?.PlanA;
+            if (a == null || a.PlanCategory == PlanPipeCategory.Unknown)
+                return result;
+
+            double? aWidth = a.Diameter?.WidthMm ?? a.Diameter?.RawWidth;
+            double aHeight = (a.Diameter?.RawHeight ?? 0.0) > 1e-3 ? a.Diameter.RawHeight.Value : 0.0;
+            if (!aWidth.HasValue || aWidth.Value <= 1e-3)
+                return result;
+
+            SpecialtyMaintenanceProfile profile = _settings.GetSpecialtyProfile(specialtyCode);
+            string ghztChinese = PipeFeature.MapCategoryToGhztChinese(a.PlanCategory, _settings.GhztValues);
+            if (string.IsNullOrWhiteSpace(ghztChinese))
+                return result;
+
+            bool hasB = context.HasResolvedSingleB && context.MatchedB != null;
+            bool canModifyB = hasB && context.MatchedB.HasValidUniqueAttributeLink && !context.MatchedB.IsReadOnlyTarget;
+            bool hasC = context.HasResolvedSingleC && context.MatchedC != null;
+            double oldBWidth = context.MatchedB?.Diameter?.WidthMm ?? context.MatchedB?.Diameter?.RawWidth ?? 0.0;
+
+            // 1. 无调整（新版管线移入已核实无调整图层；若存在可写上版管线则同步标记无调整）
+            if (canModifyB)
+            {
+                var c04 = new ReviewCaseCandidate
+                {
+                    CaseId = "CASE-04",
+                    CaseTitle = "归为【无调整】— 移入无调整图层，并标记上版管线无调整",
+                    PlanResultCategory = "无调整",
+                    TargetPlanLayer = profile.ResultNoChangeLayer
+                };
+                c04.Actions.Add(MaintenanceRuleHelper.CreateMovePlanAAction(a, profile.ResultNoChangeLayer, "无调整"));
+                c04.Actions.Add(MaintenanceRuleHelper.CreateUpdateBBlockAction(
+                    context.MatchedB,
+                    oldBWidth > 1e-3 ? oldBWidth : aWidth.Value,
+                    _settings.SjlyCodes.NoChange));
+                result.Add(c04);
+            }
+            else
+            {
+                var c01 = new ReviewCaseCandidate
+                {
+                    CaseId = "CASE-01",
+                    CaseTitle = "归为【无调整】— 移入无调整图层（不新建属性块）",
+                    PlanResultCategory = "无调整",
+                    TargetPlanLayer = profile.ResultNoChangeLayer
+                };
+                c01.Actions.Add(MaintenanceRuleHelper.CreateMovePlanAAction(a, profile.ResultNoChangeLayer, "无调整"));
+                result.Add(c01);
+            }
+
+            // 2. 需新增（新版管线移入已核实需新增图层并生成关联属性块，按规划类别匹配 CASE-02 / CASE-03 / CASE-05）
+            string addCaseId;
+            string addTitle;
+            string addGhzt;
+            if (a.PlanCategory == PlanPipeCategory.Existing && hasC)
+            {
+                addCaseId = "CASE-02";
+                addTitle = "归为【需新增】— 移入需新增图层并生成待补测现状管属性块";
+                addGhzt = _settings.GhztValues.PendingExisting;
+            }
+            else if (a.PlanCategory == PlanPipeCategory.PlanExpand && hasC)
+            {
+                addCaseId = "CASE-03";
+                addTitle = "归为【需新增】— 移入需新增图层并生成规划改建属性块";
+                addGhzt = _settings.GhztValues.PlanExpand;
+            }
+            else
+            {
+                addCaseId = "CASE-05";
+                addTitle = $"归为【需新增】— 移入需新增图层并生成{ghztChinese}属性块";
+                addGhzt = ghztChinese;
+            }
+
+            var addCand = new ReviewCaseCandidate
+            {
+                CaseId = addCaseId,
+                CaseTitle = addTitle,
+                PlanResultCategory = "需新增",
+                TargetPlanLayer = profile.ResultNewlyAddedLayer
+            };
+            addCand.Actions.Add(MaintenanceRuleHelper.CreateMovePlanAAction(a, profile.ResultNewlyAddedLayer, "需新增"));
+            addCand.Actions.Add(MaintenanceRuleHelper.CreateNewPlanABlockAction(
+                a,
+                homologousB: hasB ? context.MatchedB : null,
+                profile: profile,
+                widthMm: aWidth.Value,
+                yWidthMm: null,
+                ghztChinese: addGhzt,
+                sjlyNumericCode: _settings.SjlyCodes.NewlyAdded,
+                heightMm: aHeight));
+            result.Add(addCand);
+
+            // 3. 规划已实施（存在勘测管且新版管线为规划新建/改建）
+            if (hasC && (a.PlanCategory == PlanPipeCategory.PlanNew || a.PlanCategory == PlanPipeCategory.PlanExpand))
+            {
+                var c09 = new ReviewCaseCandidate
+                {
+                    CaseId = "CASE-09",
+                    CaseTitle = "归为【规划已实施】— 移入规划已实施图层（不新建属性块）",
+                    PlanResultCategory = "规划已实施",
+                    TargetPlanLayer = profile.ResultImplementedLayer
+                };
+                c09.Actions.Add(MaintenanceRuleHelper.CreateImplementedAction(a, profile.ResultImplementedLayer));
+                result.Add(c09);
+            }
+
+            // 4. 有调整：更新上版管线管径（仅在存在可写上版管且新版为单圆管时提供）
+            if (canModifyB && a.Diameter != null && a.Diameter.IsComparableCircular && a.Diameter.WidthMm.HasValue)
+            {
+                var c06 = new ReviewCaseCandidate
+                {
+                    CaseId = "CASE-06",
+                    CaseTitle = "归为【有调整】— 移入有调整图层，用新版管径更新上版管线",
+                    PlanResultCategory = "有调整",
+                    TargetPlanLayer = profile.ResultAdjustedLayer
+                };
+                c06.Actions.Add(MaintenanceRuleHelper.CreateMovePlanAAction(a, profile.ResultAdjustedLayer, "有调整"));
+                c06.Actions.Add(MaintenanceRuleHelper.CreateUpdateBBlockAction(
+                    context.MatchedB,
+                    a.Diameter.WidthMm.Value,
+                    _settings.SjlyCodes.Adjusted));
+                result.Add(c06);
+            }
+
+            // 5. 有调整：上版旧管转待补测现状管（存在可写上版管，需二次确认）
+            if (canModifyB)
+            {
+                var c07 = new ReviewCaseCandidate
+                {
+                    CaseId = "CASE-07",
+                    CaseTitle = "归为【有调整】— 移入有调整图层并生成属性块，上版旧管转待补测",
+                    PlanResultCategory = "有调整",
+                    TargetPlanLayer = profile.ResultAdjustedLayer,
+                    RequiresSecondaryConfirmation = true
+                };
+                c07.Actions.Add(MaintenanceRuleHelper.CreateMovePlanAAction(a, profile.ResultAdjustedLayer, "有调整"));
+                c07.Actions.Add(MaintenanceRuleHelper.CreateNewPlanABlockAction(
+                    a,
+                    homologousB: context.MatchedB,
+                    profile: profile,
+                    widthMm: aWidth.Value,
+                    yWidthMm: null,
+                    ghztChinese: ghztChinese,
+                    sjlyNumericCode: _settings.SjlyCodes.Adjusted,
+                    heightMm: aHeight));
+                c07.Actions.Add(new MaintenanceActionItem
+                {
+                    Kind = MaintenanceActionKind.MovePreviousBToPendingSurvey,
+                    ActionCode = MaintenanceActionItem.ToActionCode(MaintenanceActionKind.MovePreviousBToPendingSurvey),
+                    TargetRole = PipeSourceRole.PreviousB,
+                    TargetHandle = context.MatchedB.Handle,
+                    TargetLayer = profile.PreviousPendingSurveyLayer,
+                    AttributeUpdates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["_PRESERVE_WIDTH"] = $"{oldBWidth:0}"
+                    },
+                    SummaryText = $"将旧 B[{context.MatchedB.Handle}] 及原属性块[{context.MatchedB.AttributeBlockHandle}] 转入 [{profile.PreviousPendingSurveyLayer}]（保留原 WIDTH={oldBWidth:0} 不覆盖）"
+                });
+                result.Add(c07);
+            }
+
+            // 6. 替代新增：上版旧管转删除标记（存在可写上版管且存在勘测管，需二次确认）
+            if (canModifyB && hasC)
+            {
+                var c08 = new ReviewCaseCandidate
+                {
+                    CaseId = "CASE-08",
+                    CaseTitle = "归为【替代新增】— 移入需新增图层并生成属性块，上版旧管转删除标记",
+                    PlanResultCategory = "需新增",
+                    TargetPlanLayer = profile.ResultNewlyAddedLayer,
+                    RequiresSecondaryConfirmation = true
+                };
+                c08.Actions.Add(MaintenanceRuleHelper.CreateMovePlanAAction(a, profile.ResultNewlyAddedLayer, "需新增"));
+                c08.Actions.Add(MaintenanceRuleHelper.CreateNewPlanABlockAction(
+                    a,
+                    homologousB: context.MatchedB,
+                    profile: profile,
+                    widthMm: aWidth.Value,
+                    yWidthMm: null,
+                    ghztChinese: ghztChinese,
+                    sjlyNumericCode: _settings.SjlyCodes.NewlyAdded,
+                    heightMm: aHeight));
+                c08.Actions.Add(new MaintenanceActionItem
+                {
+                    Kind = MaintenanceActionKind.MovePreviousBToDeletedMark,
+                    ActionCode = MaintenanceActionItem.ToActionCode(MaintenanceActionKind.MovePreviousBToDeletedMark),
+                    TargetRole = PipeSourceRole.PreviousB,
+                    TargetHandle = context.MatchedB.Handle,
+                    TargetLayer = profile.PreviousDeletedMarkLayer,
+                    AttributeUpdates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["_OLD_WIDTH"] = $"{oldBWidth:0}"
+                    },
+                    SummaryText = $"将旧 B[{context.MatchedB.Handle}](DN{oldBWidth:0}) 及原属性块[{context.MatchedB.AttributeBlockHandle}] 转入 [{profile.PreviousDeletedMarkLayer}]（严禁物理删图）"
+                });
+                result.Add(c08);
+            }
+
+            return result;
         }
 
         public static bool AreCandidatesConflicting(IReadOnlyList<ReviewCaseCandidate> candidates)

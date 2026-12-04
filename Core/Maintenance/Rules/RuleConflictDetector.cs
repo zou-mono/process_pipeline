@@ -107,7 +107,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                         ErrorCode = MaintenanceRuleEngine.ErrorRuleConflictOrUncovered,
                         ObjectiveReason =
                             $"[{MaintenanceRuleEngine.ErrorRuleConflictOrUncovered} 三方管径冲突] {MaintenanceRuleEngine.FormatFactSummary(context)}：A < B 且勘测 C 存在但与 A 不相等，不满足 CASE-08 替换条件",
-                        HelpSolution = "需人工核查和编辑（三方管径互不吻合，禁止自动更改或转移旧 B；请人工核实规划依据与现场勘测后选定具体处置方案）",
+                        HelpSolution = "三方管径互不吻合，禁止自动更改或转移上版管线；请人工核实规划依据与现场勘测后，在右键菜单【指定维护方案】中选定入库方案",
                         EffectiveCandidates = candidates
                     };
                 }
@@ -142,7 +142,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                     ErrorCode = MaintenanceRuleEngine.ErrorRuleConflictOrUncovered,
                     ObjectiveReason =
                         $"[{MaintenanceRuleEngine.ErrorRuleConflictOrUncovered}] 规划新建管 A[{a.Handle}]({a.Diameter.FormatDisplayText()}) > 同路由勘测 C[{context.MatchedC.Handle}]({context.MatchedC.Diameter.FormatDisplayText()})：规划未实施或未完全实施",
-                    HelpSolution = "系统不自动将其改写为规划改建；请人工核实该新建管与现状勘测管关系，手工选择是否按需新增入库",
+                    HelpSolution = "系统不自动将其改写为规划改建；请人工核实该新建管与现状勘测管关系，在右键菜单【指定维护方案】中选定入库方案",
                     EffectiveCandidates = candidates
                 };
             }
@@ -156,7 +156,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                     ErrorCode = MaintenanceRuleEngine.ErrorRuleConflictOrUncovered,
                     ObjectiveReason =
                         $"[{MaintenanceRuleEngine.ErrorRuleConflictOrUncovered}] {MaintenanceRuleEngine.FormatFactSummary(context)}，未命中九类标准规则",
-                    HelpSolution = "点击行查看三方属性对比详情，人工核实同路由配对关系或手工选定处置动作",
+                    HelpSolution = "点击行查看三方属性对比详情，可在右键菜单确认配对关系或通过【指定维护方案】选定入库方案",
                     EffectiveCandidates = candidates
                 };
             }

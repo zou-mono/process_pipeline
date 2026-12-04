@@ -524,7 +524,7 @@ namespace process_pipeline.Core.Maintenance
 
                 // 5.4 执行规则引擎评估并封装 CheckIssueItem
                 RuleEvaluationResult eval = _ruleEngine.Evaluate(routeCtx, profile.SpecialtyCode);
-                ApplySelectedCaseOverride(eval, userOverride);
+                ApplySelectedCaseOverride(eval, userOverride, specialtyCode);
 
                 Point3d repLocation = GetMidPointOfLineString(planInfo.Polyline.Geometry);
                 preconditionTextByPipeId.TryGetValue(planInfo.PipeId, out PipeAttachmentMatchItem preTextItem);
@@ -654,7 +654,7 @@ namespace process_pipeline.Core.Maintenance
 
             ApplyUserOverrideToContext(payload.MatchContext, payload.UserOverride, payload.ClaimedPreviousBByHandle);
             RuleEvaluationResult eval = _ruleEngine.Evaluate(payload.MatchContext, payload.SpecialtyCode);
-            ApplySelectedCaseOverride(eval, payload.UserOverride);
+            ApplySelectedCaseOverride(eval, payload.UserOverride, payload.SpecialtyCode);
 
             payload.Evaluation = eval;
             issueItem.Status = eval.RecommendedStatus;
@@ -759,9 +759,14 @@ namespace process_pipeline.Core.Maintenance
                 return;
 
             PipeFeature planA = payload.MatchContext?.PlanA;
+            bool isBoxCulvertPlanA =
+                planA?.Diameter != null &&
+                planA.Diameter.RawWidth.HasValue && planA.Diameter.RawWidth.Value > 1e-3 &&
+                planA.Diameter.RawHeight.HasValue && planA.Diameter.RawHeight.Value > 1e-3;
             bool isMissingPlanDiameter =
                 eval.RecommendedStatus == IssueReviewStatus.Pending &&
                 string.Equals(eval.ErrorCode, MaintenanceRuleEngine.ErrorUncomparableDiameter, StringComparison.OrdinalIgnoreCase) &&
+                !isBoxCulvertPlanA &&
                 (planA?.Diameter == null || !planA.Diameter.IsComparableCircular || !planA.Diameter.WidthMm.HasValue);
 
             bool isUnknownPlanCategory =
@@ -908,26 +913,46 @@ namespace process_pipeline.Core.Maintenance
             }
         }
 
-        private static void ApplySelectedCaseOverride(RuleEvaluationResult eval, MaintenanceUserOverride ov)
+        private void ApplySelectedCaseOverride(RuleEvaluationResult eval, MaintenanceUserOverride ov, string specialtyCode)
         {
-            if (eval == null || ov == null || string.IsNullOrWhiteSpace(ov.SelectedCaseId) || eval.Candidates == null)
+            if (eval == null || ov == null || string.IsNullOrWhiteSpace(ov.SelectedCaseId))
                 return;
 
-            // 仅当错误为 E005（规则交叉冲突）且用户在候选列表中手工指定了唯一方案时，解除冲突进入待复核（ToRecheck）
-            if (eval.ErrorCode == MaintenanceRuleEngine.ErrorRuleConflictOrUncovered)
+            // 支持对 E005（规则交叉 / 三方冲突 / 未命中标准规则）以及 E001（非圆管渠箱等不可比断面）进行人工选定处置方案（BUG-23）
+            bool allowManualCase =
+                string.Equals(eval.ErrorCode, MaintenanceRuleEngine.ErrorRuleConflictOrUncovered, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(eval.ErrorCode, MaintenanceRuleEngine.ErrorUncomparableDiameter, StringComparison.OrdinalIgnoreCase);
+
+            if (!allowManualCase)
+                return;
+
+            string targetCaseId = ov.SelectedCaseId.Trim();
+            ReviewCaseCandidate chosen = eval.Candidates?.FirstOrDefault(c =>
+                string.Equals(c.CaseId, targetCaseId, StringComparison.OrdinalIgnoreCase));
+
+            if (chosen == null && eval.MatchContext != null)
             {
-                ReviewCaseCandidate chosen = eval.Candidates.FirstOrDefault(c =>
-                    string.Equals(c.CaseId, ov.SelectedCaseId.Trim(), StringComparison.OrdinalIgnoreCase));
+                var manualCands = _ruleEngine.BuildManualOverrideCandidates(eval.MatchContext, specialtyCode);
+                chosen = manualCands.FirstOrDefault(c =>
+                    string.Equals(c.CaseId, targetCaseId, StringComparison.OrdinalIgnoreCase));
                 if (chosen != null)
                 {
-                    eval.PrimaryRecommendation = chosen;
-                    eval.ErrorCode = string.Empty;
-                    eval.RecommendedStatus = IssueReviewStatus.ToRecheck;
-                    eval.ObjectiveDescription =
-                        $"[{chosen.CaseId} 人工选定->{chosen.PlanResultCategory}] {MaintenanceRuleEngine.FormatFactSummary(eval.MatchContext)}";
-                    eval.HelpSolution =
-                        $"已人工选定执行 {chosen.FormatActionPreview()}；右键点击‘确认并执行推荐方案’完成双图落盘";
+                    if (eval.Candidates == null)
+                        eval.Candidates = new List<ReviewCaseCandidate>();
+                    if (!eval.Candidates.Any(c => string.Equals(c.CaseId, chosen.CaseId, StringComparison.OrdinalIgnoreCase)))
+                        eval.Candidates.Add(chosen);
                 }
+            }
+
+            if (chosen != null)
+            {
+                eval.PrimaryRecommendation = chosen;
+                eval.ErrorCode = string.Empty;
+                eval.RecommendedStatus = IssueReviewStatus.ToRecheck;
+                eval.ObjectiveDescription =
+                    $"[{chosen.CaseId} 人工选定->{chosen.PlanResultCategory}] {MaintenanceRuleEngine.FormatFactSummary(eval.MatchContext)}";
+                eval.HelpSolution =
+                    $"已人工选定执行 {chosen.FormatActionPreview()}；右键点击‘确认并执行推荐方案’完成双图落盘";
             }
         }
 

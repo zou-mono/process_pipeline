@@ -1373,6 +1373,16 @@
                 <MenuItem Header="{Binding MaintOption3Header}"
                           Command="{Binding MaintOption3Command}"
                           Visibility="{Binding MaintOption3Visibility}"/>
+                <MenuItem Header="指定维护方案"
+                          ItemsSource="{Binding ManualMaintCaseOptions}"
+                          Visibility="{Binding ManualMaintCaseMenuVisibility}">
+                  <MenuItem.ItemContainerStyle>
+                    <Style TargetType="MenuItem" BasedOn="{StaticResource CadMenuItemStyle}">
+                      <Setter Property="Header" Value="{Binding Header}"/>
+                      <Setter Property="Command" Value="{Binding SelectCommand}"/>
+                    </Style>
+                  </MenuItem.ItemContainerStyle>
+                </MenuItem>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding MaintenanceSeparatorVisibility}" />
                 <!-- 人工判定状态切换区：根据当前树节点与选中行状态动态展示可切换的目标状态 -->
                 <MenuItem Header="人工判定：标记为【待核查】"

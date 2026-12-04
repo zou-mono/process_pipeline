@@ -6624,6 +6624,7 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(MaintOption2Header));
             OnPropertyChanged(nameof(MaintOption3Visibility));
             OnPropertyChanged(nameof(MaintOption3Header));
+            RefreshManualMaintCaseMenuState();
             OnPropertyChanged(nameof(MaintenanceSeparatorVisibility));
             OnPropertyChanged(nameof(MarkPendingMenuVisibility));
             OnPropertyChanged(nameof(MarkToRecheckMenuVisibility));
@@ -6662,7 +6663,25 @@ namespace process_pipeline.Forms
         // ============================================================
         // Stage 8 Commit 8.10：市政管线“一张图”动态维护上下文感知菜单、人机确认与双图执行闭环
         // ============================================================
+        public sealed class ManualMaintCaseOptionVm
+        {
+            public string Header { get; }
+            public string CaseId { get; }
+            public ICommand SelectCommand { get; }
+
+            public ManualMaintCaseOptionVm(string header, string caseId, Action execute)
+            {
+                Header = header;
+                CaseId = caseId;
+                SelectCommand = new RelayCommand(_ => execute?.Invoke());
+            }
+        }
+
         private readonly RouteCandidateMatcher _maintReevaluator = new RouteCandidateMatcher();
+        private readonly MaintenanceRuleEngine _manualCaseBuilder = new MaintenanceRuleEngine();
+        private readonly ObservableCollection<ManualMaintCaseOptionVm> _manualMaintCaseOptions =
+            new ObservableCollection<ManualMaintCaseOptionVm>();
+        public ObservableCollection<ManualMaintCaseOptionVm> ManualMaintCaseOptions => _manualMaintCaseOptions;
 
         public IReadOnlyList<PipeRowVm> GetExecutableMaintenanceRows()
         {
@@ -6825,12 +6844,79 @@ namespace process_pipeline.Forms
         public System.Windows.Visibility MaintOption3Visibility => GetDynamicMaintOptions().Count > 2 ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
         public string MaintOption3Header => GetDynamicMaintOptions().Count > 2 ? GetDynamicMaintOptions()[2].Label : string.Empty;
 
+        /// <summary>
+        /// 获取当前单选 CHKRULE 记录的手工指定处置方案候选列表（面向 E001 非圆管如 1D1、E005 零候选/三方冲突及已人工选定改选场景，BUG-23）。
+        /// </summary>
+        public IReadOnlyList<ReviewCaseCandidate> GetManualMaintCaseCandidates(out PipeRowVm targetRow)
+        {
+            targetRow = null;
+            var rows = GetPendingOrActiveMaintenanceRows();
+            if (rows.Count != 1)
+                return Array.Empty<ReviewCaseCandidate>();
+
+            PipeRowVm singleRow = rows[0];
+            var mp = singleRow.SourceIssue.RulePayload as MaintenanceIssuePayload;
+            if (mp?.MatchContext == null)
+                return Array.Empty<ReviewCaseCandidate>();
+
+            // 若因前置 CHKCUR（未知图层）或 CHKATTR（缺文字标注）被短路，保持前置修复透传，不混出手工 CASE 菜单
+            if (!string.IsNullOrWhiteSpace(mp.PreconditionStage))
+                return Array.Empty<ReviewCaseCandidate>();
+
+            string errCode = mp.Evaluation?.ErrorCode ?? string.Empty;
+            int evalCandCount = mp.Evaluation?.Candidates?.Count ?? 0;
+            bool isNonPreconditionE001 = string.Equals(errCode, MaintenanceRuleEngine.ErrorUncomparableDiameter, StringComparison.OrdinalIgnoreCase);
+            bool isZeroOrThreeWayE005 =
+                string.Equals(errCode, MaintenanceRuleEngine.ErrorRuleConflictOrUncovered, StringComparison.OrdinalIgnoreCase) &&
+                (evalCandCount == 0 ||
+                 (mp.Evaluation?.ObjectiveDescription != null &&
+                  mp.Evaluation.ObjectiveDescription.Contains("三方管径冲突")));
+            bool isAlreadyManuallySelected = !string.IsNullOrWhiteSpace(mp.UserOverride?.SelectedCaseId);
+
+            if (!isNonPreconditionE001 && !isZeroOrThreeWayE005 && !isAlreadyManuallySelected)
+                return Array.Empty<ReviewCaseCandidate>();
+
+            var candidates = _manualCaseBuilder.BuildManualOverrideCandidates(mp.MatchContext, mp.SpecialtyCode);
+            if (candidates.Count == 0)
+                return Array.Empty<ReviewCaseCandidate>();
+
+            targetRow = singleRow;
+            return candidates;
+        }
+
+        public System.Windows.Visibility ManualMaintCaseMenuVisibility =>
+            GetManualMaintCaseCandidates(out _).Count > 0
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        private void RefreshManualMaintCaseMenuState()
+        {
+            _manualMaintCaseOptions.Clear();
+            var candidates = GetManualMaintCaseCandidates(out PipeRowVm singleRow);
+            if (singleRow != null && candidates.Count > 0)
+            {
+                foreach (ReviewCaseCandidate cand in candidates)
+                {
+                    string cid = cand.CaseId;
+                    string label = !string.IsNullOrWhiteSpace(cand.CaseTitle)
+                        ? cand.CaseTitle
+                        : $"{cand.CaseId}：{cand.PlanResultCategory}";
+                    _manualMaintCaseOptions.Add(new ManualMaintCaseOptionVm(
+                        label,
+                        cid,
+                        () => SelectConflictCase(cid, singleRow)));
+                }
+            }
+            OnPropertyChanged(nameof(ManualMaintCaseMenuVisibility));
+        }
+
         public System.Windows.Visibility MaintenanceSeparatorVisibility =>
             (ExecuteMaintenanceMenuVisibility == System.Windows.Visibility.Visible ||
              ConfirmNoBAndNoCMenuVisibility == System.Windows.Visibility.Visible ||
              ConfirmNoPreviousBMenuVisibility == System.Windows.Visibility.Visible ||
              ConfirmNoSurveyCMenuVisibility == System.Windows.Visibility.Visible ||
-             MaintOption1Visibility == System.Windows.Visibility.Visible)
+             MaintOption1Visibility == System.Windows.Visibility.Visible ||
+             ManualMaintCaseMenuVisibility == System.Windows.Visibility.Visible)
                 ? System.Windows.Visibility.Visible
                 : System.Windows.Visibility.Collapsed;
 

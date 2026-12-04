@@ -95,6 +95,7 @@ namespace Cad.Plugin
             RunCase("BUG-20 原生 Undo 序号树分支回放、增量缓存零重读与 PIPEATTR 原地热刷新等价性校验", TestBug20UnifiedUndoJournalAndFastIncrementalRefresh);
             RunCase("BUG-21 CHKFLOW 已修复行与 CHKQUAL 行严格禁止误露翻转管线流向菜单校验", TestBug21ReverseFlowMenuPositiveWhitelist);
             RunCase("BUG-22 孤立/超距文字标注(13E/AD)一键删除、关联最近管线与完整 Undo/Redo 校验", TestBug22OrphanTextDeleteAndLinkWithUndoRedo);
+            RunCase("BUG-23 CHKRULE E001 非圆管(1D1)与 E005 零候选三方冲突手工指定处置方案执行及 Undo/Redo 校验", TestBug23ManualMaintCaseForNonCircularE001AndZeroCandE005);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -4784,6 +4785,169 @@ namespace Cad.Plugin
                         $"Undo 反向关联后管线 [{nearestPipeH}] 的 PIPE_TEXT_LINK 应清除，实际='{linkedH}'");
                     tr.Commit();
                 }
+
+                DocumentSessionManager.RemoveSession(workDb);
+            }
+        }
+
+        private static void TestBug23ManualMaintCaseForNonCircularE001AndZeroCandE005()
+        {
+            string newDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+            string surveyDwgPath = ResolveDataFilePath("勘测管.dwg");
+
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(newDwgPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                workDb.CloseInput(true);
+
+                var session = DocumentSessionManager.GetOrCreateSession(workDb);
+                session.ClearAll();
+
+                var wsProfile = CadConfig.Maintenance.GetSpecialtyProfile("WS");
+                session.DatasetContext.PreviousDataSource = new process_pipeline.Core.DataSource.DataSourceDescriptor
+                {
+                    Kind = process_pipeline.Core.DataSource.DataSourceKind.ExternalDwgFile,
+                    FilePath = prevDwgPath,
+                    PipeLayers = new List<string>(wsProfile.PreviousPipeLayers),
+                    AttachmentLayers = new List<string> { wsProfile.AttributeLayer }
+                };
+                session.DatasetContext.SurveyDataSource = new process_pipeline.Core.DataSource.DataSourceDescriptor
+                {
+                    Kind = process_pipeline.Core.DataSource.DataSourceKind.ExternalDwgFile,
+                    FilePath = surveyDwgPath,
+                    PipeLayers = new List<string> { "勘测管" }
+                };
+
+                var mainVm = new MainCheckWindowViewModel();
+                var maintOption = mainVm.AvailableSingleRules.First(r => r.RuleId == "MaintainPipe");
+                mainVm.SelectedSingleRule = maintOption;
+                var checkItems = mainVm.ExecuteRunSingleCheck(workDb, null, showPalette: false);
+                AssertTrue(checkItems != null && checkItems.Count > 0, "CHKRULE 应产出动态维护核查项");
+
+                var issue1D1 = checkItems.FirstOrDefault(i =>
+                    string.Equals(i.TargetHandle, "1D1", StringComparison.OrdinalIgnoreCase));
+                AssertTrue(issue1D1 != null, "样图 CHKRULE 应检出 1D1（同路由 3000x3000 矩形渠箱）");
+                var mp1D1 = issue1D1.RulePayload as process_pipeline.Core.Maintenance.MaintenanceIssuePayload;
+                AssertTrue(mp1D1 != null &&
+                           issue1D1.Status == process_pipeline.Models.IssueReviewStatus.Pending &&
+                           string.Equals(mp1D1.Evaluation?.ErrorCode, process_pipeline.Core.Maintenance.Rules.MaintenanceRuleEngine.ErrorUncomparableDiameter, StringComparison.OrdinalIgnoreCase) &&
+                           string.IsNullOrEmpty(mp1D1.PreconditionStage),
+                    $"1D1 应为非前置 E001 Pending，实际 Status={issue1D1.Status}, Err={mp1D1?.Evaluation?.ErrorCode}, Pre={mp1D1?.PreconditionStage}");
+
+                // 同步校验前置缺标注 E001 行（如 105）不得误露手工 CASE 菜单
+                var issuePrecond = checkItems.FirstOrDefault(i =>
+                    i.RulePayload is process_pipeline.Core.Maintenance.MaintenanceIssuePayload p &&
+                    string.Equals(p.PreconditionStage, process_pipeline.Commands.MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase));
+                AssertTrue(issuePrecond != null, "样图应存在前置 CHKATTR 短路的 CHKRULE 行");
+
+                var rowPrecond = mainVm.Rows.First(r => r.SourceIssue.IssueId == issuePrecond.IssueId);
+                mainVm.SetSelectedRows(new[] { rowPrecond }, syncCadSelection: false);
+                AssertTrue(mainVm.ManualMaintCaseMenuVisibility == System.Windows.Visibility.Collapsed,
+                    "BUG-23: 前置缺文字标注(PreconditionStage=MatchGroup)行不得误露手工指定处置方案菜单");
+
+                // 1. 选中 1D1：验证右键“手工指定处置方案”二级菜单可见且有真实可选 CASE
+                var row1D1 = mainVm.Rows.First(r => r.SourceIssue.IssueId == issue1D1.IssueId);
+                string origLayer1D1 = row1D1.SourceIssue.LayerName;
+                mainVm.SetSelectedRows(new[] { row1D1 }, syncCadSelection: false);
+                AssertTrue(mainVm.ManualMaintCaseMenuVisibility == System.Windows.Visibility.Visible &&
+                           mainVm.ManualMaintCaseOptions.Count >= 2,
+                    $"BUG-23: 1D1 应露出手工指定处置方案二级菜单（>=2项），实际 Vis={mainVm.ManualMaintCaseMenuVisibility}, Count={mainVm.ManualMaintCaseOptions.Count}");
+
+                // 选择不修改上版磁盘 B.dwg 的安全方案（CASE-01 / CASE-02 / CASE-05 / CASE-09）进行闭环执行与 Undo 验证
+                var safeOpt = mainVm.ManualMaintCaseOptions.FirstOrDefault(o =>
+                    o.CaseId == "CASE-01" || o.CaseId == "CASE-02" || o.CaseId == "CASE-05" || o.CaseId == "CASE-09")
+                    ?? mainVm.ManualMaintCaseOptions[0];
+
+                mainVm.SelectConflictCase(safeOpt.CaseId, row1D1);
+                AssertTrue(row1D1.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.ToRecheck,
+                    $"人工选定 {safeOpt.CaseId} 后 1D1 应进入 ToRecheck，实际={row1D1.SourceIssue.Status}");
+                AssertTrue(mainVm.ExecuteMaintenanceMenuVisibility == System.Windows.Visibility.Visible &&
+                           mp1D1.ResolveSelectedCandidate()?.CaseId == safeOpt.CaseId,
+                    $"人工选定后 1D1 应启用确认并执行推荐方案菜单，实际 Vis={mainVm.ExecuteMaintenanceMenuVisibility}");
+
+                // 执行推荐方案并验证可逆 Undo（仅修改内存 workDb，不触碰样图磁盘文件）
+                var receipts = mainVm.ExecuteSelectedMaintenanceCases(workDb);
+                AssertTrue(receipts != null && receipts.Count == 1 && receipts[0].Succeeded,
+                    $"1D1 执行人工选定方案 [{safeOpt.CaseId}] 应成功，实际={receipts?.FirstOrDefault()?.Message}");
+                AssertTrue(row1D1.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Resolved,
+                    "1D1 执行方案后应归档至 Resolved");
+
+                mainVm.ExecuteUndo();
+                AssertTrue(row1D1.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.ToRecheck,
+                    $"Undo 执行方案后 1D1 应回滚至 ToRecheck，实际={row1D1.SourceIssue.Status}");
+                using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                {
+                    var ent1D1 = (Entity)tr.GetObject(issue1D1.TargetObjectId, OpenMode.ForRead);
+                    AssertTrue(string.Equals(ent1D1.Layer, origLayer1D1, StringComparison.OrdinalIgnoreCase),
+                        $"Undo 后 1D1 图层应还原为 '{origLayer1D1}'，实际='{ent1D1.Layer}'");
+                    tr.Commit();
+                }
+
+                // 2. 合成 E005 零候选场景（规划新建 A=DN800 > 勘测 C=DN500，无 B）验证手工指定处置方案
+                var engine = new process_pipeline.Core.Maintenance.Rules.MaintenanceRuleEngine();
+                var synthCtx = new process_pipeline.Core.Maintenance.Domain.RouteMatchContext
+                {
+                    ReviewId = "SYNTH_E005_ZERO",
+                    PlanA = new process_pipeline.Core.Maintenance.Domain.PipeFeature
+                    {
+                        Handle = "9999",
+                        Role = process_pipeline.Core.Maintenance.PipeSourceRole.PlanA,
+                        PlanCategory = process_pipeline.Core.Maintenance.Domain.PlanPipeCategory.PlanNew,
+                        LayerName = "3-污水管-2025新建",
+                        GeometryLengthMeters = 50.0,
+                        Diameter = process_pipeline.Core.Maintenance.DiameterNormalizer.Normalize("DN800")
+                    },
+                    MatchModeB = process_pipeline.Core.Maintenance.Domain.MatchConfirmationMode.ConfirmedNoneExists,
+                    MatchedC = new process_pipeline.Core.Maintenance.Domain.PipeFeature
+                    {
+                        Handle = "C888",
+                        Role = process_pipeline.Core.Maintenance.PipeSourceRole.SurveyC,
+                        Diameter = process_pipeline.Core.Maintenance.DiameterNormalizer.Normalize("500")
+                    },
+                    MatchModeC = process_pipeline.Core.Maintenance.Domain.MatchConfirmationMode.ConfirmedSpecificTarget
+                };
+
+                var synthEval = engine.Evaluate(synthCtx, "WS");
+                AssertTrue(synthEval.ErrorCode == process_pipeline.Core.Maintenance.Rules.MaintenanceRuleEngine.ErrorRuleConflictOrUncovered &&
+                           synthEval.Candidates.Count == 0,
+                    $"合成场景应触发 E005 零候选，实际 Err={synthEval.ErrorCode}, Cand={synthEval.Candidates.Count}");
+
+                var synthPayload = new process_pipeline.Core.Maintenance.MaintenanceIssuePayload
+                {
+                    SpecialtyCode = "WS",
+                    MatchContext = synthCtx,
+                    Evaluation = synthEval,
+                    UserOverride = new process_pipeline.Core.Maintenance.MaintenanceUserOverride()
+                };
+                var synthIssue = new process_pipeline.Models.CheckIssueItem
+                {
+                    IssueId = "MaintainPipe:9999:0",
+                    RuleId = process_pipeline.Commands.MaintainPipeService.DefaultRuleId,
+                    RuleName = "业务规则核查",
+                    Status = process_pipeline.Models.IssueReviewStatus.Pending,
+                    TargetHandle = "9999",
+                    LayerName = "3-污水管-2025新建",
+                    Description = synthEval.ObjectiveDescription,
+                    Remark = synthEval.ObjectiveDescription,
+                    Solution = synthEval.HelpSolution,
+                    RulePayload = synthPayload
+                };
+
+                var synthVm = new MainCheckWindowViewModel();
+                synthVm.UpdateFromIssueItems(new[] { synthIssue }, isIncremental: false);
+                var synthRow = synthVm.Rows.First();
+                synthVm.SetSelectedRows(new[] { synthRow }, syncCadSelection: false);
+
+                AssertTrue(synthVm.ManualMaintCaseMenuVisibility == System.Windows.Visibility.Visible &&
+                           synthVm.ManualMaintCaseOptions.Any(o => o.CaseId == "CASE-05") &&
+                           synthVm.ManualMaintCaseOptions.Any(o => o.CaseId == "CASE-09"),
+                    $"E005 零候选行应展示手工指定处置方案（含 CASE-05/CASE-09），实际数量={synthVm.ManualMaintCaseOptions.Count}");
+
+                synthVm.SelectConflictCase("CASE-05", synthRow);
+                AssertTrue(synthRow.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.ToRecheck &&
+                           synthPayload.ResolveSelectedCandidate()?.CaseId == "CASE-05",
+                    $"E005 零候选人工选定 CASE-05 后应进入 ToRecheck，实际={synthRow.SourceIssue.Status}");
 
                 DocumentSessionManager.RemoveSession(workDb);
             }
