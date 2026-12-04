@@ -802,9 +802,11 @@ namespace process_pipeline.Forms
         public ICommand ReverseSelectedPipeCommand { get; }
         public ICommand ResolveFlowWithSameArrowCommand { get; }
         public ICommand ResolveFlowWithReverseArrowCommand { get; }
+        public ICommand UnlinkFlowArrowCommand { get; }
         public ICommand BindSelectedGroupCommand { get; }
         public ICommand LinkSingleDirectTextCommand { get; }
         public ICommand PickTextAnnotationToLinkCommand { get; }
+        public ICommand UnlinkTextAnnotationCommand { get; }
         public ICommand MoveToRecommendedPlanLayerCommand { get; }
         public ICommand EraseSelectedPlanEntitiesCommand { get; }
         public ICommand ExecuteSelectedMaintenanceCommand { get; }
@@ -1017,9 +1019,11 @@ namespace process_pipeline.Forms
             ReverseSelectedPipeCommand = new RelayCommand(_ => ReverseSelectedPipe(), _ => CanReverseSelectedPipe());
             ResolveFlowWithSameArrowCommand = new RelayCommand(_ => ResolveSelectedFlowArrowConflict(useReverseArrow: false), _ => CanResolveSelectedFlowConflict());
             ResolveFlowWithReverseArrowCommand = new RelayCommand(_ => ResolveSelectedFlowArrowConflict(useReverseArrow: true), _ => CanResolveSelectedFlowConflict());
+            UnlinkFlowArrowCommand = new RelayCommand(_ => UnlinkSelectedPipesFlowArrow(), _ => CanUnlinkSelectedFlowArrow());
             BindSelectedGroupCommand = new RelayCommand(_ => BindSelectedPipeGroups(), _ => CanBindSelectedGroup());
             LinkSingleDirectTextCommand = new RelayCommand(_ => ExecuteLinkSingleDirectText(), _ => GetSingleRowTextAnnotationCandidates().Count == 1);
-            PickTextAnnotationToLinkCommand = new RelayCommand(_ => RunInCadCommandContext(() => ExecutePickTextAnnotationToLink()), _ => GetLinkablePlanningTextPipeRows().Count > 0);
+            PickTextAnnotationToLinkCommand = new RelayCommand(_ => RunInCadCommandContext(() => ExecutePickTextAnnotationToLink()), _ => GetPickablePlanningTextPipeRows().Count > 0);
+            UnlinkTextAnnotationCommand = new RelayCommand(_ => UnlinkSelectedPipesTextAnnotation(), _ => CanUnlinkSelectedTextAnnotation());
             MoveToRecommendedPlanLayerCommand = new RelayCommand(_ => ExecuteMoveToRecommendedPlanLayer(), _ => CanMoveToRecommendedPlanLayer());
             EraseSelectedPlanEntitiesCommand = new RelayCommand(_ => ExecuteEraseSelectedPlanEntities(), _ => CanEraseSelectedPlanEntities());
             ExecuteSelectedMaintenanceCommand = new RelayCommand(_ => ExecuteSelectedMaintenanceCases(), _ => GetExecutableMaintenanceRows().Count > 0);
@@ -1780,8 +1784,20 @@ namespace process_pipeline.Forms
         public System.Windows.Visibility ResolveFlowConflictMenuVisibility =>
             CanResolveSelectedFlowConflict() ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
 
+        public System.Windows.Visibility UnlinkFlowArrowMenuVisibility =>
+            CanUnlinkSelectedFlowArrow() ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+
+        public string UnlinkFlowArrowMenuHeader
+        {
+            get
+            {
+                int count = GetUnlinkableFlowArrowPipeRows().Count;
+                return count > 1 ? $"批量解除关联流向箭头 (共 {count} 条)" : "解除关联流向箭头";
+            }
+        }
+
         public System.Windows.Visibility FlowArrowFixSeparatorVisibility =>
-            (CanReverseSelectedPipe() || CanResolveSelectedFlowConflict())
+            (CanReverseSelectedPipe() || CanResolveSelectedFlowConflict() || CanUnlinkSelectedFlowArrow())
                 ? System.Windows.Visibility.Visible
                 : System.Windows.Visibility.Collapsed;
 
@@ -3925,8 +3941,74 @@ namespace process_pipeline.Forms
                 ? System.Windows.Visibility.Visible
                 : System.Windows.Visibility.Collapsed;
 
+        /// <summary>
+        /// 获取当前右键目标行中已通过 XData（PIPE_TEXT_LINK 或兼容旧 PIPE_CHECK_LINK 指向文字）持久化关联了文字标注的规划管线行（BUG-16）。
+        /// </summary>
+        public IReadOnlyList<PipeRowVm> GetUnlinkableTextPipeRows()
+        {
+            var candidates = GetActionTargetRows()
+                .Where(r => r?.SourceIssue != null &&
+                            !r.TargetObjectId.IsNull &&
+                            r.TargetObjectId.IsValid &&
+                            !r.TargetObjectId.IsErased &&
+                            IsLinkablePlanningTextRow(r))
+                .ToList();
+            if (candidates.Count == 0)
+                return Array.Empty<PipeRowVm>();
+
+            AcadDb.Database db = candidates[0].TargetObjectId.Database ?? _activeDatabase;
+            if (db == null || db.IsDisposed)
+                return Array.Empty<PipeRowVm>();
+
+            var result = new List<PipeRowVm>(candidates.Count);
+            try
+            {
+                using (var tr = db.TransactionManager.StartOpenCloseTransaction())
+                {
+                    foreach (var row in candidates)
+                    {
+                        if (row.TargetObjectId.Database != db)
+                            continue;
+                        var ent = tr.GetObject(row.TargetObjectId, AcadDb.OpenMode.ForRead, false) as AcadDb.Entity;
+                        if (ent == null || ent.IsErased)
+                            continue;
+                        string linked = PipeSpatialMatcher.ReadVerifiedTextLinkedHandleFromXData(db, tr, ent, out _);
+                        if (!string.IsNullOrWhiteSpace(linked))
+                        {
+                            result.Add(row);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略事务只读探测异常
+            }
+
+            return result;
+        }
+
+        public bool CanUnlinkSelectedTextAnnotation() => GetUnlinkableTextPipeRows().Count > 0;
+
+        /// <summary>
+        /// 获取支持“图面拾取标注关联 / 改绑”的规划管线行（含未归档行及已关联的【已修复】行，支持一步改绑）。
+        /// </summary>
+        public IReadOnlyList<PipeRowVm> GetPickablePlanningTextPipeRows()
+        {
+            var list = GetLinkablePlanningTextPipeRows().ToList();
+            var seen = new HashSet<ObjectId>(list.Select(r => r.TargetObjectId));
+            foreach (var r in GetUnlinkableTextPipeRows())
+            {
+                if (seen.Add(r.TargetObjectId))
+                {
+                    list.Add(r);
+                }
+            }
+            return list;
+        }
+
         public System.Windows.Visibility PickTextLinkMenuVisibility =>
-            GetLinkablePlanningTextPipeRows().Count > 0
+            GetPickablePlanningTextPipeRows().Count > 0
                 ? System.Windows.Visibility.Visible
                 : System.Windows.Visibility.Collapsed;
 
@@ -3934,19 +4016,82 @@ namespace process_pipeline.Forms
         {
             get
             {
-                var rows = GetLinkablePlanningTextPipeRows();
+                var rows = GetPickablePlanningTextPipeRows();
                 if (rows.Count > 1)
                     return $"图面拾取标注批量关联 (共 {rows.Count} 条)...";
-                return GetSingleRowTextAnnotationCandidates().Count > 0
+                return (GetSingleRowTextAnnotationCandidates().Count > 0 || CanUnlinkSelectedTextAnnotation())
                     ? "图面拾取其他标注关联..."
                     : "图面拾取标注关联...";
             }
         }
 
-        public System.Windows.Visibility TextLinkSeparatorVisibility =>
-            GetLinkablePlanningTextPipeRows().Count > 0
+        public System.Windows.Visibility UnlinkTextAnnotationMenuVisibility =>
+            CanUnlinkSelectedTextAnnotation()
                 ? System.Windows.Visibility.Visible
                 : System.Windows.Visibility.Collapsed;
+
+        public string UnlinkTextAnnotationMenuHeader
+        {
+            get
+            {
+                int count = GetUnlinkableTextPipeRows().Count;
+                return count > 1 ? $"批量解除关联标注 (共 {count} 条)" : "解除关联标注";
+            }
+        }
+
+        public System.Windows.Visibility TextLinkSeparatorVisibility =>
+            (GetPickablePlanningTextPipeRows().Count > 0 || CanUnlinkSelectedTextAnnotation())
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        /// <summary>
+        /// 获取当前右键目标行中已通过 XData（PIPE_FLOW_ARROW）持久化关联了流向箭头的 CHKFLOW 管线行（BUG-16）。
+        /// </summary>
+        public IReadOnlyList<PipeRowVm> GetUnlinkableFlowArrowPipeRows()
+        {
+            var candidates = GetActionTargetRows()
+                .Where(r => r?.SourceIssue != null &&
+                            string.Equals(r.SourceIssue.RuleId, FlowArrowService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                            !r.TargetObjectId.IsNull &&
+                            r.TargetObjectId.IsValid &&
+                            !r.TargetObjectId.IsErased)
+                .ToList();
+            if (candidates.Count == 0)
+                return Array.Empty<PipeRowVm>();
+
+            AcadDb.Database db = candidates[0].TargetObjectId.Database ?? _activeDatabase;
+            if (db == null || db.IsDisposed)
+                return Array.Empty<PipeRowVm>();
+
+            var result = new List<PipeRowVm>(candidates.Count);
+            try
+            {
+                using (var tr = db.TransactionManager.StartOpenCloseTransaction())
+                {
+                    foreach (var row in candidates)
+                    {
+                        if (row.TargetObjectId.Database != db)
+                            continue;
+                        var ent = tr.GetObject(row.TargetObjectId, AcadDb.OpenMode.ForRead, false) as AcadDb.Entity;
+                        if (ent == null || ent.IsErased)
+                            continue;
+                        string pinned = FlowArrowService.ReadLinkedArrowHandleFromXData(ent);
+                        if (!string.IsNullOrWhiteSpace(pinned))
+                        {
+                            result.Add(row);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略只读探测异常
+            }
+
+            return result;
+        }
+
+        public bool CanUnlinkSelectedFlowArrow() => GetUnlinkableFlowArrowPipeRows().Count > 0;
 
         private static string FormatTextCandidateSummary(TextAnnotationCandidate cand, bool includeDistance)
         {
@@ -3986,6 +4131,8 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(SubmenuTextLinkVisibility));
             OnPropertyChanged(nameof(PickTextLinkMenuVisibility));
             OnPropertyChanged(nameof(PickTextLinkMenuHeader));
+            OnPropertyChanged(nameof(UnlinkTextAnnotationMenuVisibility));
+            OnPropertyChanged(nameof(UnlinkTextAnnotationMenuHeader));
             OnPropertyChanged(nameof(TextLinkSeparatorVisibility));
         }
 
@@ -4000,7 +4147,7 @@ namespace process_pipeline.Forms
 
         private void ExecutePickTextAnnotationToLink()
         {
-            var rows = GetLinkablePlanningTextPipeRows();
+            var rows = GetPickablePlanningTextPipeRows();
             if (rows.Count == 0 || ConfigManager.IsHeadlessOrSuppressedUi)
                 return;
 
@@ -4049,7 +4196,7 @@ namespace process_pipeline.Forms
                 return;
             }
 
-            var targetRows = GetLinkablePlanningTextPipeRows();
+            var targetRows = GetPickablePlanningTextPipeRows();
             if (targetRows.Count == 0)
                 return;
 
@@ -4177,6 +4324,114 @@ namespace process_pipeline.Forms
                     ? $"已关联管线 [{targetRows[0].Id}] 至共享文字标注 {textDesc}，并归档至【已修复】"
                     : $"已批量关联 {batchItems.Count} 条管线至共享文字标注 {textDesc}，并归档至【已修复】";
             }
+        }
+
+        /// <summary>
+        /// 解除当前选中规划管线（单条或多条）的文字标注持久化关联（清除 PIPE_TEXT_LINK / 兼容旧 PIPE_CHECK_LINK），
+        /// 立即重检恢复至【待核查】并同步刷新 CHKRULE 与属性编辑面板，支持 Ctrl+Z 撤销（BUG-16）。
+        /// </summary>
+        public void UnlinkSelectedPipesTextAnnotation(Autodesk.AutoCAD.DatabaseServices.Database explicitDb = null)
+        {
+            var targetRows = GetUnlinkableTextPipeRows();
+            if (targetRows.Count == 0)
+                return;
+
+            var pipeIds = targetRows
+                .Select(r => r.TargetObjectId)
+                .Where(id => !id.IsNull && id.IsValid && !id.IsErased)
+                .Distinct()
+                .ToList();
+            if (pipeIds.Count == 0)
+                return;
+
+            Autodesk.AutoCAD.DatabaseServices.Database targetDb = explicitDb
+                ?? _activeDatabase
+                ?? pipeIds[0].Database
+                ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+
+            ClearCadSelection();
+
+            var op = new UnlinkPipeTextAnnotationOperation(
+                pipeIds,
+                (touchedIds, isUndo) =>
+                {
+                    var session = targetDb != null ? DocumentSessionManager.TryGetSession(targetDb) : DocumentSessionManager.GetActiveSession();
+                    if (session != null)
+                    {
+                        UpdateFromIssueItems(session.GetAllIssueItems(), isIncremental: true);
+                    }
+                    if (touchedIds != null && touchedIds.Count > 0)
+                    {
+                        SyncRelatedMaintenanceRowsAfterPlanEdit(targetDb, touchedIds);
+                    }
+                    GraphicManager.ClearAuxiliaryGraphics();
+                    UpdateTreeCounts();
+                    RefreshFilter();
+                    NotifyUndoRedoStateChanged();
+                },
+                targetDatabase: targetDb);
+
+            HybridUndoRedoManager undoMgr = targetDb != null
+                ? DocumentSessionManager.GetOrCreateSession(targetDb).UndoRedoManager
+                : ActiveUndoRedoManager;
+            undoMgr.ExecuteOperation(op);
+            NotifyUndoRedoStateChanged();
+
+            StatusText = pipeIds.Count == 1
+                ? $"已解除管线 [{targetRows[0].Id}] 的关联标注并重新核查"
+                : $"已批量解除 {pipeIds.Count} 条管线的关联标注并重新核查";
+        }
+
+        /// <summary>
+        /// 解除当前选中 CHKFLOW 管线（单条或多条）的流向箭头持久化关联（清除 PIPE_FLOW_ARROW XData），
+        /// 立即重检恢复至【待核查】并同步刷新属性编辑面板，支持 Ctrl+Z 撤销（BUG-16）。
+        /// </summary>
+        public void UnlinkSelectedPipesFlowArrow(Autodesk.AutoCAD.DatabaseServices.Database explicitDb = null)
+        {
+            var targetRows = GetUnlinkableFlowArrowPipeRows();
+            if (targetRows.Count == 0)
+                return;
+
+            var pipeIds = targetRows
+                .Select(r => r.TargetObjectId)
+                .Where(id => !id.IsNull && id.IsValid && !id.IsErased)
+                .Distinct()
+                .ToList();
+            if (pipeIds.Count == 0)
+                return;
+
+            Autodesk.AutoCAD.DatabaseServices.Database targetDb = explicitDb
+                ?? _activeDatabase
+                ?? pipeIds[0].Database
+                ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+
+            ClearCadSelection();
+
+            var op = new UnlinkPipeFlowArrowOperation(
+                pipeIds,
+                (touchedIds, isUndo) =>
+                {
+                    var session = targetDb != null ? DocumentSessionManager.TryGetSession(targetDb) : DocumentSessionManager.GetActiveSession();
+                    if (session != null)
+                    {
+                        UpdateFromIssueItems(session.GetAllIssueItems(), isIncremental: true);
+                    }
+                    GraphicManager.ClearAuxiliaryGraphics();
+                    UpdateTreeCounts();
+                    RefreshFilter();
+                    NotifyUndoRedoStateChanged();
+                },
+                targetDatabase: targetDb);
+
+            HybridUndoRedoManager undoMgr = targetDb != null
+                ? DocumentSessionManager.GetOrCreateSession(targetDb).UndoRedoManager
+                : ActiveUndoRedoManager;
+            undoMgr.ExecuteOperation(op);
+            NotifyUndoRedoStateChanged();
+
+            StatusText = pipeIds.Count == 1
+                ? $"已解除管线 [{targetRows[0].Id}] 的关联流向箭头并重新核查"
+                : $"已批量解除 {pipeIds.Count} 条管线的关联流向箭头并重新核查";
         }
 
         /// <summary>
@@ -5464,11 +5719,14 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(RedoToolTipText));
             OnPropertyChanged(nameof(ReversePipeMenuVisibility));
             OnPropertyChanged(nameof(ResolveFlowConflictMenuVisibility));
+            OnPropertyChanged(nameof(UnlinkFlowArrowMenuVisibility));
+            OnPropertyChanged(nameof(UnlinkFlowArrowMenuHeader));
             OnPropertyChanged(nameof(FlowArrowFixSeparatorVisibility));
             OnPropertyChanged(nameof(ResolveFlowSameArrowMenuHeader));
             OnPropertyChanged(nameof(ResolveFlowReverseArrowMenuHeader));
             (ResolveFlowWithSameArrowCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (ResolveFlowWithReverseArrowCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (UnlinkFlowArrowCommand as RelayCommand)?.RaiseCanExecuteChanged();
             OnPropertyChanged(nameof(EditInAttributePaletteVisibility));
             (EditSelectedInAttributePaletteCommand as RelayCommand)?.RaiseCanExecuteChanged();
             OnPropertyChanged(nameof(ReversePipeMenuHeader));
@@ -5504,6 +5762,7 @@ namespace process_pipeline.Forms
             (BindSelectedGroupCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (LinkSingleDirectTextCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (PickTextAnnotationToLinkCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (UnlinkTextAnnotationCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (MoveToRecommendedPlanLayerCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (EraseSelectedPlanEntitiesCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (ExecuteSelectedMaintenanceCommand as RelayCommand)?.RaiseCanExecuteChanged();
@@ -7892,6 +8151,32 @@ namespace process_pipeline.Forms
         // 子类单例（不变）
         private static readonly Lazy<palCheckPipe> _instance = new Lazy<palCheckPipe>(() => new palCheckPipe());
         public static palCheckPipe Instance => _instance.Value;
+
+        /// <summary>
+        /// 若主核查面板当前已实例化且加载了对应图纸，则从 DocumentCheckSession 增量同步最新核查结果（不主动触发面板创建，无界面安全）。
+        /// </summary>
+        public static void SyncFromSessionIfOpen(AcadDb.Database db)
+        {
+            if (!_instance.IsValueCreated || db == null || db.IsDisposed)
+                return;
+
+            try
+            {
+                var inst = _instance.Value;
+                if (inst?._currentControl == null)
+                    return;
+
+                var session = DocumentSessionManager.TryGetSession(db);
+                if (session == null)
+                    return;
+
+                inst.UpdateIssueItems(session.GetAllIssueItems(), isIncremental: true);
+            }
+            catch
+            {
+                // 静默忽略跨面板非关键同步异常
+            }
+        }
 
         private palCheckPipe() : base() { }
 

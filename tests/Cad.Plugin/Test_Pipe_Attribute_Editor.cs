@@ -87,6 +87,7 @@ namespace Cad.Plugin
             RunCase("12.11-02 后台异步导出阈值配置（默认2000）与独立 accoreconsole.exe 进程端到端导出及进度回传校验", TestBackgroundStandardDwgExportThresholdAndWorkerProcess);
             RunCase("12.12-01 GIS Shapefile 合并导出（UTF-8/GBK双编码、强类型数值NULL与MISS_FLDS缺值列、中文无乱码及源图零侵入）校验", TestExportShapefileRealDrawingUtf8AndGbkAndUi);
             RunCase("12.12-02 GIS Shapefile 边界防坑（Bulge/Arc曲线平滑离散、超254字节中文截断不劈半字、退化过滤、PRJ与取消清理）校验", TestShapefileEdgeCasesBulgeArcByteTruncationPrjAndCancel);
+            RunCase("BUG-16 跨会话回显已关联标注/流向箭头、PIPE_TEXT_LINK与ws块隔离及双UI解除与Undo/Redo校验", TestBug16CrossSessionRelinkAndUnlinkTextAndFlowArrow);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -3798,6 +3799,245 @@ namespace Cad.Plugin
                     if (!lid.IsNull && !lid.IsErased) layerCount++;
                 }
                 return (entCount, wsCount, grpDict.Count, layerCount);
+            }
+        }
+
+        private static void TestBug16CrossSessionRelinkAndUnlinkTextAndFlowArrow()
+        {
+            string planDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+            string tempDwgPath = Path.Combine(Path.GetTempPath(), $"bug16_unlink_reopen_{Guid.NewGuid():N}.dwg");
+
+            try
+            {
+                string chosenSameArrowHandle;
+                using (var workDb = new Database(false, true))
+                {
+                    workDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                    workDb.CloseInput(true);
+
+                    var session = process_pipeline.Core.DocumentSessionManager.GetOrCreateSession(workDb);
+
+                    // 1. 跑 CHKATTR，对 105 关联文字标注 162 -> 应写入专属 PIPE_TEXT_LINK
+                    var matchSvc = new process_pipeline.Commands.MatchGroupService(workDb, null) { SuppressBlockingDialog = true };
+                    var attrIssues = matchSvc.CheckAll();
+                    var issue105 = attrIssues.Values.FirstOrDefault(i =>
+                        string.Equals(i.TargetHandle, "105", StringComparison.OrdinalIgnoreCase));
+                    AssertTrue(issue105 != null && issue105.Status != process_pipeline.Models.IssueReviewStatus.Resolved,
+                        "初始 105 应在 CHKATTR 待核查中");
+
+                    ObjectId text162Id;
+                    AssertTrue(workDb.TryGetObjectId(new Handle(Convert.ToInt64("162", 16)), out text162Id) && !text162Id.IsNull,
+                        "应能找到文字标注 162");
+
+                    var mainVm = new MainCheckWindowViewModel();
+                    mainVm.UpdateFromIssueItems(attrIssues.Values, isIncremental: false);
+                    var row105 = mainVm.Rows.First(r => r.TargetObjectId == issue105.TargetObjectId);
+                    mainVm.SetSelectedRows(new[] { row105 }, syncCadSelection: false);
+                    mainVm.LinkSelectedPipesToTextAnnotation(text162Id, workDb);
+
+                    // 2. 为 105 生成 ws 属性块（写 PIPE_CHECK_LINK）-> 验证 PIPE_TEXT_LINK=162 绝不被覆盖
+                    var snap = PipeAttributeAggregator.BuildAggregatedSnapshot(workDb, session, null, prevDwgPath);
+                    var rec105 = snap.Records.First(r => string.Equals(r.PipeHandle, "105", StringComparison.OrdinalIgnoreCase));
+                    var upsertReceipt = PipeAttributeBlockService.UpsertPipeBlock(workDb, rec105, null, null, prevDwgPath);
+                    AssertTrue(upsertReceipt.WasCreatedNewBlock && !upsertReceipt.BlockId.IsNull, "应成功为 105 生成 ws 块");
+
+                    using (var tr = workDb.TransactionManager.StartOpenCloseTransaction())
+                    {
+                        var ent105 = tr.GetObject(issue105.TargetObjectId, OpenMode.ForRead);
+                        string textLink = process_pipeline.Geometry.PipeSpatialMatcher.ReadTextLinkedHandleFromXData(ent105);
+                        string blockLink = process_pipeline.Geometry.PipeSpatialMatcher.ReadLinkedHandleFromXData(ent105);
+                        AssertTrue(string.Equals(textLink, "162", StringComparison.OrdinalIgnoreCase),
+                            $"生成 ws 块后 105 的 PIPE_TEXT_LINK 应仍为 162，实际='{textLink}'");
+                        AssertTrue(string.Equals(blockLink, upsertReceipt.BlockHandle, StringComparison.OrdinalIgnoreCase),
+                            $"105 的 PIPE_CHECK_LINK 应保留指向 ws 块 [{upsertReceipt.BlockHandle}]，实际='{blockLink}'");
+                    }
+
+                    // 3. 跑 CHKFLOW，对 25C 裁定同向箭头 -> 写入 PIPE_FLOW_ARROW
+                    var flowSvc = new FlowArrowService(workDb, null, false)
+                    {
+                        MaxBufferDistance = CadConfig.MaxBufferDistance,
+                        ArrowLayerName = CadConfig.ArrowLayers,
+                        AngleTolerance = CadConfig.AngleTolerance,
+                        PipeLayerName = CadConfig.PipeLayers,
+                        SuppressBlockingDialog = true
+                    };
+                    var flowIssues = flowSvc.CheckAll();
+                    var issue25C = flowIssues.Values.FirstOrDefault(i =>
+                        string.Equals(i.TargetHandle, "25C", StringComparison.OrdinalIgnoreCase));
+                    AssertTrue(issue25C != null && issue25C.Type == process_pipeline.Utils.ProblemType.OneToMany,
+                        "初始 25C 应检出多箭头冲突");
+                    var bestSame = issue25C.PossibleMatches.Where(m => !m.IsReverse).OrderBy(m => m.Dist).First();
+                    chosenSameArrowHandle = bestSame.Id.Handle.ToString();
+
+                    var flowMainVm = new MainCheckWindowViewModel();
+                    flowMainVm.UpdateFromIssueItems(flowIssues.Values, isIncremental: false);
+                    var row25C = flowMainVm.Rows.First(r => r.TargetObjectId == issue25C.TargetObjectId &&
+                        string.Equals(r.SourceIssue?.RuleId, FlowArrowService.DefaultRuleId, StringComparison.OrdinalIgnoreCase));
+                    flowMainVm.SetSelectedRows(new[] { row25C }, syncCadSelection: false);
+                    flowMainVm.ResolveSelectedFlowArrowConflict(useReverseArrow: false);
+                    using (var tr = workDb.TransactionManager.StartOpenCloseTransaction())
+                    {
+                        var ent25C = tr.GetObject(issue25C.TargetObjectId, OpenMode.ForRead);
+                        AssertTrue(string.Equals(FlowArrowService.ReadLinkedArrowHandleFromXData(ent25C), chosenSameArrowHandle, StringComparison.OrdinalIgnoreCase),
+                            $"裁定同向箭头后 25C 应写入 PIPE_FLOW_ARROW={chosenSameArrowHandle}");
+                    }
+
+                    workDb.SaveAs(tempDwgPath, DwgVersion.Current);
+                    process_pipeline.Core.DocumentSessionManager.RemoveSession(workDb);
+                }
+
+                // 4. 模拟保存关闭后重新打开图纸（全新 Database + 空会话）
+                using (var reopenedDb = new Database(false, true))
+                {
+                    reopenedDb.ReadDwgFile(tempDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                    reopenedDb.CloseInput(true);
+
+                    var reopenedSession = process_pipeline.Core.DocumentSessionManager.GetOrCreateSession(reopenedDb);
+
+                    // 4.1 重跑 CHKATTR：105 应自动回显在【已修复】，且核查 UI 右键显示“解除关联标注”
+                    var matchSvc2 = new process_pipeline.Commands.MatchGroupService(reopenedDb, null) { SuppressBlockingDialog = true };
+                    var reopenedAttrIssues = matchSvc2.CheckAll();
+                    var reopened105 = reopenedAttrIssues.Values.FirstOrDefault(i =>
+                        string.Equals(i.TargetHandle, "105", StringComparison.OrdinalIgnoreCase));
+                    AssertTrue(reopened105 != null &&
+                               reopened105.Status == process_pipeline.Models.IssueReviewStatus.Resolved &&
+                               reopened105.PossibleMatches != null && reopened105.PossibleMatches.Count > 0,
+                        $"重开图纸后 105 应在 CHKATTR 自动回显至【已修复】并带连线高亮，实际 Status={reopened105?.Status}");
+
+                    var reopenedMainVm = new MainCheckWindowViewModel();
+                    reopenedMainVm.UpdateFromIssueItems(reopenedAttrIssues.Values, isIncremental: false);
+                    // 模拟用户点击左侧树 CHKATTR 下的【已修复】节点查看重开回显的 105
+                    var attrResolvedNode = reopenedMainVm.TreeNodes
+                        .SelectMany(t => t.Children)
+                        .FirstOrDefault(c => c.StatusFilter == process_pipeline.Models.IssueReviewStatus.Resolved);
+                    AssertTrue(attrResolvedNode != null,
+                        "重开图纸后 CHKATTR 左侧树应出现【已修复】节点并包含回显的 105");
+                    reopenedMainVm.SelectedTreeNode = attrResolvedNode;
+                    var rRow105 = reopenedMainVm.Rows.First(r => r.TargetObjectId == reopened105.TargetObjectId);
+                    reopenedMainVm.SetSelectedRows(new[] { rRow105 }, syncCadSelection: false);
+                    AssertTrue(reopenedMainVm.CanUnlinkSelectedTextAnnotation() &&
+                               reopenedMainVm.UnlinkTextAnnotationMenuHeader == "解除关联标注" &&
+                               reopenedMainVm.PickTextLinkMenuVisibility == System.Windows.Visibility.Visible,
+                        $"重开后核查 UI 右键应显示'解除关联标注'与拾取改绑，实际 CanUnlink={reopenedMainVm.CanUnlinkSelectedTextAnnotation()}, Header='{reopenedMainVm.UnlinkTextAnnotationMenuHeader}'");
+
+                    // 4.2 核查 UI 执行“解除关联标注” -> 清 PIPE_TEXT_LINK（保留 ws 块 PIPE_CHECK_LINK），105 恢复【待核查】，Undo 还原
+                    reopenedMainVm.UnlinkSelectedPipesTextAnnotation(reopenedDb);
+                    using (var tr = reopenedDb.TransactionManager.StartOpenCloseTransaction())
+                    {
+                        var ent105 = tr.GetObject(reopened105.TargetObjectId, OpenMode.ForRead);
+                        AssertTrue(string.IsNullOrEmpty(process_pipeline.Geometry.PipeSpatialMatcher.ReadTextLinkedHandleFromXData(ent105)),
+                            "解除关联标注后 105 的 PIPE_TEXT_LINK 应已清空");
+                        AssertTrue(!string.IsNullOrEmpty(process_pipeline.Geometry.PipeSpatialMatcher.ReadLinkedHandleFromXData(ent105)),
+                            "解除关联标注绝不能误删 105 绑定 ws 块的 PIPE_CHECK_LINK");
+                    }
+                    var row105AfterUnlink = reopenedMainVm.Rows.First(r => r.TargetObjectId == reopened105.TargetObjectId);
+                    AssertTrue(row105AfterUnlink.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Pending,
+                        $"解除关联标注后 105 应回到【待核查】，实际={row105AfterUnlink.SourceIssue.Status}");
+
+                    reopenedSession.UndoRedoManager.Undo();
+                    using (var tr = reopenedDb.TransactionManager.StartOpenCloseTransaction())
+                    {
+                        var ent105 = tr.GetObject(reopened105.TargetObjectId, OpenMode.ForRead);
+                        AssertTrue(string.Equals(process_pipeline.Geometry.PipeSpatialMatcher.ReadTextLinkedHandleFromXData(ent105), "162", StringComparison.OrdinalIgnoreCase),
+                            "Undo 解除关联标注后应恢复 PIPE_TEXT_LINK=162");
+                    }
+
+                    // 4.3 重跑 CHKFLOW：25C 应自动回显至【已修复】，核查 UI 右键显示“解除关联流向箭头”，解除后恢复冲突、Undo 还原
+                    var flowSvc2 = new FlowArrowService(reopenedDb, null, false)
+                    {
+                        MaxBufferDistance = CadConfig.MaxBufferDistance,
+                        ArrowLayerName = CadConfig.ArrowLayers,
+                        AngleTolerance = CadConfig.AngleTolerance,
+                        PipeLayerName = CadConfig.PipeLayers,
+                        SuppressBlockingDialog = true
+                    };
+                    var reopenedFlowIssues = flowSvc2.CheckAll();
+                    var reopened25C = reopenedFlowIssues.Values.FirstOrDefault(i =>
+                        string.Equals(i.TargetHandle, "25C", StringComparison.OrdinalIgnoreCase));
+                    AssertTrue(reopened25C != null &&
+                               reopened25C.Status == process_pipeline.Models.IssueReviewStatus.Resolved &&
+                               reopened25C.PossibleMatches != null && reopened25C.PossibleMatches.Count > 0,
+                        $"重开图纸后 25C 应在 CHKFLOW 自动回显至【已修复】并带箭头连线，实际 Status={reopened25C?.Status}");
+
+                    reopenedMainVm.UpdateFromIssueItems(reopenedFlowIssues.Values, isIncremental: true);
+                    var flowResolvedNode = reopenedMainVm.TreeNodes
+                        .Where(t => string.Equals(t.RuleNameFilter, flowSvc2.RuleName, StringComparison.OrdinalIgnoreCase))
+                        .SelectMany(t => t.Children)
+                        .FirstOrDefault(c => c.StatusFilter == process_pipeline.Models.IssueReviewStatus.Resolved);
+                    AssertTrue(flowResolvedNode != null,
+                        "重开图纸后 CHKFLOW 左侧树应出现【已修复】节点并包含回显的 25C");
+                    reopenedMainVm.SelectedTreeNode = flowResolvedNode;
+                    var rRow25C = reopenedMainVm.Rows.First(r => r.TargetObjectId == reopened25C.TargetObjectId &&
+                        string.Equals(r.SourceIssue?.RuleId, FlowArrowService.DefaultRuleId, StringComparison.OrdinalIgnoreCase));
+                    reopenedMainVm.SetSelectedRows(new[] { rRow25C }, syncCadSelection: false);
+                    AssertTrue(reopenedMainVm.CanUnlinkSelectedFlowArrow() &&
+                               reopenedMainVm.UnlinkFlowArrowMenuHeader == "解除关联流向箭头",
+                        $"重开后核查 UI 右键应显示'解除关联流向箭头'，实际 CanUnlink={reopenedMainVm.CanUnlinkSelectedFlowArrow()}, Header='{reopenedMainVm.UnlinkFlowArrowMenuHeader}'");
+
+                    reopenedMainVm.UnlinkSelectedPipesFlowArrow(reopenedDb);
+                    using (var tr = reopenedDb.TransactionManager.StartOpenCloseTransaction())
+                    {
+                        var ent25C = tr.GetObject(reopened25C.TargetObjectId, OpenMode.ForRead);
+                        AssertTrue(string.IsNullOrEmpty(process_pipeline.Commands.FlowArrowService.ReadLinkedArrowHandleFromXData(ent25C)),
+                            "解除关联流向箭头后 25C 的 PIPE_FLOW_ARROW 应已清空");
+                    }
+                    var row25CAfterUnlink = reopenedMainVm.Rows.First(r => r.TargetObjectId == reopened25C.TargetObjectId &&
+                        string.Equals(r.SourceIssue?.RuleId, process_pipeline.Commands.FlowArrowService.DefaultRuleId, StringComparison.OrdinalIgnoreCase));
+                    AssertTrue(row25CAfterUnlink.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Pending &&
+                               row25CAfterUnlink.SourceIssue.Type == process_pipeline.Utils.ProblemType.OneToMany,
+                        $"解除关联流向箭头后 25C 应回到【待核查】并重现多箭头冲突，实际 Status={row25CAfterUnlink.SourceIssue.Status}, Type={row25CAfterUnlink.SourceIssue.Type}");
+
+                    reopenedSession.UndoRedoManager.Undo();
+                    using (var tr = reopenedDb.TransactionManager.StartOpenCloseTransaction())
+                    {
+                        var ent25C = tr.GetObject(reopened25C.TargetObjectId, OpenMode.ForRead);
+                        AssertTrue(string.Equals(process_pipeline.Commands.FlowArrowService.ReadLinkedArrowHandleFromXData(ent25C), chosenSameArrowHandle, StringComparison.OrdinalIgnoreCase),
+                            "Undo 解除关联流向箭头后应恢复原 PIPE_FLOW_ARROW 句柄");
+                    }
+
+                    // 4.4 属性编辑面板（PIPEATTR）右键反悔入口：解除 105 关联标注 & 解除 25C 关联流向箭头
+                    var attrVm = new PipeAttributeWindowViewModel();
+                    attrVm.LoadFromDatabase(reopenedDb, null, prevDwgPath);
+
+                    AssertTrue(attrVm.SelectPipeByHandle("105", fromCadSelection: true), "属性面板应能定位 105");
+                    var widthRow105 = attrVm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "WIDTH", StringComparison.OrdinalIgnoreCase));
+                    attrVm.UpdateActiveAttributeRowContext(widthRow105);
+                    AssertTrue(attrVm.CanUnlinkTextAnnotationVisibility == System.Windows.Visibility.Visible &&
+                               attrVm.CanUnlinkFlowArrowVisibility == System.Windows.Visibility.Collapsed,
+                        "属性面板 105 的 WIDTH 字段应显示'解除关联标注'");
+                    attrVm.UnlinkSelectedPipeTextAnnotation();
+                    using (var tr = reopenedDb.TransactionManager.StartOpenCloseTransaction())
+                    {
+                        var ent105 = tr.GetObject(reopened105.TargetObjectId, OpenMode.ForRead);
+                        AssertTrue(string.IsNullOrEmpty(process_pipeline.Geometry.PipeSpatialMatcher.ReadTextLinkedHandleFromXData(ent105)),
+                            "属性面板解除 105 关联标注后 PIPE_TEXT_LINK 应清空");
+                    }
+                    reopenedSession.UndoRedoManager.Undo();
+
+                    AssertTrue(attrVm.SelectPipeByHandle("25C", fromCadSelection: true), "属性面板应能定位 25C");
+                    var lxRow25C = attrVm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "LX", StringComparison.OrdinalIgnoreCase));
+                    attrVm.UpdateActiveAttributeRowContext(lxRow25C);
+                    AssertTrue(attrVm.CanUnlinkFlowArrowVisibility == System.Windows.Visibility.Visible &&
+                               attrVm.CanUnlinkTextAnnotationVisibility == System.Windows.Visibility.Collapsed,
+                        "属性面板 25C 的 LX 字段应显示'解除关联流向箭头'");
+                    attrVm.UnlinkSelectedPipeFlowArrow();
+                    using (var tr = reopenedDb.TransactionManager.StartOpenCloseTransaction())
+                    {
+                        var ent25C = tr.GetObject(reopened25C.TargetObjectId, OpenMode.ForRead);
+                        AssertTrue(string.IsNullOrEmpty(process_pipeline.Commands.FlowArrowService.ReadLinkedArrowHandleFromXData(ent25C)),
+                            "属性面板解除 25C 关联流向箭头后 PIPE_FLOW_ARROW 应清空");
+                    }
+                    AssertTrue(attrVm.SelectPipeByHandle("25C", fromCadSelection: true) &&
+                               attrVm.SelectedTreeNode.Record.GetField("LX").State == PipeAttributeFieldState.MissingOrConflict,
+                        "属性面板解除 25C 关联流向箭头后 LX 应立即恢复为多箭头冲突缺项态");
+
+                    process_pipeline.Core.DocumentSessionManager.RemoveSession(reopenedDb);
+                }
+            }
+            finally
+            {
+                try { if (File.Exists(tempDwgPath)) File.Delete(tempDwgPath); } catch { }
             }
         }
 

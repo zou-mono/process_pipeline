@@ -1309,6 +1309,9 @@
                 <MenuItem Header="{Binding ResolveFlowReverseArrowMenuHeader}"
                           Command="{Binding ResolveFlowWithReverseArrowCommand}"
                           Visibility="{Binding ResolveFlowConflictMenuVisibility}"/>
+                <MenuItem Header="{Binding UnlinkFlowArrowMenuHeader}"
+                          Command="{Binding UnlinkFlowArrowCommand}"
+                          Visibility="{Binding UnlinkFlowArrowMenuVisibility}"/>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding FlowArrowFixSeparatorVisibility}" />
                 <!-- 专属修复区：属性块模式一键绑定编组（纯文字清爽呈现） -->
                 <MenuItem Header="{Binding BindGroupMenuHeader}"
@@ -1332,6 +1335,9 @@
                 <MenuItem Header="{Binding PickTextLinkMenuHeader}"
                           Command="{Binding PickTextAnnotationToLinkCommand}"
                           Visibility="{Binding PickTextLinkMenuVisibility}"/>
+                <MenuItem Header="{Binding UnlinkTextAnnotationMenuHeader}"
+                          Command="{Binding UnlinkTextAnnotationCommand}"
+                          Visibility="{Binding UnlinkTextAnnotationMenuVisibility}"/>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding TextLinkSeparatorVisibility}" />
                 <!-- 动态维护专属操作区（上下文感知显隐，纯文字清爽呈现） -->
                 <MenuItem Header="{Binding ExecuteMaintenanceMenuHeader}"

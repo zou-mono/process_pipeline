@@ -72,6 +72,7 @@ namespace process_pipeline.Geometry
         public Point3d MidPoint { get; set; }
         public Envelope Envelope { get; set; }
         public string XDataLinkedAttachmentHandle { get; set; } = string.Empty;
+        public string XDataLinkedTextHandle { get; set; } = string.Empty;
     }
 
     /// <summary>
@@ -285,7 +286,15 @@ namespace process_pipeline.Geometry
         /// <summary>
         /// 图属持久化 XData 注册应用名（Commit 3.1 / 3.2）。
         /// </summary>
+        /// <summary>
+        /// 管线与属性块双向配对扩展数据注册应用名（兼容旧版文字关联）。
+        /// </summary>
         public const string XDataRegAppName = "PIPE_CHECK_LINK";
+
+        /// <summary>
+        /// 规划管线单向关联文字标注的专属扩展数据注册应用名（与 ws 属性块 PIPE_CHECK_LINK、流向 PIPE_FLOW_ARROW 完全正交隔离）。
+        /// </summary>
+        public const string TextLinkXDataRegAppName = "PIPE_TEXT_LINK";
 
         private readonly GeometryFactory _geometryFactory;
 
@@ -595,6 +604,7 @@ namespace process_pipeline.Geometry
                             {
                                 Status = SpatialMatchStatus.UniqueMatch,
                                 Channel = SpatialMatchChannel.XDataLink,
+                                IsPlanningTextMode = true,
                                 Pipe = linkedPipe,
                                 MatchedAttachment = att,
                                 DistanceToCurve = distCurve,
@@ -751,6 +761,7 @@ namespace process_pipeline.Geometry
 
                             var groupPipes = new List<SpatialPipeTarget>();
                             var groupAttachments = new List<SpatialAttachmentItem>();
+                            bool hasBlockReferenceMember = false;
 
                             foreach (ObjectId eid in entIds)
                             {
@@ -762,10 +773,14 @@ namespace process_pipeline.Geometry
                                 {
                                     groupAttachments.Add(a);
                                 }
-                                else if (!eid.IsNull && !eid.IsErased && groupPipes.Count > 0)
+                                else if (!eid.IsNull && !eid.IsErased)
                                 {
                                     Entity fallbackEnt = tr.GetObject(eid, OpenMode.ForRead, false) as Entity;
-                                    if (fallbackEnt is DBText || fallbackEnt is MText)
+                                    if (fallbackEnt is BlockReference)
+                                    {
+                                        hasBlockReferenceMember = true;
+                                    }
+                                    else if (groupPipes.Count > 0 && (fallbackEnt is DBText || fallbackEnt is MText))
                                     {
                                         SpatialAttachmentItem fallbackAtt = PipeLabelParser.CreateAttachmentFromTextEntity(fallbackEnt, eid, out _);
                                         if (fallbackAtt != null)
@@ -779,6 +794,11 @@ namespace process_pipeline.Geometry
                             }
 
                             if (groupPipes.Count == 0 && groupAttachments.Count == 0)
+                                continue;
+
+                            // 规划管线已生成 ws 属性块后会与 BlockReference 组成 1:1 CAD Group；
+                            // 在文字标注配对模式下跳过此类“管线+属性块”正常编组，避免误报为“1条管线、0个文字标注”异常编组（BUG-16）
+                            if (groupAttachments.Count == 0 && hasBlockReferenceMember)
                                 continue;
 
                             summary.TotalExistingGroupCount++;
@@ -873,7 +893,7 @@ namespace process_pipeline.Geometry
                     }
                 }
 
-                // 3. 第二级：通过 XData (PIPE_CHECK_LINK) 双向恢复管线与文字标注配对
+                // 3. 第二级：通过专属文字关联 XData (PIPE_TEXT_LINK，向下兼容旧 PIPE_CHECK_LINK) 恢复管线与文字标注配对
                 if (textMatchOpts.UseXDataLinks)
                 {
                     foreach (SpatialPipeTarget pipe in pipesById.Values)
@@ -881,14 +901,17 @@ namespace process_pipeline.Geometry
                         if (matchedPipeIds.Contains(pipe.PipeId))
                             continue;
 
-                        if (string.IsNullOrWhiteSpace(pipe.XDataLinkedAttachmentHandle))
+                        string textLinkHandle = !string.IsNullOrWhiteSpace(pipe.XDataLinkedTextHandle)
+                            ? pipe.XDataLinkedTextHandle
+                            : pipe.XDataLinkedAttachmentHandle;
+                        if (string.IsNullOrWhiteSpace(textLinkHandle))
                             continue;
 
-                        if (!attachmentsByHandle.TryGetValue(pipe.XDataLinkedAttachmentHandle, out SpatialAttachmentItem linkedAtt))
+                        if (!attachmentsByHandle.TryGetValue(textLinkHandle, out SpatialAttachmentItem linkedAtt))
                         {
                             try
                             {
-                                long handleVal = Convert.ToInt64(pipe.XDataLinkedAttachmentHandle.Trim(), 16);
+                                long handleVal = Convert.ToInt64(textLinkHandle.Trim(), 16);
                                 if (db.TryGetObjectId(new Handle(handleVal), out ObjectId linkedObjId) &&
                                     !linkedObjId.IsNull && !linkedObjId.IsErased)
                                 {
@@ -967,6 +990,7 @@ namespace process_pipeline.Geometry
                             {
                                 Status = SpatialMatchStatus.UniqueMatch,
                                 Channel = SpatialMatchChannel.XDataLink,
+                                IsPlanningTextMode = true,
                                 Pipe = linkedPipe,
                                 MatchedAttachment = att,
                                 DistanceToCurve = distCurve,
@@ -2135,7 +2159,8 @@ namespace process_pipeline.Geometry
                 ExtentsCenter = extentsCenter,
                 MidPoint = midPt,
                 Envelope = ls.EnvelopeInternal,
-                XDataLinkedAttachmentHandle = ReadLinkedHandleFromXData(pl)
+                XDataLinkedAttachmentHandle = ReadLinkedHandleFromXData(pl),
+                XDataLinkedTextHandle = ReadTextLinkedHandleFromXData(pl)
             };
         }
 
@@ -2170,7 +2195,8 @@ namespace process_pipeline.Geometry
                 ExtentsCenter = center,
                 MidPoint = center,
                 Envelope = ls.EnvelopeInternal,
-                XDataLinkedAttachmentHandle = ReadLinkedHandleFromXData(line)
+                XDataLinkedAttachmentHandle = ReadLinkedHandleFromXData(line),
+                XDataLinkedTextHandle = ReadTextLinkedHandleFromXData(line)
             };
         }
 
@@ -2386,16 +2412,189 @@ namespace process_pipeline.Geometry
         /// </summary>
         public static void EnsureRegAppRegistered(Database db, Transaction tr)
         {
-            if (db == null || tr == null)
+            EnsureRegAppRegisteredByName(db, tr, XDataRegAppName);
+        }
+
+        /// <summary>
+        /// 确保数据库中已注册 PIPE_TEXT_LINK 专属文字标注关联扩展数据应用名。
+        /// </summary>
+        public static void EnsureTextLinkRegAppRegistered(Database db, Transaction tr)
+        {
+            EnsureRegAppRegisteredByName(db, tr, TextLinkXDataRegAppName);
+        }
+
+        private static void EnsureRegAppRegisteredByName(Database db, Transaction tr, string regAppName)
+        {
+            if (db == null || tr == null || string.IsNullOrWhiteSpace(regAppName))
                 return;
 
             RegAppTable rat = (RegAppTable)tr.GetObject(db.RegAppTableId, OpenMode.ForRead);
-            if (!rat.Has(XDataRegAppName))
+            if (!rat.Has(regAppName))
             {
                 rat.UpgradeOpen();
-                var record = new RegAppTableRecord { Name = XDataRegAppName };
+                var record = new RegAppTableRecord { Name = regAppName };
                 rat.Add(record);
                 tr.AddNewlyCreatedDBObject(record, true);
+            }
+        }
+
+        /// <summary>
+        /// 读取管线实体专属文字标注关联 XData（PIPE_TEXT_LINK）中的文字句柄（不回退读取属性块 PIPE_CHECK_LINK）。
+        /// </summary>
+        public static string ReadTextLinkedHandleFromXData(DBObject obj)
+        {
+            return ReadHandleFromSpecificXData(obj, TextLinkXDataRegAppName);
+        }
+
+        /// <summary>
+        /// 读取管线实体当前生效的文字标注关联句柄：
+        /// 优先读取专属 PIPE_TEXT_LINK；若为空则向下兼容检查旧 PIPE_CHECK_LINK，且仅当其指向有效 DBText/MText 时视为文字关联（绝不误判 ws 属性块）。
+        /// </summary>
+        public static string ReadVerifiedTextLinkedHandleFromXData(
+            Database db,
+            Transaction tr,
+            DBObject obj,
+            out bool isLegacyCheckLink)
+        {
+            isLegacyCheckLink = false;
+            if (obj == null)
+                return string.Empty;
+
+            string textLink = ReadHandleFromSpecificXData(obj, TextLinkXDataRegAppName);
+            if (!string.IsNullOrWhiteSpace(textLink))
+                return textLink;
+
+            string legacy = ReadHandleFromSpecificXData(obj, XDataRegAppName);
+            if (string.IsNullOrWhiteSpace(legacy) || db == null || tr == null)
+                return string.Empty;
+
+            try
+            {
+                long handleVal = Convert.ToInt64(legacy.Trim(), 16);
+                if (db.TryGetObjectId(new Handle(handleVal), out ObjectId linkedId) &&
+                    !linkedId.IsNull && linkedId.IsValid && !linkedId.IsErased)
+                {
+                    Entity linkedEnt = tr.GetObject(linkedId, OpenMode.ForRead, false) as Entity;
+                    if (linkedEnt is DBText || linkedEnt is MText)
+                    {
+                        isLegacyCheckLink = true;
+                        return legacy;
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略无效句柄解析异常
+            }
+
+            return string.Empty;
+        }
+
+        /// <summary>
+        /// 向管线实体写入专属文字标注关联 XData（PIPE_TEXT_LINK），与 ws 块绑定（PIPE_CHECK_LINK）及流向（PIPE_FLOW_ARROW）完全正交隔离。
+        /// </summary>
+        public static void WriteTextLinkedHandleToXData(DBObject obj, string linkedHandle)
+        {
+            if (obj == null || string.IsNullOrWhiteSpace(linkedHandle))
+                return;
+
+            using (var rb = new ResultBuffer(
+                new TypedValue((int)DxfCode.ExtendedDataRegAppName, TextLinkXDataRegAppName),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, linkedHandle.Trim())))
+            {
+                obj.XData = rb;
+            }
+        }
+
+        /// <summary>
+        /// 清除管线实体上的文字标注关联 XData（PIPE_TEXT_LINK）；若存在旧版 PIPE_CHECK_LINK 且指向 DBText/MText 则同步清理，绝不误删 ws 属性块关联。
+        /// </summary>
+        public static void ClearTextLinkedHandleFromXData(DBObject obj, Database db = null, Transaction tr = null)
+        {
+            if (obj == null)
+                return;
+
+            ClearSpecificXData(obj, TextLinkXDataRegAppName);
+
+            if (db != null && tr != null)
+            {
+                string legacy = ReadHandleFromSpecificXData(obj, XDataRegAppName);
+                if (!string.IsNullOrWhiteSpace(legacy))
+                {
+                    try
+                    {
+                        long handleVal = Convert.ToInt64(legacy.Trim(), 16);
+                        if (db.TryGetObjectId(new Handle(handleVal), out ObjectId linkedId) &&
+                            !linkedId.IsNull && linkedId.IsValid && !linkedId.IsErased)
+                        {
+                            Entity linkedEnt = tr.GetObject(linkedId, OpenMode.ForRead, false) as Entity;
+                            if (linkedEnt is DBText || linkedEnt is MText)
+                            {
+                                ClearSpecificXData(obj, XDataRegAppName);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // 忽略异常句柄
+                    }
+                }
+            }
+        }
+
+        private static string ReadHandleFromSpecificXData(DBObject obj, string regAppName)
+        {
+            if (obj == null || string.IsNullOrWhiteSpace(regAppName))
+                return string.Empty;
+
+            try
+            {
+                using (ResultBuffer rb = obj.GetXDataForApplication(regAppName))
+                {
+                    if (rb == null)
+                        return string.Empty;
+
+                    foreach (TypedValue tv in rb)
+                    {
+                        if (tv.TypeCode == (short)DxfCode.ExtendedDataAsciiString &&
+                            tv.Value is string str &&
+                            !string.IsNullOrWhiteSpace(str))
+                        {
+                            return str.Trim();
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略读取异常
+            }
+
+            return string.Empty;
+        }
+
+        private static void ClearSpecificXData(DBObject obj, string regAppName)
+        {
+            if (obj == null || string.IsNullOrWhiteSpace(regAppName))
+                return;
+
+            try
+            {
+                using (ResultBuffer existing = obj.GetXDataForApplication(regAppName))
+                {
+                    if (existing == null)
+                        return;
+                }
+
+                using (var rb = new ResultBuffer(
+                    new TypedValue((int)DxfCode.ExtendedDataRegAppName, regAppName)))
+                {
+                    obj.XData = rb;
+                }
+            }
+            catch
+            {
+                // 忽略清理异常
             }
         }
 

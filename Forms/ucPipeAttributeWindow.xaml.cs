@@ -815,6 +815,16 @@ namespace process_pipeline.Forms
             }
         }
 
+        private void CtxUnlinkTextAnnotation_Click(object sender, RoutedEventArgs e)
+        {
+            _vm.UnlinkSelectedPipeTextAnnotation();
+        }
+
+        private void CtxUnlinkFlowArrow_Click(object sender, RoutedEventArgs e)
+        {
+            _vm.UnlinkSelectedPipeFlowArrow();
+        }
+
         private void OnRequestBringNodeIntoView(PipeAttrTreeNodeVm targetNode)
         {
             if (targetNode == null || tvPipes == null)
@@ -1068,8 +1078,17 @@ namespace process_pipeline.Forms
                 ? Visibility.Visible
                 : Visibility.Collapsed;
 
+        public Visibility CanUnlinkTextAnnotationVisibility =>
+            CanUnlinkActiveFieldTextAnnotation() ? Visibility.Visible : Visibility.Collapsed;
+
+        public Visibility CanUnlinkFlowArrowVisibility =>
+            CanUnlinkActiveFieldFlowArrow() ? Visibility.Visible : Visibility.Collapsed;
+
         public Visibility SelectedFieldActionSeparatorVisibility =>
-            CanResetSelectedFieldVisibility == Visibility.Visible || CanLocateFieldSourceVisibility == Visibility.Visible
+            CanResetSelectedFieldVisibility == Visibility.Visible ||
+            CanLocateFieldSourceVisibility == Visibility.Visible ||
+            CanUnlinkTextAnnotationVisibility == Visibility.Visible ||
+            CanUnlinkFlowArrowVisibility == Visibility.Visible
                 ? Visibility.Visible
                 : Visibility.Collapsed;
 
@@ -1078,7 +1097,82 @@ namespace process_pipeline.Forms
             _activeContextFieldRow = row;
             OnPropertyChanged(nameof(CanResetSelectedFieldVisibility));
             OnPropertyChanged(nameof(CanLocateFieldSourceVisibility));
+            OnPropertyChanged(nameof(CanUnlinkTextAnnotationVisibility));
+            OnPropertyChanged(nameof(CanUnlinkFlowArrowVisibility));
             OnPropertyChanged(nameof(SelectedFieldActionSeparatorVisibility));
+        }
+
+        private bool CanUnlinkActiveFieldTextAnnotation()
+        {
+            if (_activeContextFieldRow == null || _selectedPipeNodes.Count != 1)
+                return false;
+
+            var rec = _selectedPipeNodes[0]?.Record;
+            if (rec == null || rec.PipeId.IsNull || !rec.PipeId.IsValid || rec.PipeId.IsErased)
+                return false;
+
+            Database db = rec.PipeId.Database ?? _activeDatabase;
+            if (db == null || db.IsDisposed || rec.PipeId.Database != db)
+                return false;
+
+            string tag = _activeContextFieldRow.Tag ?? string.Empty;
+            bool isTextDerivedTag =
+                string.Equals(tag, "WIDTH", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(tag, "PD", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(tag, "LEN", StringComparison.OrdinalIgnoreCase);
+
+            try
+            {
+                using (var tr = db.TransactionManager.StartOpenCloseTransaction())
+                {
+                    var ent = tr.GetObject(rec.PipeId, OpenMode.ForRead, false) as Entity;
+                    if (ent == null || ent.IsErased)
+                        return false;
+                    string linked = process_pipeline.Geometry.PipeSpatialMatcher.ReadVerifiedTextLinkedHandleFromXData(db, tr, ent, out _);
+                    if (string.IsNullOrWhiteSpace(linked))
+                        return false;
+
+                    return isTextDerivedTag ||
+                           string.Equals(_activeContextFieldRow.SourceHandle, linked, StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private bool CanUnlinkActiveFieldFlowArrow()
+        {
+            if (_activeContextFieldRow == null || _selectedPipeNodes.Count != 1)
+                return false;
+
+            if (!string.Equals(_activeContextFieldRow.Tag, "LX", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            var rec = _selectedPipeNodes[0]?.Record;
+            if (rec == null || rec.PipeId.IsNull || !rec.PipeId.IsValid || rec.PipeId.IsErased)
+                return false;
+
+            Database db = rec.PipeId.Database ?? _activeDatabase;
+            if (db == null || db.IsDisposed || rec.PipeId.Database != db)
+                return false;
+
+            try
+            {
+                using (var tr = db.TransactionManager.StartOpenCloseTransaction())
+                {
+                    var ent = tr.GetObject(rec.PipeId, OpenMode.ForRead, false) as Entity;
+                    if (ent == null || ent.IsErased)
+                        return false;
+                    string pinned = process_pipeline.Commands.FlowArrowService.ReadLinkedArrowHandleFromXData(ent);
+                    return !string.IsNullOrWhiteSpace(pinned);
+                }
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public Visibility ResetSelectedColorsMenuVisibility =>
@@ -2520,6 +2614,102 @@ namespace process_pipeline.Forms
 
                 StatusSummaryText = $"已将 {affected.Count} 条管线重置为前置核查自动匹配值";
             }
+        }
+
+        /// <summary>
+        /// 解除当前选中管线的持久化文字标注关联（清除 PIPE_TEXT_LINK / 兼容旧 PIPE_CHECK_LINK），
+        /// 纳入 Ctrl+Z 撤销栈并双向同步刷新属性面板与主核查面板（BUG-16）。
+        /// </summary>
+        public void UnlinkSelectedPipeTextAnnotation()
+        {
+            if (_selectedPipeNodes.Count != 1)
+                return;
+
+            var rec = _selectedPipeNodes[0]?.Record;
+            if (rec == null || rec.PipeId.IsNull || !rec.PipeId.IsValid || rec.PipeId.IsErased)
+                return;
+
+            Database targetDb = _activeDatabase ?? rec.PipeId.Database ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            if (targetDb == null || targetDb.IsDisposed)
+                return;
+
+            try
+            {
+                _isInternalSessionMutation = true;
+                var session = DocumentSessionManager.GetOrCreateSession(targetDb);
+                var op = new UnlinkPipeTextAnnotationOperation(
+                    new[] { rec.PipeId },
+                    (touchedIds, isUndo) =>
+                    {
+                        palCheckPipe.SyncFromSessionIfOpen(targetDb);
+                        if (isUndo)
+                        {
+                            RefreshCurrentDatabase();
+                        }
+                    },
+                    targetDatabase: targetDb);
+                session.UndoRedoManager.ExecuteOperation(op);
+            }
+            catch (Exception ex)
+            {
+                StatusSummaryText = $"解除关联标注失败：{ex.Message}";
+                return;
+            }
+            finally
+            {
+                _isInternalSessionMutation = false;
+            }
+
+            RefreshCurrentDatabase();
+            StatusSummaryText = $"已解除管线 [{rec.PipeHandle}] 的关联标注";
+        }
+
+        /// <summary>
+        /// 解除当前选中管线的持久化流向箭头关联（清除 PIPE_FLOW_ARROW XData），
+        /// 纳入 Ctrl+Z 撤销栈并双向同步刷新属性面板与主核查面板（BUG-16）。
+        /// </summary>
+        public void UnlinkSelectedPipeFlowArrow()
+        {
+            if (_selectedPipeNodes.Count != 1)
+                return;
+
+            var rec = _selectedPipeNodes[0]?.Record;
+            if (rec == null || rec.PipeId.IsNull || !rec.PipeId.IsValid || rec.PipeId.IsErased)
+                return;
+
+            Database targetDb = _activeDatabase ?? rec.PipeId.Database ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            if (targetDb == null || targetDb.IsDisposed)
+                return;
+
+            try
+            {
+                _isInternalSessionMutation = true;
+                var session = DocumentSessionManager.GetOrCreateSession(targetDb);
+                var op = new UnlinkPipeFlowArrowOperation(
+                    new[] { rec.PipeId },
+                    (touchedIds, isUndo) =>
+                    {
+                        palCheckPipe.SyncFromSessionIfOpen(targetDb);
+                        if (isUndo)
+                        {
+                            RefreshCurrentDatabase();
+                        }
+                    },
+                    targetDatabase: targetDb);
+                session.UndoRedoManager.ExecuteOperation(op);
+            }
+            catch (Exception ex)
+            {
+                StatusSummaryText = $"解除关联流向箭头失败：{ex.Message}";
+                return;
+            }
+            finally
+            {
+                _isInternalSessionMutation = false;
+            }
+
+            RefreshCurrentDatabase();
+            StatusSummaryText = $"已解除管线 [{rec.PipeHandle}] 的关联流向箭头";
         }
 
         private static string FormatOriginalAutoNote(string tag, string originalAutoValue, PipeAttributeFieldState originalAutoState)

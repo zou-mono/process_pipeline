@@ -665,9 +665,17 @@ namespace process_pipeline.Core
             return committed;
         }
 
-        private static void SyncSinglePipeFlowContext(Database db, ObjectId pipeId, string reason)
+        internal static void SyncSinglePipeFlowContext(Database db, ObjectId pipeId, string reason)
         {
             if (db == null || pipeId.IsNull)
+                return;
+
+            SyncPipesFlowContext(db, new List<ObjectId> { pipeId }, reason);
+        }
+
+        internal static void SyncPipesFlowContext(Database db, List<ObjectId> pipeIds, string reason)
+        {
+            if (db == null || pipeIds == null || pipeIds.Count == 0)
                 return;
 
             try
@@ -680,13 +688,181 @@ namespace process_pipeline.Core
                     PipeLayerName = CadConfig.PipeLayers,
                     SuppressBlockingDialog = true
                 };
-                flowSvc.CheckIncremental(new List<ObjectId> { pipeId });
+                flowSvc.CheckIncremental(pipeIds);
                 DocumentSessionManager.RaiseSessionDataChanged(db, reason);
             }
             catch
             {
                 // 静默忽略非关键上下文刷新异常，不阻断主操作回写
             }
+        }
+    }
+
+    /// <summary>
+    /// 解除管线流向箭头持久化关联（清除 PIPE_FLOW_ARROW XData）可逆操作（支持单条与批量，BUG-16）：
+    /// 1. 清除管线上的 PIPE_FLOW_ARROW 扩展数据并局部重跑 CHKFLOW 恢复待核查冲突项与 PipeDatasetContext；
+    /// 2. 广播会话变更事件实时同步属性编辑面板（PIPEATTR）与核查面板；
+    /// 3. Undo 时完整恢复原 PIPE_FLOW_ARROW 句柄并同步刷新。
+    /// </summary>
+    public class UnlinkPipeFlowArrowOperation : IUserOperation
+    {
+        private sealed class FlowUnlinkRecord
+        {
+            public ObjectId PipeId { get; set; }
+            public string PipeHandle { get; set; } = string.Empty;
+            public string PreviousPinnedArrowHandle { get; set; } = string.Empty;
+            public bool HasCaptured { get; set; }
+            public bool Unlinked { get; set; }
+        }
+
+        private readonly List<FlowUnlinkRecord> _records;
+        private readonly Database _targetDatabase;
+        private readonly Action<IReadOnlyList<ObjectId>, bool> _onAfterExecuteOrUndo;
+
+        public string Description { get; }
+        public bool TouchesCadDatabase => true;
+        public ObjectId TargetObjectId => _records.Count > 0 ? _records[0].PipeId : ObjectId.Null;
+        public int LastUnlinkedCount => _records.Count(r => r.Unlinked);
+
+        public UnlinkPipeFlowArrowOperation(
+            IEnumerable<ObjectId> pipeIds,
+            Action<IReadOnlyList<ObjectId>, bool> onAfterExecuteOrUndo = null,
+            Database targetDatabase = null)
+        {
+            if (pipeIds == null)
+                throw new ArgumentNullException(nameof(pipeIds));
+
+            _onAfterExecuteOrUndo = onAfterExecuteOrUndo;
+            _targetDatabase = targetDatabase;
+
+            var seen = new HashSet<ObjectId>();
+            _records = new List<FlowUnlinkRecord>();
+            foreach (ObjectId id in pipeIds)
+            {
+                if (!id.IsNull && seen.Add(id))
+                {
+                    _records.Add(new FlowUnlinkRecord
+                    {
+                        PipeId = id,
+                        PipeHandle = id.IsValid ? id.Handle.ToString() : string.Empty
+                    });
+                }
+            }
+
+            if (_records.Count == 0)
+                throw new ArgumentException("待解除流向箭头关联的管线集合不能为空", nameof(pipeIds));
+
+            Description = _records.Count == 1
+                ? $"解除管线 [{_records[0].PipeHandle}] 的关联流向箭头"
+                : $"批量解除 {_records.Count} 条管线的关联流向箭头";
+        }
+
+        public void Execute()
+        {
+            Apply(isUndo: false);
+        }
+
+        public void Undo()
+        {
+            Apply(isUndo: true);
+        }
+
+        private void Apply(bool isUndo)
+        {
+            Database db = ResolveTargetDatabase();
+            if (db == null)
+                return;
+
+            Document activeDoc = null;
+            try { activeDoc = AcadApp.DocumentManager?.MdiActiveDocument; } catch { activeDoc = null; }
+            bool isActiveDoc = activeDoc != null && !activeDoc.IsDisposed && WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, db);
+
+            DocumentLock docLock = WorkbenchXrefManager.AcquireDocumentLockIfNeeded(db);
+            Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
+            var touchedPipeIds = new List<ObjectId>(_records.Count);
+
+            try
+            {
+                HostApplicationServices.WorkingDatabase = db;
+
+                if (isActiveDoc)
+                {
+                    try { process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphics(activeDoc); } catch { }
+                }
+
+                using (process_pipeline.Utils.PaletteRefreshManager.SuppressEventsScope())
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    Commands.FlowArrowService.EnsureFlowArrowRegAppRegistered(db, tr);
+
+                    foreach (FlowUnlinkRecord rec in _records)
+                    {
+                        if (!rec.PipeId.IsValid || rec.PipeId.IsErased)
+                            continue;
+
+                        Entity ent = tr.GetObject(rec.PipeId, OpenMode.ForWrite, false) as Entity;
+                        if (ent == null || ent.IsErased)
+                            continue;
+
+                        if (!isUndo)
+                        {
+                            rec.Unlinked = false;
+                            if (!rec.HasCaptured)
+                            {
+                                rec.PipeHandle = ent.Handle.ToString();
+                                rec.PreviousPinnedArrowHandle = Commands.FlowArrowService.ReadLinkedArrowHandleFromXData(ent);
+                                rec.HasCaptured = true;
+                            }
+
+                            if (!string.IsNullOrWhiteSpace(rec.PreviousPinnedArrowHandle))
+                            {
+                                Commands.FlowArrowService.ClearLinkedArrowHandleFromXData(ent);
+                                rec.Unlinked = true;
+                                touchedPipeIds.Add(rec.PipeId);
+                            }
+                        }
+                        else
+                        {
+                            if (!string.IsNullOrWhiteSpace(rec.PreviousPinnedArrowHandle))
+                            {
+                                Commands.FlowArrowService.WriteLinkedArrowHandleToXData(ent, rec.PreviousPinnedArrowHandle);
+                                touchedPipeIds.Add(rec.PipeId);
+                            }
+                        }
+                    }
+
+                    tr.Commit();
+                }
+
+                if (touchedPipeIds.Count > 0)
+                {
+                    ResolveFlowArrowConflictOperation.SyncPipesFlowContext(
+                        db,
+                        touchedPipeIds,
+                        isUndo ? "CHKFLOW:UndoUnlinkArrow" : "CHKFLOW:UnlinkArrow");
+                    _onAfterExecuteOrUndo?.Invoke(touchedPipeIds, isUndo);
+                }
+            }
+            finally
+            {
+                if (prevWorkingDb != null)
+                {
+                    try { HostApplicationServices.WorkingDatabase = prevWorkingDb; } catch { }
+                }
+                docLock?.Dispose();
+            }
+        }
+
+        private Database ResolveTargetDatabase()
+        {
+            if (_targetDatabase != null)
+                return _targetDatabase;
+            foreach (var rec in _records)
+            {
+                if (!rec.PipeId.IsNull && rec.PipeId.Database != null)
+                    return rec.PipeId.Database;
+            }
+            try { return AcadApp.DocumentManager?.MdiActiveDocument?.Database; } catch { return null; }
         }
     }
 
@@ -1247,8 +1423,9 @@ namespace process_pipeline.Core
 
     /// <summary>
     /// 规划文字标注单向共享关联可逆操作（N 条规划管线可共享引用同一文字标注）：
-    /// 仅向目标管线写入 PIPE_CHECK_LINK XData 指向文字标注句柄，不创建 CAD Group，不改动文字标注本体，
-    /// 不抢占相邻管线的既有配对，同步刷新 PipeDatasetContext 并完整支持 Ctrl+Z / Ctrl+Y 撤销重做。
+    /// 仅向目标管线写入专属 PIPE_TEXT_LINK XData 指向文字标注句柄（与 ws 属性块 PIPE_CHECK_LINK 完全正交隔离），
+    /// 不创建 CAD Group，不改动文字标注本体，不抢占相邻管线的既有配对，
+    /// 同步刷新 PipeDatasetContext 并完整支持 Ctrl+Z / Ctrl+Y 撤销重做。
     /// </summary>
     public class LinkPipeTextAnnotationOperation : IUserOperation
     {
@@ -1258,7 +1435,8 @@ namespace process_pipeline.Core
             public string PipeHandle { get; set; } = string.Empty;
             public CheckIssueItem BeforeSnapshot { get; set; }
             public bool HasCapturedInitialState { get; set; }
-            public string PreviousPipeXDataHandle { get; set; } = string.Empty;
+            public string PreviousPipeTextLinkHandle { get; set; } = string.Empty;
+            public string PreviousLegacyCheckLinkTextHandle { get; set; } = string.Empty;
             public double? PrevTextDiameter { get; set; }
             public double? PrevTextSlope { get; set; }
             public double? PrevTextLength { get; set; }
@@ -1349,7 +1527,7 @@ namespace process_pipeline.Core
                         ?? (textEnt is DBText dt ? dt.TextString : ((MText)textEnt).Text)
                         ?? string.Empty;
 
-                    PipeSpatialMatcher.EnsureRegAppRegistered(db, tr);
+                    PipeSpatialMatcher.EnsureTextLinkRegAppRegistered(db, tr);
 
                     var session = DocumentSessionManager.GetOrCreateSession(db);
                     var datasetCtx = session?.DatasetContext;
@@ -1371,7 +1549,9 @@ namespace process_pipeline.Core
                         if (!rec.HasCapturedInitialState)
                         {
                             rec.PipeHandle = pipeEnt.Handle.ToString();
-                            rec.PreviousPipeXDataHandle = PipeSpatialMatcher.ReadLinkedHandleFromXData(pipeEnt);
+                            rec.PreviousPipeTextLinkHandle = PipeSpatialMatcher.ReadTextLinkedHandleFromXData(pipeEnt);
+                            string verified = PipeSpatialMatcher.ReadVerifiedTextLinkedHandleFromXData(db, tr, pipeEnt, out bool isLegacy);
+                            rec.PreviousLegacyCheckLinkTextHandle = isLegacy ? verified : string.Empty;
                             if (datasetCtx != null && datasetCtx.PlanPipesById.TryGetValue(rec.PipeId, out var prevInfo) && prevInfo != null)
                             {
                                 rec.PrevTextDiameter = prevInfo.TextDiameter;
@@ -1383,8 +1563,8 @@ namespace process_pipeline.Core
                             rec.HasCapturedInitialState = true;
                         }
 
-                        // 仅在管线侧写入单向 XData(PIPE_CHECK_LINK)，绝不改动文字标注本体、绝不创建 Group、绝不抢占相邻管线
-                        PipeSpatialMatcher.WriteLinkedHandleToXData(pipeEnt, LinkedTextHandle);
+                        // 仅在管线侧写入专属单向 XData(PIPE_TEXT_LINK)，与 ws 块 PIPE_CHECK_LINK 完全正交隔离
+                        PipeSpatialMatcher.WriteTextLinkedHandleToXData(pipeEnt, LinkedTextHandle);
                         rec.LastExecuteSucceeded = true;
 
                         if (datasetCtx != null)
@@ -1410,8 +1590,8 @@ namespace process_pipeline.Core
                             string textPreview = string.IsNullOrWhiteSpace(LinkedTextDisplay)
                                 ? $"[{LinkedTextHandle}]"
                                 : $"[{LinkedTextHandle}] '{LinkedTextDisplay}'";
-                            afterSnapshot.Description = $"已人工关联文字标注 {textPreview}";
-                            afterSnapshot.Remark = $"已人工关联文字标注 {textPreview}（已修复）";
+                            afterSnapshot.Description = $"已关联文字标注 {textPreview}";
+                            afterSnapshot.Remark = $"已关联文字标注 {textPreview}（已持久化，可右键解除或改绑）";
                             afterSnapshot.RelatedObjectIds = new List<ObjectId> { _targetTextId };
                             afterSnapshot.PeerReferenceObjectIds = new List<ObjectId>();
                             afterList.Add((rec.PipeId, afterSnapshot));
@@ -1422,6 +1602,7 @@ namespace process_pipeline.Core
                 }
 
                 _onBatchStateRestoredOrChanged?.Invoke(afterList, false);
+                DocumentSessionManager.RaiseSessionDataChanged(db, "CHKATTR:LinkText");
             }
             finally
             {
@@ -1452,6 +1633,7 @@ namespace process_pipeline.Core
 
                 using (Transaction tr = db.TransactionManager.StartTransaction())
                 {
+                    PipeSpatialMatcher.EnsureTextLinkRegAppRegistered(db, tr);
                     PipeSpatialMatcher.EnsureRegAppRegistered(db, tr);
 
                     foreach (PipeLinkRecord rec in _records)
@@ -1461,10 +1643,13 @@ namespace process_pipeline.Core
                             Entity pipeEnt = tr.GetObject(rec.PipeId, OpenMode.ForWrite, false) as Entity;
                             if (pipeEnt != null)
                             {
-                                if (string.IsNullOrWhiteSpace(rec.PreviousPipeXDataHandle))
-                                    PipeSpatialMatcher.ClearLinkedHandleFromXData(pipeEnt);
+                                if (string.IsNullOrWhiteSpace(rec.PreviousPipeTextLinkHandle))
+                                    PipeSpatialMatcher.ClearTextLinkedHandleFromXData(pipeEnt);
                                 else
-                                    PipeSpatialMatcher.WriteLinkedHandleToXData(pipeEnt, rec.PreviousPipeXDataHandle);
+                                    PipeSpatialMatcher.WriteTextLinkedHandleToXData(pipeEnt, rec.PreviousPipeTextLinkHandle);
+
+                                if (!string.IsNullOrWhiteSpace(rec.PreviousLegacyCheckLinkTextHandle))
+                                    PipeSpatialMatcher.WriteLinkedHandleToXData(pipeEnt, rec.PreviousLegacyCheckLinkTextHandle);
                             }
                         }
 
@@ -1485,6 +1670,7 @@ namespace process_pipeline.Core
                 }
 
                 _onBatchStateRestoredOrChanged?.Invoke(beforeList, true);
+                DocumentSessionManager.RaiseSessionDataChanged(db, "CHKATTR:UndoLinkText");
             }
             finally
             {
@@ -1538,6 +1724,226 @@ namespace process_pipeline.Core
             if (double.TryParse(val.ToString(), out double num) && num > 0)
                 return num;
             return null;
+        }
+    }
+
+    /// <summary>
+    /// 解除规划管线文字标注持久化关联（清除 PIPE_TEXT_LINK 与指向文字的旧 PIPE_CHECK_LINK）可逆操作（支持单条与批量，BUG-16）：
+    /// 1. 清除管线侧文字关联 XData（绝不误删 ws 属性块绑定的 PIPE_CHECK_LINK）；
+    /// 2. 立即重算共享数据准备层与 CHKATTR 核查状态（使管线恢复至【待核查】并重新列出全部候选标注）；
+    /// 3. 广播会话变更事件实时同步属性编辑面板（PIPEATTR）与核查面板，且完整支持 Ctrl+Z / Ctrl+Y 撤销重做。
+    /// </summary>
+    public class UnlinkPipeTextAnnotationOperation : IUserOperation
+    {
+        private sealed class TextUnlinkRecord
+        {
+            public ObjectId PipeId { get; set; }
+            public string PipeHandle { get; set; } = string.Empty;
+            public string PreviousPipeTextLinkHandle { get; set; } = string.Empty;
+            public string PreviousLegacyCheckLinkTextHandle { get; set; } = string.Empty;
+            public bool HasCaptured { get; set; }
+            public bool Unlinked { get; set; }
+        }
+
+        private readonly List<TextUnlinkRecord> _records;
+        private readonly Database _targetDatabase;
+        private readonly Action<IReadOnlyList<ObjectId>, bool> _onAfterExecuteOrUndo;
+
+        public string Description { get; }
+        public bool TouchesCadDatabase => true;
+        public ObjectId TargetObjectId => _records.Count > 0 ? _records[0].PipeId : ObjectId.Null;
+        public int LastUnlinkedCount => _records.Count(r => r.Unlinked);
+
+        public UnlinkPipeTextAnnotationOperation(
+            IEnumerable<ObjectId> pipeIds,
+            Action<IReadOnlyList<ObjectId>, bool> onAfterExecuteOrUndo = null,
+            Database targetDatabase = null)
+        {
+            if (pipeIds == null)
+                throw new ArgumentNullException(nameof(pipeIds));
+
+            _onAfterExecuteOrUndo = onAfterExecuteOrUndo;
+            _targetDatabase = targetDatabase;
+
+            var seen = new HashSet<ObjectId>();
+            _records = new List<TextUnlinkRecord>();
+            foreach (ObjectId id in pipeIds)
+            {
+                if (!id.IsNull && seen.Add(id))
+                {
+                    _records.Add(new TextUnlinkRecord
+                    {
+                        PipeId = id,
+                        PipeHandle = id.IsValid ? id.Handle.ToString() : string.Empty
+                    });
+                }
+            }
+
+            if (_records.Count == 0)
+                throw new ArgumentException("待解除标注关联的管线集合不能为空", nameof(pipeIds));
+
+            Description = _records.Count == 1
+                ? $"解除管线 [{_records[0].PipeHandle}] 的关联标注"
+                : $"批量解除 {_records.Count} 条管线的关联标注";
+        }
+
+        public void Execute()
+        {
+            Apply(isUndo: false);
+        }
+
+        public void Undo()
+        {
+            Apply(isUndo: true);
+        }
+
+        private void Apply(bool isUndo)
+        {
+            Database db = ResolveTargetDatabase();
+            if (db == null)
+                return;
+
+            Document activeDoc = null;
+            try { activeDoc = AcadApp.DocumentManager?.MdiActiveDocument; } catch { activeDoc = null; }
+            bool isActiveDoc = activeDoc != null && !activeDoc.IsDisposed && WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, db);
+
+            DocumentLock docLock = WorkbenchXrefManager.AcquireDocumentLockIfNeeded(db);
+            Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
+            var touchedPipeIds = new List<ObjectId>(_records.Count);
+
+            try
+            {
+                HostApplicationServices.WorkingDatabase = db;
+
+                if (isActiveDoc)
+                {
+                    try { process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphics(activeDoc); } catch { }
+                }
+
+                using (process_pipeline.Utils.PaletteRefreshManager.SuppressEventsScope())
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    PipeSpatialMatcher.EnsureTextLinkRegAppRegistered(db, tr);
+                    PipeSpatialMatcher.EnsureRegAppRegistered(db, tr);
+
+                    foreach (TextUnlinkRecord rec in _records)
+                    {
+                        if (!rec.PipeId.IsValid || rec.PipeId.IsErased)
+                            continue;
+
+                        Entity ent = tr.GetObject(rec.PipeId, OpenMode.ForWrite, false) as Entity;
+                        if (ent == null || ent.IsErased)
+                            continue;
+
+                        if (!isUndo)
+                        {
+                            rec.Unlinked = false;
+                            if (!rec.HasCaptured)
+                            {
+                                rec.PipeHandle = ent.Handle.ToString();
+                                rec.PreviousPipeTextLinkHandle = PipeSpatialMatcher.ReadTextLinkedHandleFromXData(ent);
+                                string verified = PipeSpatialMatcher.ReadVerifiedTextLinkedHandleFromXData(db, tr, ent, out bool isLegacy);
+                                rec.PreviousLegacyCheckLinkTextHandle = isLegacy ? verified : string.Empty;
+                                rec.HasCaptured = true;
+                            }
+
+                            if (!string.IsNullOrWhiteSpace(rec.PreviousPipeTextLinkHandle) ||
+                                !string.IsNullOrWhiteSpace(rec.PreviousLegacyCheckLinkTextHandle))
+                            {
+                                PipeSpatialMatcher.ClearTextLinkedHandleFromXData(ent, db, tr);
+                                rec.Unlinked = true;
+                                touchedPipeIds.Add(rec.PipeId);
+                            }
+                        }
+                        else
+                        {
+                            bool restored = false;
+                            if (!string.IsNullOrWhiteSpace(rec.PreviousPipeTextLinkHandle))
+                            {
+                                PipeSpatialMatcher.WriteTextLinkedHandleToXData(ent, rec.PreviousPipeTextLinkHandle);
+                                restored = true;
+                            }
+                            if (!string.IsNullOrWhiteSpace(rec.PreviousLegacyCheckLinkTextHandle))
+                            {
+                                PipeSpatialMatcher.WriteLinkedHandleToXData(ent, rec.PreviousLegacyCheckLinkTextHandle);
+                                restored = true;
+                            }
+                            if (restored)
+                            {
+                                touchedPipeIds.Add(rec.PipeId);
+                            }
+                        }
+                    }
+
+                    tr.Commit();
+                }
+
+                if (touchedPipeIds.Count > 0)
+                {
+                    SyncPipesTextContext(db, touchedPipeIds, isUndo ? "CHKATTR:UndoUnlinkText" : "CHKATTR:UnlinkText");
+                    _onAfterExecuteOrUndo?.Invoke(touchedPipeIds, isUndo);
+                }
+            }
+            finally
+            {
+                if (prevWorkingDb != null)
+                {
+                    try { HostApplicationServices.WorkingDatabase = prevWorkingDb; } catch { }
+                }
+                docLock?.Dispose();
+            }
+        }
+
+        internal static void SyncPipesTextContext(Database db, List<ObjectId> pipeIds, string reason)
+        {
+            if (db == null || pipeIds == null || pipeIds.Count == 0)
+                return;
+
+            try
+            {
+                var session = DocumentSessionManager.GetOrCreateSession(db);
+                var ctx = session?.DatasetContext;
+                if (ctx != null)
+                {
+                    // 先清空受影响管线的文字缓存，避免未再匹配时残留旧的 TextDiameter / MatchedTextHandle
+                    foreach (ObjectId id in pipeIds)
+                    {
+                        if (ctx.PlanPipesById.TryGetValue(id, out var info) && info != null)
+                        {
+                            info.TextDiameter = null;
+                            info.TextSlope = null;
+                            info.TextLength = null;
+                            info.RawLabelText = string.Empty;
+                            info.MatchedTextHandle = string.Empty;
+                            info.SyncToPolylineAttributes();
+                        }
+                    }
+                    ctx.LastPlanTextMatchSummary = null;
+                }
+
+                var matchSvc = new Commands.MatchGroupService(db, null)
+                {
+                    SuppressBlockingDialog = true
+                };
+                matchSvc.CheckIncremental(pipeIds);
+                DocumentSessionManager.RaiseSessionDataChanged(db, reason);
+            }
+            catch
+            {
+                // 静默忽略非关键上下文刷新异常，不阻断主操作回写
+            }
+        }
+
+        private Database ResolveTargetDatabase()
+        {
+            if (_targetDatabase != null)
+                return _targetDatabase;
+            foreach (var rec in _records)
+            {
+                if (!rec.PipeId.IsNull && rec.PipeId.Database != null)
+                    return rec.PipeId.Database;
+            }
+            try { return AcadApp.DocumentManager?.MdiActiveDocument?.Database; } catch { return null; }
         }
     }
 

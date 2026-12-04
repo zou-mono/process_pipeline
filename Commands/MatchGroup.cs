@@ -749,7 +749,70 @@ namespace process_pipeline.Commands
 
             // 5. 空间或 XData 1:1 唯一匹配成功但尚未建立 CAD Group 的管线：
             //    - 在上版/勘测属性块图纸模式下（!IsPlanningTextMode），列入 ToRecheck 待复核以支持查看连线与一键成组；
-            //    - Stage 10 Commit 10.2：在规划文字标注图纸模式下（IsPlanningTextMode == true），1:1 正常配对且格式规范的管线直接视为合规通过，既不列为异常也不列入待复核
+            //    - 在规划文字标注图纸模式下（IsPlanningTextMode == true），正常空间 1:1 自动匹配静默通过不刷屏；
+            //      但对通过 XData（PIPE_TEXT_LINK / 兼容旧 PIPE_CHECK_LINK）持久化关联的管线，自动回显到【已修复】分组，
+            //      确保保存重开图纸后仍可直观复核高亮连线并右键“解除关联标注”或改绑（BUG-16）。
+            if (IsPlanningTextMode)
+            {
+                foreach (PipeAttachmentMatchItem unique in summary.UniqueMatches)
+                {
+                    context?.Step();
+                    if (unique?.Pipe == null || unique.Pipe.PipeId.IsNull || unique.MatchedAttachment == null)
+                        continue;
+
+                    if (unique.Channel != SpatialMatchChannel.XDataLink)
+                        continue;
+
+                    ObjectId pipeId = unique.Pipe.PipeId;
+                    if (issues.ContainsKey(pipeId))
+                        continue;
+
+                    ExtractDiameterAndHeight(unique.MatchedAttachment.Attributes, out double diam, out double height);
+
+                    string labelPreview = !string.IsNullOrWhiteSpace(unique.MatchedAttachment.BlockNameOrText)
+                        ? $" '{unique.MatchedAttachment.BlockNameOrText}'"
+                        : string.Empty;
+                    string desc = $"已关联文字标注 [{unique.MatchedAttachment.Handle}]{labelPreview}";
+                    string remark = $"{desc}（已持久化，可右键解除或改绑）";
+
+                    var possibleMatches = unique.PossibleMatches != null && unique.PossibleMatches.Count > 0
+                        ? unique.PossibleMatches
+                        : new List<MatchItem>
+                        {
+                            new MatchItem(
+                                unique.MatchedAttachment.AttachmentId,
+                                unique.MatchedAttachment.Position,
+                                unique.DistanceToCurve,
+                                unique.ClosestPointOnPipe,
+                                unique.MatchedAttachment.RotationDegrees ?? 0.0,
+                                unique.AngleDifferenceDegrees ?? 0.0,
+                                true)
+                        };
+
+                    issues[pipeId] = new CheckIssueItem
+                    {
+                        IssueId = $"{RuleId}:{unique.Pipe.Handle}:0",
+                        RuleId = RuleId,
+                        RuleName = RuleName,
+                        Type = ProblemType.OneToMany,
+                        Level = ProblemLevel.Warning,
+                        Status = IssueReviewStatus.Resolved,
+                        TargetObjectId = pipeId,
+                        TargetHandle = unique.Pipe.Handle,
+                        LayerName = unique.Pipe.LayerName,
+                        RelatedObjectIds = new List<ObjectId> { unique.MatchedAttachment.AttachmentId },
+                        PeerReferenceObjectIds = new List<ObjectId>(),
+                        Location = unique.Pipe.MidPoint,
+                        Diameter = diam,
+                        Height = height,
+                        Description = desc,
+                        Remark = remark,
+                        PossibleMatches = possibleMatches,
+                        RulePayload = unique
+                    };
+                }
+            }
+
             if (IncludeUnboundUniqueMatches && !IsPlanningTextMode)
             {
                 foreach (PipeAttachmentMatchItem unique in summary.UniqueMatches)

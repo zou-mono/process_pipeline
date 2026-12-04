@@ -386,10 +386,19 @@ namespace process_pipeline.Commands
 
                     if (pNearSame)
                     {
-                        if (problems.ContainsKey(pipeId))
+                        // 无论当次会话还是保存重开图纸，均将通过 PIPE_FLOW_ARROW 持久化的关联项回显为【已修复】，
+                        // 便于复核高亮连线并随时右键“解除关联流向箭头”（BUG-16）
+                        problems[pipeId] = new ProblemItem
                         {
-                            problems[pipeId].IsFixed = true;
-                        }
+                            PipeId = pipeId,
+                            ArrowId = pinnedArrowId,
+                            Type = ProblemType.DirectionConflict,
+                            Level = ProblemLevel.Warning,
+                            IsFixed = true,
+                            Location = GeometryHelper.RepresentativePoint(pipe_ent),
+                            PossibleMatches = new List<MatchItem> { pinnedMatch },
+                            Description = $"已关联流向箭头 [{pinnedArrowHandle}]（流向一致，可右键解除）"
+                        };
                         SyncFlowDirectionToDatasetContext(
                             pipeId, pipe_ent, pinnedMatch, pSegAngle, pinnedArrowInfo.Rotation, lxCode,
                             isConsistent: true, hasConflict: false, statusText: $"流向一致（指定箭头[{pinnedArrowHandle}]）");
@@ -868,7 +877,8 @@ namespace process_pipeline.Commands
         /// <summary>
         /// 规则唯一标识。
         /// </summary>
-        public string RuleId => "FlowArrow";
+        public const string DefaultRuleId = "FlowArrow";
+        public string RuleId => DefaultRuleId;
 
         /// <summary>
         /// 规则中文显示名称。

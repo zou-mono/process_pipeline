@@ -745,6 +745,12 @@
                     <ContentControl Template="{StaticResource IconTemplate.ZoomTarget}" Width="16" Height="16" Focusable="False"/>
                   </MenuItem.Icon>
                 </MenuItem>
+                <MenuItem Header="解除关联标注"
+                          Click="CtxUnlinkTextAnnotation_Click"
+                          Visibility="{Binding CanUnlinkTextAnnotationVisibility}"/>
+                <MenuItem Header="解除关联流向箭头"
+                          Click="CtxUnlinkFlowArrow_Click"
+                          Visibility="{Binding CanUnlinkFlowArrowVisibility}"/>
               </ContextMenu>
             </DataGrid.ContextMenu>
             <DataGrid.Columns>
