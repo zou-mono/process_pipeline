@@ -838,7 +838,7 @@
       </Border>
     </Grid>
 
-    <!-- Row 2：底部 24px 紧凑状态栏 + 四色状态图例 -->
+    <!-- Row 2：底部 24px 紧凑状态栏 + 五色状态图例 -->
     <Border Grid.Row="2"
             Height="24"
             Margin="0,2,0,0"
@@ -861,13 +861,15 @@
 
         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="6,0,0,0">
           <Rectangle Width="8" Height="8" Fill="#FF9AA2AC" VerticalAlignment="Center" Margin="0,0,2,0"/>
-          <TextBlock Text="继承上版数据" FontSize="10.5" VerticalAlignment="Center" Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}" Margin="0,0,5,0"/>
+          <TextBlock Text="继承" FontSize="10.5" VerticalAlignment="Center" Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}" Margin="0,0,5,0" ToolTip="继承上版数据（无修改）"/>
+          <Rectangle Width="8" Height="8" Fill="#FF3FB950" VerticalAlignment="Center" Margin="0,0,2,0"/>
+          <TextBlock Text="人工" FontSize="10.5" VerticalAlignment="Center" Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}" Margin="0,0,5,0" ToolTip="人工编辑确认"/>
           <Rectangle Width="8" Height="8" Fill="#FFF2D024" VerticalAlignment="Center" Margin="0,0,2,0"/>
-          <TextBlock Text="自动识别" FontSize="10.5" VerticalAlignment="Center" Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}" Margin="0,0,5,0"/>
+          <TextBlock Text="自动" FontSize="10.5" VerticalAlignment="Center" Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}" Margin="0,0,5,0" ToolTip="自动识别待核查"/>
           <Rectangle Width="8" Height="8" Fill="#FFF07C28" VerticalAlignment="Center" Margin="0,0,2,0"/>
-          <TextBlock Text="默认" FontSize="10.5" VerticalAlignment="Center" Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}" Margin="0,0,5,0"/>
+          <TextBlock Text="默认" FontSize="10.5" VerticalAlignment="Center" Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}" Margin="0,0,5,0" ToolTip="默认占位待补全"/>
           <Rectangle Width="8" Height="8" Fill="#FFF14C4C" VerticalAlignment="Center" Margin="0,0,2,0"/>
-          <TextBlock Text="缺项" FontSize="10.5" VerticalAlignment="Center" Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}"/>
+          <TextBlock Text="缺项" FontSize="10.5" VerticalAlignment="Center" Foreground="{DynamicResource Brush.DataGrid.Text.Foreground}" ToolTip="无法自动匹配/缺项"/>
         </StackPanel>
       </Grid>
     </Border>

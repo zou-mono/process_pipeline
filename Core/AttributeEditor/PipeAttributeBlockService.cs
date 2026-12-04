@@ -12,11 +12,12 @@ using process_pipeline.Geometry;
 namespace process_pipeline.Core.AttributeEditor
 {
     /// <summary>
-    /// UI 属性面板与 CAD 图纸 ws 块参考双端统一四色 ACI 映射编解码器（Stage 12 里程碑 12.5）。
+    /// UI 属性面板与 CAD 图纸 ws 块参考双端统一五色 ACI 映射编解码器（Stage 12 里程碑 12.5）。
     /// </summary>
     public static class PipeAttributeColorCodec
     {
         public const short AciInherited = 8;       // 中灰：继承上版数据（无修改）
+        public const short AciManuallyEdited = 3;  // 翠绿：人工编辑确认
         public const short AciAutoMatched = 2;     // 亮黄：自动识别待核查（提醒人工审核）
         public const short AciDefaultPending = 30; // 鲜橙：仅填默认值待补全
         public const short AciMissing = 1;         // 警示红：有问题无法自动匹配
@@ -25,6 +26,7 @@ namespace process_pipeline.Core.AttributeEditor
         {
             switch (state)
             {
+                case PipeAttributeFieldState.ManuallyEdited: return AciManuallyEdited;
                 case PipeAttributeFieldState.AutoMatched: return AciAutoMatched;
                 case PipeAttributeFieldState.DefaultPending: return AciDefaultPending;
                 case PipeAttributeFieldState.MissingOrConflict: return AciMissing;
@@ -39,7 +41,7 @@ namespace process_pipeline.Core.AttributeEditor
 
         /// <summary>
         /// 按最需人工关注优先级聚合整块 ws 属性块参考颜色：
-        /// 无法自动匹配（红 ACI 1）＞ 默认待补全（橙 ACI 30）＞ 自动识别待核查（黄 ACI 2）＞ 继承上版数据无修改（灰 ACI 8）。
+        /// 无法自动匹配（红 ACI 1）＞ 默认待补全（橙 ACI 30）＞ 自动识别待核查（黄 ACI 2）＞ 人工编辑（绿 ACI 3）＞ 继承上版数据无修改（灰 ACI 8）。
         /// </summary>
         public static PipeAttributeFieldState ResolveBlockRollupState(IEnumerable<PipeAttributeFieldEntry> fields)
         {
@@ -59,7 +61,7 @@ namespace process_pipeline.Core.AttributeEditor
     }
 
     /// <summary>
-    /// 属性块字段四色状态扩展数据（XData: PIPE_ATTR_STATE）编解码器：确保关闭图纸重新打开后双端状态颜色完整保留。
+    /// 属性块字段五色状态扩展数据（XData: PIPE_ATTR_STATE）编解码器：确保关闭图纸重新打开后双端状态颜色完整保留。
     /// </summary>
     public static class PipeAttributeStateXDataCodec
     {
@@ -173,6 +175,7 @@ namespace process_pipeline.Core.AttributeEditor
         {
             switch (state)
             {
+                case PipeAttributeFieldState.ManuallyEdited: return "E";
                 case PipeAttributeFieldState.AutoMatched: return "A";
                 case PipeAttributeFieldState.DefaultPending: return "D";
                 case PipeAttributeFieldState.MissingOrConflict: return "M";
@@ -185,6 +188,7 @@ namespace process_pipeline.Core.AttributeEditor
             switch ((code ?? string.Empty).ToUpperInvariant())
             {
                 case "I": state = PipeAttributeFieldState.Inherited; return true;
+                case "E": state = PipeAttributeFieldState.ManuallyEdited; return true;
                 case "A": state = PipeAttributeFieldState.AutoMatched; return true;
                 case "D": state = PipeAttributeFieldState.DefaultPending; return true;
                 case "M": state = PipeAttributeFieldState.MissingOrConflict; return true;

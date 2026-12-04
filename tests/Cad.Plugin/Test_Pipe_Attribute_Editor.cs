@@ -62,8 +62,8 @@ namespace Cad.Plugin
             RunCase("12.3-03 右侧属性表双模式复制（仅属性值 / 属性名+属性值）校验", TestDualModeCopyFormatting);
             RunCase("12.4-01 强制生成 ws 属性块（19字段+Group+XData+不改管线图层）及 Undo/Redo 校验", TestForceCreateWsBlockAndUndoRedo);
             RunCase("12.4-02 策略 A 已有 ws 块改值即时同步写回图纸及 Undo/Redo 校验", TestStrategyAImmediateSyncOnBoundBlock);
-            RunCase("12.5-01 CAD 图纸 ws 块双层四色 ACI 着色（块级聚合+19字段级）及 ByBlock 适配校验", TestDualLayerFourColorCadBlockColoring);
-            RunCase("12.5-02 扩展数据 PIPE_ATTR_STATE 持久化与关图重开四色状态还原校验", TestXDataStatePersistenceAcrossSaveReopen);
+            RunCase("12.5-01 CAD 图纸 ws 块双层五色 ACI 着色（块级聚合+19字段级）及 ByBlock 适配校验", TestDualLayerFourColorCadBlockColoring);
+            RunCase("12.5-02 扩展数据 PIPE_ATTR_STATE 持久化与关图重开五色状态（含人工编辑）还原校验", TestXDataStatePersistenceAcrossSaveReopen);
             RunCase("12.6-01 交付前一键恢复 ws 块标准随层色（ByLayer）及 Undo/Redo 恢复高亮色校验", TestResetBlockColorsToByLayerAndUndoRedo);
             RunCase("12.7-01 前置核查全量汇总引擎（1:1自动匹配+上版继承+缺项待核查）真实样图校验", TestFullCheckDrivenAggregationOnRealDrawings);
             RunCase("12.7-02 刷新保护用户手填字段不被覆盖及恢复自动匹配值校验", TestManualEditPreservationAndResetToAuto);
@@ -542,6 +542,12 @@ namespace Cad.Plugin
             vm.TreeNodes[1].IsExpanded = true;
 
             var leaves = vm.TreeNodes[1].Children;
+            // 模拟 101 的 WIDTH 原本为程序自动识别的 400
+            var width101 = leaves[0].Record.GetField("WIDTH");
+            width101.State = PipeAttributeFieldState.AutoMatched;
+            width101.OriginalAutoValue = "400";
+            width101.OriginalAutoState = PipeAttributeFieldState.AutoMatched;
+
             // 多选 101 (WIDTH=400, TYPE=HDPE) 和 102 (WIDTH=600, TYPE=HDPE)
             vm.HandleTreeNodeClick(leaves[0], ctrlPressed: false, shiftPressed: false, userInitiated: false);
             vm.HandleTreeNodeClick(leaves[1], ctrlPressed: true, shiftPressed: false, userInitiated: false);
@@ -560,14 +566,33 @@ namespace Cad.Plugin
             AssertTrue(leaves[0].Record.GetField("GHZT").Value == "2" && leaves[1].Record.GetField("GHZT").Value == "2",
                 "下拉单击选定 '2 - 规划改建' 后内部应仅存储编号 '2' 并同步到选中管线");
 
-            // 批量赋值 WIDTH=500 -> 101 与 102 同步更新为 500，且标记为手工修改
+            // 批量赋值 WIDTH=500 -> 101 与 102 同步更新为 500，且标记为手工修改 + 人工编辑绿色态
             widthRow.EditValue = "500";
             AssertTrue(leaves[0].Record.GetField("WIDTH").Value == "500" && leaves[1].Record.GetField("WIDTH").Value == "500",
                 "批量赋值后 101 与 102 的 WIDTH 均应更新为 500");
             AssertTrue(leaves[0].Record.GetField("WIDTH").IsManuallyEdited && leaves[1].Record.GetField("WIDTH").IsManuallyEdited,
                 "批量赋值后应标记 IsManuallyEdited=true");
+            AssertTrue(leaves[0].Record.GetField("WIDTH").State == PipeAttributeFieldState.ManuallyEdited &&
+                       leaves[1].Record.GetField("WIDTH").State == PipeAttributeFieldState.ManuallyEdited,
+                "人工修改为有效值后字段状态应切换为 ManuallyEdited（绿色）");
+            // 单选 101 验证悬停弹窗信息保留标注“原自动识别值：400”
+            vm.HandleTreeNodeClick(leaves[0], ctrlPressed: false, shiftPressed: false, userInitiated: false);
+            var singleWidthRow = vm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "WIDTH", StringComparison.OrdinalIgnoreCase));
+            AssertTrue(singleWidthRow.RowToolTipText.Contains("人工编辑") && singleWidthRow.RowToolTipText.Contains("原自动识别值：400"),
+                $"人工修改原自动识别管径后悬停提示应保留标注原自动识别值，实际：\n{singleWidthRow.RowToolTipText}");
+            // 恢复双选继续校验清空与重置
+            vm.HandleTreeNodeClick(leaves[1], ctrlPressed: true, shiftPressed: false, userInitiated: false);
             AssertTrue(leaves[2].Record.GetField("WIDTH").Value == "800",
                 "未选中的 103 不应被批量修改影响");
+
+            // 手动清空必填项 WIDTH -> 应立即标红 MissingOrConflict；再恢复自动值应还原原状态
+            vm.ApplyFieldEdit("WIDTH", "");
+            AssertTrue(leaves[0].Record.GetField("WIDTH").State == PipeAttributeFieldState.MissingOrConflict,
+                "手动清空必填项 WIDTH 应转为 MissingOrConflict（红色）");
+            vm.ResetFieldToAuto("WIDTH");
+            AssertTrue(!leaves[0].Record.GetField("WIDTH").IsManuallyEdited &&
+                       leaves[0].Record.GetField("WIDTH").State == leaves[0].Record.GetField("WIDTH").OriginalAutoState,
+                "恢复该字段为自动匹配值后应还原 OriginalAutoState 并清除 IsManuallyEdited");
         }
 
         private static void TestDualModeCopyFormatting()
@@ -749,7 +774,7 @@ namespace Cad.Plugin
                 var snapshot = PipeAttributeBasicLoader.LoadSnapshot(workDb, null, prevDwgPath);
                 var rec = snapshot.Records[0];
 
-                // 手工配置 4 种字段状态混合场景
+                // 手工配置 5 种字段状态混合场景
                 foreach (var f in rec.Fields)
                 {
                     f.Value = "10";
@@ -761,6 +786,9 @@ namespace Cad.Plugin
                 rec.GetField("PD").Value = "0";
                 rec.GetField("LEN").State = PipeAttributeFieldState.AutoMatched;
                 rec.GetField("LEN").Value = "123.45";
+                rec.GetField("BZH").State = PipeAttributeFieldState.ManuallyEdited;
+                rec.GetField("BZH").Value = "人工核改备注";
+                rec.GetField("BZH").IsManuallyEdited = true;
 
                 var receipt = PipeAttributeBlockService.UpsertPipeBlock(workDb, rec, null, null, prevDwgPath);
                 AssertTrue(receipt.WasCreatedNewBlock && !receipt.BlockId.IsNull, "应成功新建带双层着色的 ws 块");
@@ -783,13 +811,19 @@ namespace Cad.Plugin
                         }
                     }
                     AssertTrue(PipeAttributeColorCodec.AciAutoMatched == 2, "自动识别状态 ACI 应为 2（黄色）");
+                    AssertTrue(PipeAttributeColorCodec.AciManuallyEdited == 3, "人工编辑状态 ACI 应为 3（绿色）");
                     AssertTrue(PipeAttributeVisualPalette.GetStateDisplayName(PipeAttributeFieldState.Inherited) == "继承上版数据",
                         "继承状态中文文案应为'继承上版数据'");
+                    AssertTrue(PipeAttributeVisualPalette.GetStateDisplayName(PipeAttributeFieldState.ManuallyEdited) == "人工编辑",
+                        "人工编辑状态中文文案应为'人工编辑'");
                     AssertTrue(PipeAttributeVisualPalette.GetStateDisplayName(PipeAttributeFieldState.AutoMatched) == "自动识别待核查",
                         "自动识别状态中文文案应为'自动识别待核查'");
+                    AssertTrue(ReferenceEquals(PipeAttributeVisualPalette.GetAccentBrush(PipeAttributeFieldState.ManuallyEdited), PipeAttributeVisualPalette.ManuallyEditedAccentBrush),
+                        "人工编辑状态 UI 色条应返回 ManuallyEditedAccentBrush");
                     AssertTrue(attColorByTag["WIDTH"] == PipeAttributeColorCodec.AciMissing, $"WIDTH 应为 ACI 1，实际 {attColorByTag["WIDTH"]}");
                     AssertTrue(attColorByTag["PD"] == PipeAttributeColorCodec.AciDefaultPending, $"PD 应为 ACI 30，实际 {attColorByTag["PD"]}");
                     AssertTrue(attColorByTag["LEN"] == PipeAttributeColorCodec.AciAutoMatched, $"LEN 应为 ACI 2，实际 {attColorByTag["LEN"]}");
+                    AssertTrue(attColorByTag["BZH"] == PipeAttributeColorCodec.AciManuallyEdited, $"BZH 应为 ACI 3，实际 {attColorByTag["BZH"]}");
                     AssertTrue(attColorByTag["TYPE"] == PipeAttributeColorCodec.AciInherited, $"TYPE 应为 ACI 8，实际 {attColorByTag["TYPE"]}");
 
                     // 校验 ws 块定义内非文字几何图元已适配 ByBlock
@@ -803,7 +837,7 @@ namespace Cad.Plugin
                     }
                 }
 
-                // 消除缺项 -> 整块应降级为橙 ACI 30；消除默认项 -> 黄 ACI 2；全部继承 -> 灰 ACI 8
+                // 消除缺项 -> 整块应降级为橙 ACI 30；消除默认项 -> 黄 ACI 2；消除自动项 -> 绿 ACI 3；全部继承 -> 灰 ACI 8
                 rec.GetField("WIDTH").Value = "600";
                 rec.GetField("WIDTH").State = PipeAttributeFieldState.AutoMatched;
                 PipeAttributeBlockService.UpsertPipeBlock(workDb, rec);
@@ -822,6 +856,17 @@ namespace Cad.Plugin
                     var br = (BlockReference)tr.GetObject(rec.BlockId, OpenMode.ForRead);
                     AssertTrue(br.ColorIndex == PipeAttributeColorCodec.AciAutoMatched,
                         $"仅剩自动识别待核查项时整块颜色应为 ACI 2，实际为 ACI {br.ColorIndex}");
+                }
+
+                rec.GetField("WIDTH").State = PipeAttributeFieldState.ManuallyEdited;
+                rec.GetField("PD").State = PipeAttributeFieldState.ManuallyEdited;
+                rec.GetField("LEN").State = PipeAttributeFieldState.Inherited;
+                PipeAttributeBlockService.UpsertPipeBlock(workDb, rec);
+                using (var tr = workDb.TransactionManager.StartOpenCloseTransaction())
+                {
+                    var br = (BlockReference)tr.GetObject(rec.BlockId, OpenMode.ForRead);
+                    AssertTrue(br.ColorIndex == PipeAttributeColorCodec.AciManuallyEdited,
+                        $"仅剩人工编辑+继承项时整块颜色应为 ACI 3，实际为 ACI {br.ColorIndex}");
                 }
 
                 foreach (var f in rec.Fields) f.State = PipeAttributeFieldState.Inherited;
@@ -862,6 +907,8 @@ namespace Cad.Plugin
                     rec.GetField("WIDTH").State = PipeAttributeFieldState.AutoMatched;
                     rec.GetField("PD").Value = "0";
                     rec.GetField("PD").State = PipeAttributeFieldState.DefaultPending;
+                    rec.GetField("BZH").Value = "人工手改持久化验证";
+                    rec.GetField("BZH").State = PipeAttributeFieldState.ManuallyEdited;
 
                     PipeAttributeBlockService.UpsertPipeBlock(workDb, rec, null, null, prevDwgPath);
                     workDb.SaveAs(tempDwgPath, DwgVersion.Current);
@@ -882,8 +929,40 @@ namespace Cad.Plugin
                         $"重开图纸后 WIDTH 状态应保留为 AutoMatched，实际为 {reloadedRec.GetField("WIDTH").State}");
                     AssertTrue(reloadedRec.GetField("PD").State == PipeAttributeFieldState.DefaultPending,
                         $"重开图纸后 PD 状态应保留为 DefaultPending，实际为 {reloadedRec.GetField("PD").State}");
+                    AssertTrue(reloadedRec.GetField("BZH").State == PipeAttributeFieldState.ManuallyEdited &&
+                               reloadedRec.GetField("BZH").IsManuallyEdited &&
+                               reloadedRec.GetField("BZH").Value == "人工手改持久化验证",
+                        $"重开图纸后 BZH 应完整保留 ManuallyEdited 与人工值，实际 State={reloadedRec.GetField("BZH").State}, Val='{reloadedRec.GetField("BZH").Value}'");
                     AssertTrue(reloadedRec.GetField("TYPE").State == PipeAttributeFieldState.Inherited,
                         $"重开图纸后 TYPE 状态应保留为 Inherited，实际为 {reloadedRec.GetField("TYPE").State}");
+
+                    // 校验汇总引擎重新聚合时同样保留已持久化的 ManuallyEdited 值与绿色状态
+                    var aggSnapshot = PipeAttributeAggregator.BuildAggregatedSnapshot(reopenedDb, null, null, prevDwgPath);
+                    var aggRec = aggSnapshot.Records.FirstOrDefault(r =>
+                        string.Equals(r.PipeHandle, targetHandle, StringComparison.OrdinalIgnoreCase));
+                    AssertTrue(aggRec != null &&
+                               aggRec.GetField("BZH").State == PipeAttributeFieldState.ManuallyEdited &&
+                               aggRec.GetField("BZH").IsManuallyEdited &&
+                               aggRec.GetField("BZH").Value == "人工手改持久化验证",
+                        $"汇总引擎重开聚合后 BZH 应保留 ManuallyEdited 与人工值，实际 State={aggRec?.GetField("BZH")?.State}, Val='{aggRec?.GetField("BZH")?.Value}'");
+
+                    // 校验原自动识别字段人工修改后，即使跨会话汇总，RowToolTipText 仍标注“原自动识别值”
+                    var autoWidthRec = aggSnapshot.Records.FirstOrDefault(r =>
+                        r.GetField("WIDTH")?.OriginalAutoState == PipeAttributeFieldState.AutoMatched &&
+                        !string.IsNullOrWhiteSpace(r.GetField("WIDTH")?.OriginalAutoValue));
+                    if (autoWidthRec != null)
+                    {
+                        string origAutoWidth = autoWidthRec.GetField("WIDTH").OriginalAutoValue;
+                        var tipVm = new PipeAttributeWindowViewModel();
+                        tipVm.LoadSnapshot(aggSnapshot);
+                        AssertTrue(tipVm.SelectPipeByHandle(autoWidthRec.PipeHandle, fromCadSelection: true), "应能选中带自动识别管径的管线");
+                        tipVm.ApplyFieldEdit("WIDTH", "1200");
+                        var editedWidthRow = tipVm.CurrentAttributeRows.First(r => string.Equals(r.Tag, "WIDTH", StringComparison.OrdinalIgnoreCase));
+                        AssertTrue(editedWidthRow.State == PipeAttributeFieldState.ManuallyEdited &&
+                                   editedWidthRow.RowToolTipText.Contains($"原自动识别值：{origAutoWidth}"),
+                            $"自动识别管径手改后弹窗信息应保留原自动识别值({origAutoWidth})，实际：\n{editedWidthRow.RowToolTipText}");
+                    }
+                    process_pipeline.Core.DocumentSessionManager.RemoveSession(reopenedDb);
                 }
             }
             finally
@@ -1090,8 +1169,10 @@ namespace Cad.Plugin
                         $"关联 162 后 105 应自动流转至【待更新】，实际为 {rec105After.GroupState}");
                     AssertTrue(rec105After.GetField("WIDTH").Value == "800",
                         $"联动刷新后 105 的 WIDTH 应自动更新为 800，实际为 '{rec105After.GetField("WIDTH").Value}'");
-                    AssertTrue(rec105After.GetField("TYPE").Value == "HDPE" && rec105After.GetField("TYPE").IsManuallyEdited,
-                        "跨窗口联动刷新不应覆盖用户手工填写的 TYPE='HDPE'");
+                    AssertTrue(rec105After.GetField("TYPE").Value == "HDPE" &&
+                               rec105After.GetField("TYPE").IsManuallyEdited &&
+                               rec105After.GetField("TYPE").State == PipeAttributeFieldState.ManuallyEdited,
+                        "跨窗口联动刷新不应覆盖用户手工填写的 TYPE='HDPE' 且应保留 ManuallyEdited 绿色状态");
                 }
                 finally
                 {

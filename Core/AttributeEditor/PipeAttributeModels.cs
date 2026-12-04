@@ -11,7 +11,8 @@ using process_pipeline.Geometry;
 namespace process_pipeline.Core.AttributeEditor
 {
     /// <summary>
-    /// 管线单个属性字段的来源与核查状态（与 UI 单元格及 CAD 图纸 ws 块参考四色映射严格一致）。
+    /// 管线单个属性字段的来源与核查状态（与 UI 单元格及 CAD 图纸 ws 块参考五色映射严格一致）。
+    /// 枚举整数值同时对应整块最高关注优先级：缺项(4) &gt; 默认待补(3) &gt; 自动识别(2) &gt; 人工编辑(1) &gt; 继承(0)。
     /// </summary>
     public enum PipeAttributeFieldState
     {
@@ -21,19 +22,24 @@ namespace process_pipeline.Core.AttributeEditor
         Inherited = 0,
 
         /// <summary>
-        /// 自动匹配成功待核查/自动更新（亮绿色 / ACI 3）。
+        /// 已人工核改确认（翠绿色 / ACI 3）。
         /// </summary>
-        AutoMatched = 1,
+        ManuallyEdited = 1,
 
         /// <summary>
-        /// 仅填入了系统或块默认占位值，待人工补全（琥珀橙黄 / ACI 40）。
+        /// 自动识别匹配成功待核查（醒目亮黄 / ACI 2）。
         /// </summary>
-        DefaultPending = 2,
+        AutoMatched = 2,
+
+        /// <summary>
+        /// 仅填入了系统或块默认占位值，待人工补全（鲜橙色 / ACI 30）。
+        /// </summary>
+        DefaultPending = 3,
 
         /// <summary>
         /// 存在无法自动匹配的必填缺项或前置冲突（警示红色 / ACI 1）。
         /// </summary>
-        MissingOrConflict = 3
+        MissingOrConflict = 4
     }
 
     /// <summary>
@@ -797,7 +803,9 @@ namespace process_pipeline.Core.AttributeEditor
                     else if (hasPersisted)
                     {
                         state = savedState;
-                        sourceSummary = $"读取自图纸属性块 [{blockHandle}]（持久化状态：{savedState}）";
+                        sourceSummary = savedState == PipeAttributeFieldState.ManuallyEdited
+                            ? $"人工编辑值（读取自图纸属性块 [{blockHandle}]）"
+                            : $"读取自图纸属性块 [{blockHandle}]（持久化状态：{savedState}）";
                         if (savedState == PipeAttributeFieldState.MissingOrConflict)
                         {
                             missingRequiredTags.Add(schema.Tag);
@@ -843,6 +851,7 @@ namespace process_pipeline.Core.AttributeEditor
                     SourceHandle = hasBlock ? blockHandle : string.Empty,
                     SourceSummary = sourceSummary,
                     IsRequired = isRequired,
+                    IsManuallyEdited = state == PipeAttributeFieldState.ManuallyEdited,
                     OrderIndex = schema.OrderIndex,
                     OriginalAutoValue = value,
                     OriginalAutoState = state

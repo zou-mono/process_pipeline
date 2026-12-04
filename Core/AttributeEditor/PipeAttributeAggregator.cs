@@ -15,15 +15,15 @@ using process_pipeline.Models;
 namespace process_pipeline.Core.AttributeEditor
 {
     /// <summary>
-    /// 全量管线属性汇总与四色来源判定引擎（Stage 12 里程碑 12.7）。
+    /// 全量管线属性汇总与五色来源判定引擎（Stage 12 里程碑 12.7）。
     ///
     /// 核心职责：
     /// 1. 覆盖当前图纸 100% 有效新版管线（无论 1:1 自动匹配通过还是存在缺失/冲突）；
     /// 2. 整合共享数据准备层：CHKCUR（类别/图层）、CHKATTR（1:1 及 XData 关联文字标注）、
     ///    CHKFLOW（流向）、CHKRULE（三源比对推荐属性）、上版数据 1:1 同源 19 项继承属性，以及图纸已有 ws 属性块；
-    /// 3. 按统一优先级逐字段判定 4 色状态（直接继承灰 / 自动匹配绿 / 默认待补橙 / 无法匹配红），
+    /// 3. 按统一优先级逐字段判定 5 色状态（直接继承灰 / 人工编辑绿 / 自动识别黄 / 默认待补橙 / 无法匹配红），
     ///    并记录原值对比与来源句柄供悬停提示与一键溯源定位；
-    /// 4. 保护用户在当前会话中手工修改过的字段不被刷新静默覆盖。
+    /// 4. 保护用户在当前会话或已保存图纸块中手工修改过的字段不被刷新静默覆盖。
     /// </summary>
     public static class PipeAttributeAggregator
     {
@@ -84,7 +84,7 @@ namespace process_pipeline.Core.AttributeEditor
             var ruleRecommendationByHandle = CollectMaintenanceRecommendations(session);
             var conflictReasonByHandle = CollectUpstreamConflictReasons(ctx, session);
 
-            // 5. 逐管线、逐字段执行合并优先级与四色来源判定
+            // 5. 逐管线、逐字段执行合并优先级与五色来源判定
             foreach (var rec in snapshot.Records)
             {
                 ctx.PlanPipesByHandle.TryGetValue(rec.PipeHandle, out EnrichedPlanPipeInfo planInfo);
@@ -94,10 +94,22 @@ namespace process_pipeline.Core.AttributeEditor
                 Dictionary<string, string> manualOverrides = null;
                 preservedManualEdits?.TryGetValue(rec.PipeHandle, out manualOverrides);
 
-                // 读取当前图纸已有 ws 块的原始值（用于判断“与图纸块是否存在差异 -> 待更新 vs 已更新”）
-                var existingBlockVals = rec.HasBoundBlock
-                    ? rec.Fields.ToDictionary(f => f.Tag, f => f.Value ?? string.Empty, StringComparer.OrdinalIgnoreCase)
-                    : null;
+                // 读取当前图纸已有 ws 块的原始值及持久化人工编辑标签（用于差异比对及关图重开后保留人工编辑态）
+                Dictionary<string, string> existingBlockVals = null;
+                HashSet<string> persistedManualTags = null;
+                if (rec.HasBoundBlock)
+                {
+                    existingBlockVals = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    persistedManualTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var f in rec.Fields)
+                    {
+                        existingBlockVals[f.Tag] = f.Value ?? string.Empty;
+                        if (f.State == PipeAttributeFieldState.ManuallyEdited)
+                        {
+                            persistedManualTags.Add(f.Tag);
+                        }
+                    }
+                }
 
                 bool isRectBox = IsRectangularBox(planInfo, existingBlockVals);
                 var requiredTags = maintSettings.GetRequiredAttributeTagSet(isRectBox);
@@ -108,6 +120,7 @@ namespace process_pipeline.Core.AttributeEditor
                     ruleUpdates,
                     upstreamConflict,
                     existingBlockVals,
+                    persistedManualTags,
                     manualOverrides,
                     requiredTags,
                     maintSettings);
@@ -167,6 +180,7 @@ namespace process_pipeline.Core.AttributeEditor
             Dictionary<string, string> ruleUpdates,
             string upstreamConflict,
             Dictionary<string, string> existingBlockVals,
+            HashSet<string> persistedManualTags,
             Dictionary<string, string> manualOverrides,
             HashSet<string> requiredTags,
             MaintenanceRuleSettings maintSettings)
@@ -297,23 +311,55 @@ namespace process_pipeline.Core.AttributeEditor
                 field.OriginalAutoState = autoState;
                 field.PreviousValue = previousValueForDiff;
 
-                // 应用最终展示值（优先级：会话手工编辑 > 图纸已有块且无新更新 > 自动推荐值）
+                // 应用最终展示值（优先级：会话手工编辑 > 图纸属性块已持久化人工编辑 > 自动推荐值）
                 if (manualOverrides != null && manualOverrides.TryGetValue(tag, out string manualVal))
                 {
                     field.Value = PipeAttributeSchemaReader.NormalizeToStoredCode(tag, manualVal);
                     field.IsManuallyEdited = true;
                     field.SourceHandle = autoSourceHandle;
+                    string dispAuto = string.IsNullOrEmpty(autoValue) ? "空" : PipeAttributeSchemaReader.FormatForUiDisplay(tag, autoValue);
+                    string autoLabel = autoState == PipeAttributeFieldState.AutoMatched && !string.IsNullOrEmpty(autoValue)
+                        ? $"原自动识别值：{dispAuto}"
+                        : $"原自动值：{dispAuto}";
                     if (isRequired && IsMissingRequiredValue(tag, field.Value))
                     {
                         field.State = PipeAttributeFieldState.MissingOrConflict;
-                        field.SourceSummary = "人工已清空该必填项，请补充有效值";
+                        field.SourceSummary = string.IsNullOrEmpty(autoValue)
+                            ? "人工已清空该必填项，请补充有效值"
+                            : $"人工已清空该必填项（{autoLabel}），请补充有效值";
                     }
                     else
                     {
-                        field.State = PipeAttributeFieldState.AutoMatched;
+                        field.State = PipeAttributeFieldState.ManuallyEdited;
                         string dispCur = PipeAttributeSchemaReader.FormatForUiDisplay(tag, field.Value);
-                        string dispAuto = string.IsNullOrEmpty(autoValue) ? "空" : PipeAttributeSchemaReader.FormatForUiDisplay(tag, autoValue);
-                        field.SourceSummary = $"人工编辑值：\"{dispCur}\"（原自动值：{dispAuto}）";
+                        field.SourceSummary = $"人工编辑值：\"{dispCur}\"（{autoLabel}）";
+                    }
+                    manualCount++;
+                }
+                else if (persistedManualTags != null &&
+                         persistedManualTags.Contains(tag) &&
+                         existingBlockVals != null &&
+                         existingBlockVals.TryGetValue(tag, out string persistedManualVal))
+                {
+                    field.Value = PipeAttributeSchemaReader.NormalizeToStoredCode(tag, persistedManualVal);
+                    field.IsManuallyEdited = true;
+                    field.SourceHandle = !string.IsNullOrEmpty(autoSourceHandle)
+                        ? autoSourceHandle
+                        : (rec.BlockHandle ?? string.Empty);
+                    string dispAuto = string.IsNullOrEmpty(autoValue) ? "空" : PipeAttributeSchemaReader.FormatForUiDisplay(tag, autoValue);
+                    string autoLabel = autoState == PipeAttributeFieldState.AutoMatched && !string.IsNullOrEmpty(autoValue)
+                        ? $"原自动识别值：{dispAuto}"
+                        : $"原自动值：{dispAuto}";
+                    if (isRequired && IsMissingRequiredValue(tag, field.Value))
+                    {
+                        field.State = PipeAttributeFieldState.MissingOrConflict;
+                        field.SourceSummary = $"图纸属性块 [{rec.BlockHandle}] 该人工编辑必填项为空（{autoLabel}），请补充有效值";
+                    }
+                    else
+                    {
+                        field.State = PipeAttributeFieldState.ManuallyEdited;
+                        string dispCur = PipeAttributeSchemaReader.FormatForUiDisplay(tag, field.Value);
+                        field.SourceSummary = $"人工编辑值：\"{dispCur}\"（已保存至属性块 [{rec.BlockHandle}]，{autoLabel}）";
                     }
                     manualCount++;
                 }

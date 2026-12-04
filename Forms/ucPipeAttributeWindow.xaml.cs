@@ -2311,9 +2311,10 @@ namespace process_pipeline.Forms
                 field.Value = storedVal;
                 field.IsManuallyEdited = true;
                 RecordManualEdit(rec.PipeHandle, tag, storedVal);
+                string autoOriginNote = FormatOriginalAutoNote(tag, field.OriginalAutoValue, field.OriginalAutoState);
                 field.SourceSummary = string.IsNullOrEmpty(storedVal)
-                    ? "人工清空该字段"
-                    : $"人工编辑为 \"{displayVal}\"";
+                    ? $"人工清空该字段{autoOriginNote}"
+                    : $"人工编辑为 \"{displayVal}\"{autoOriginNote}";
 
                 if (field.IsRequired && IsMissingRequiredFieldValue(tag, storedVal))
                 {
@@ -2321,7 +2322,7 @@ namespace process_pipeline.Forms
                 }
                 else
                 {
-                    field.State = PipeAttributeFieldState.AutoMatched;
+                    field.State = PipeAttributeFieldState.ManuallyEdited;
                 }
 
                 affectedRecords.Add(rec);
@@ -2519,6 +2520,19 @@ namespace process_pipeline.Forms
 
                 StatusSummaryText = $"已将 {affected.Count} 条管线重置为前置核查自动匹配值";
             }
+        }
+
+        private static string FormatOriginalAutoNote(string tag, string originalAutoValue, PipeAttributeFieldState originalAutoState)
+        {
+            if (string.IsNullOrWhiteSpace(originalAutoValue))
+                return string.Empty;
+
+            string dispAuto = PipeAttributeSchemaReader.FormatForUiDisplay(tag, originalAutoValue);
+            if (originalAutoState == PipeAttributeFieldState.AutoMatched)
+                return $"（原自动识别值：{dispAuto}）";
+            if (originalAutoState == PipeAttributeFieldState.Inherited)
+                return $"（原上版继承值：{dispAuto}）";
+            return $"（原值：{dispAuto}）";
         }
 
         private static bool IsMissingRequiredFieldValue(string tag, string value)
@@ -3880,6 +3894,9 @@ namespace process_pipeline.Forms
         public string SourceSummary { get; private set; }
         public string SourceHandle { get; private set; }
         public string PreviousValue { get; private set; }
+        public bool IsManuallyEdited { get; private set; }
+        public string OriginalAutoValue { get; private set; }
+        public PipeAttributeFieldState OriginalAutoState { get; private set; }
         public bool CanResetToAuto { get; private set; }
         public bool IsSearchMatched { get; private set; }
         public IReadOnlyList<string> EnumSuggestions { get; private set; }
@@ -3995,10 +4012,19 @@ namespace process_pipeline.Forms
                                   !string.Equals(PreviousValue, RawValue, StringComparison.OrdinalIgnoreCase)
                     ? $"\n上版原值：{formattedPrev} → 当前值：{valueText}"
                     : $"\n当前值：{valueText}";
+                string autoOriginLine = string.Empty;
+                if (!IsMultipleValues &&
+                    IsManuallyEdited &&
+                    OriginalAutoState == PipeAttributeFieldState.AutoMatched &&
+                    !string.IsNullOrWhiteSpace(OriginalAutoValue))
+                {
+                    string formattedAuto = PipeAttributeSchemaReader.FormatForUiDisplay(Tag, OriginalAutoValue);
+                    autoOriginLine = $"\n原自动识别值：{formattedAuto}";
+                }
                 string guide = State == PipeAttributeFieldState.MissingOrConflict
                     ? "单击单元格直接输入或下拉选择（焦点离开自动生效），或在核查视图关联文字标注"
                     : "单击单元格可修改或下拉选择（焦点离开自动生效）；右键可复制、恢复自动值或定位来源对象";
-                return $"{DisplayName} · {stateLabel}{diffLine}\n【来源说明】{summary}\n【操作指引】{guide}";
+                return $"{DisplayName} · {stateLabel}{diffLine}{autoOriginLine}\n【来源说明】{summary}\n【操作指引】{guide}";
             }
         }
 
@@ -4022,6 +4048,9 @@ namespace process_pipeline.Forms
                 SourceSummary = entry.SourceSummary,
                 SourceHandle = entry.SourceHandle ?? string.Empty,
                 PreviousValue = entry.PreviousValue ?? string.Empty,
+                IsManuallyEdited = entry.IsManuallyEdited,
+                OriginalAutoValue = entry.OriginalAutoValue ?? string.Empty,
+                OriginalAutoState = entry.OriginalAutoState,
                 CanResetToAuto = entry.IsManuallyEdited,
                 IsSearchMatched = isSearchMatched,
                 EnumSuggestions = PipeAttributeSchemaReader.GetFieldSuggestions(entry.Tag)
@@ -4042,7 +4071,7 @@ namespace process_pipeline.Forms
             bool isMultiple = distinctVals.Count > 1;
             string commonVal = isMultiple ? string.Empty : (distinctVals.FirstOrDefault() ?? string.Empty);
 
-            // 聚合最高优先级状态：缺项 > 默认待补 > 自动匹配 > 继承
+            // 聚合最高优先级状态：缺项 > 默认待补 > 自动识别 > 人工编辑 > 继承
             PipeAttributeFieldState aggState = PipeAttributeFieldState.Inherited;
             foreach (var e in entries)
             {
@@ -4132,16 +4161,18 @@ namespace process_pipeline.Forms
     }
 
     /// <summary>
-    /// 管线属性四色视觉画刷表（深浅主题高对比度自适应，与 CAD 图纸 ACI 8/2/30/1 语义同源）。
+    /// 管线属性五色视觉画刷表（深浅主题高对比度自适应，与 CAD 图纸 ACI 8/3/2/30/1 语义同源）。
     /// </summary>
     public static class PipeAttributeVisualPalette
     {
         public static readonly SolidColorBrush InheritedAccentBrush = FreezeBrush(Color.FromRgb(0x9A, 0xA2, 0xAC));
+        public static readonly SolidColorBrush ManuallyEditedAccentBrush = FreezeBrush(Color.FromRgb(0x3F, 0xB9, 0x50));
         public static readonly SolidColorBrush AutoMatchedAccentBrush = FreezeBrush(Color.FromRgb(0xF2, 0xD0, 0x24));
         public static readonly SolidColorBrush DefaultPendingAccentBrush = FreezeBrush(Color.FromRgb(0xF0, 0x7C, 0x28));
         public static readonly SolidColorBrush MissingAccentBrush = FreezeBrush(Color.FromRgb(0xF1, 0x4C, 0x4C));
 
         private static readonly SolidColorBrush InheritedBgBrush = FreezeBrush(Color.FromArgb(0x00, 0x00, 0x00, 0x00));
+        private static readonly SolidColorBrush ManuallyEditedBgBrush = FreezeBrush(Color.FromArgb(0x2A, 0x3F, 0xB9, 0x50));
         private static readonly SolidColorBrush AutoMatchedBgBrush = FreezeBrush(Color.FromArgb(0x2C, 0xF2, 0xD0, 0x24));
         private static readonly SolidColorBrush DefaultPendingBgBrush = FreezeBrush(Color.FromArgb(0x2A, 0xF0, 0x7C, 0x28));
         private static readonly SolidColorBrush MissingBgBrush = FreezeBrush(Color.FromArgb(0x30, 0xF1, 0x4C, 0x4C));
@@ -4157,6 +4188,7 @@ namespace process_pipeline.Forms
         {
             switch (state)
             {
+                case PipeAttributeFieldState.ManuallyEdited: return ManuallyEditedAccentBrush;
                 case PipeAttributeFieldState.AutoMatched: return AutoMatchedAccentBrush;
                 case PipeAttributeFieldState.DefaultPending: return DefaultPendingAccentBrush;
                 case PipeAttributeFieldState.MissingOrConflict: return MissingAccentBrush;
@@ -4168,6 +4200,7 @@ namespace process_pipeline.Forms
         {
             switch (state)
             {
+                case PipeAttributeFieldState.ManuallyEdited: return ManuallyEditedBgBrush;
                 case PipeAttributeFieldState.AutoMatched: return AutoMatchedBgBrush;
                 case PipeAttributeFieldState.DefaultPending: return DefaultPendingBgBrush;
                 case PipeAttributeFieldState.MissingOrConflict: return MissingBgBrush;
@@ -4193,6 +4226,7 @@ namespace process_pipeline.Forms
         {
             switch (state)
             {
+                case PipeAttributeFieldState.ManuallyEdited: return "人工编辑";
                 case PipeAttributeFieldState.AutoMatched: return "自动识别待核查";
                 case PipeAttributeFieldState.DefaultPending: return "默认占位待补全";
                 case PipeAttributeFieldState.MissingOrConflict: return "无法自动匹配/缺项";
