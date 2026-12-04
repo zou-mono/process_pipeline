@@ -1,10 +1,10 @@
-# 管线核查缺陷排查与修复记录
+# 管线核查BUG排查与修复记录
 
 ## 一、 文档定位与底层开发安全红线
 
 本文档与 [`管线核查开发计划.md`](./管线核查开发计划.md) 配套分工、职责分离：
 - **[`管线核查开发计划.md`](./管线核查开发计划.md)**：聚焦正向业务规则、系统四层技术架构与各阶段新增功能演进路线；
-- **本文档（`管线核查缺陷排查与修复记录.md`）**：专门记录开发联调与实机作业过程中发现的**程序闪退、多文档异常、底层接口缺陷、交互边界错误与性能卡顿问题**，完整保留“故障现象 → 底层根因 → 解决方案 → 关联提交（Commit）”链路，沉淀可复用的工程安全准则。
+- **本文档（`管线核查BUG排查与修复记录.md`）**：专门记录开发联调与实机作业过程中发现的**程序闪退、多文档异常、底层接口缺陷、交互边界错误与性能卡顿问题**，完整保留“故障现象 → 底层根因 → 解决方案 → 关联提交（Commit）”链路，沉淀可复用的工程安全准则。
 
 ### AutoCAD 2019（.NET / ObjectARX / DirectX 11）八条标准框架红线
 
@@ -48,6 +48,9 @@
 | **BUG-18** | ✅ 已修复 | CAD 原生编辑（`TEXTEDIT` + `ESC`、`Ctrl+1` 特性面板、图层改层等）未自动触发增量核查及属性编辑面板联动刷新 | `482193c` |
 | **BUG-19** | ✅ 已修复 | `CHKATTR` 检出不规范文字标注（如 `120`）或多标管径冲突（如 `259`）时，`PIPEATTR` 误将暂取首管径自动识别并归入【待更新】而非【待核查】 | `f9dd578` |
 | **BUG-20** | ✅ 已修复 | 插件撤销栈与 AutoCAD 原生 Undo/Redo 双轨冲突导致 CAD 原生撤销/重做偶发失效吞刷新，以及增量核查重读上版 DWG 与属性树全量重建引起卡顿 | `b630d8f` |
+| **BUG-21** | ✅ 已修复 | `一键修复：翻转管线流向` 误露到 `CHKFLOW` 已修复回显行（如 `25C`）及 `CHKQUAL` 成果质量核验行（5.3 长度漂移 / 5.5 属性不合规） | `a121c75` |
+| **BUG-22** | ✅ 已修复 | `CHKATTR` 孤立/超距/多余文字标注行（样图 `13E, AD, B6, CA`）缺少右键一键删除与从文字反绑管线修复入口 | `8a30b6a` |
+| **BUG-23** | ✅ 已修复 | `CHKRULE` `E001` 非圆管（样图 `1D1` 矩形渠箱 `3000x3000`）与 `E005` 零候选三方冲突文案提示“手工选定方案”但右键无入口 | `631f375` |
 
 ---
 
@@ -394,3 +397,32 @@ flowchart TD
      - 去掉 `MatchGroup.CheckIncremental` 与 `FlowArrow.CheckIncremental` 无条件的 `InvalidatePreviousData()` 与 `forceRebind: true`（仅本图管线几何变动时调用轻量的 `InvalidateHomologousBinding()`，纯文字编辑 0ms 复用缓存，上版文件若在磁盘修改仍由时间戳校验自动重载）；
      - 新增 [`PipeAttributeAggregator.TryRefreshRecordsInPlace`](../Core/AttributeEditor/PipeAttributeAggregator.cs) 与事件合并防抖，对非结构性变更仅毫秒级原地重算受影响的 1~N 条管线并保留既有 TreeView 骨架（涉及增删/新建/撤销新建等结构变化时自动回退全量加载，零漏检）；
      - 清除 `ucMainCheckWindow` 单次操作回调的重复 `UpdateTreeCounts` / `RefreshFilter` 调用。
+
+### BUG-21：`一键修复：翻转管线流向` 误露到 `CHKFLOW` 已修复回显行及 `CHKQUAL` 成果质量核验行
+- **状态**：✅ 已修复
+- **关联提交**：`a121c75`
+- **故障现象**：
+  1. 在 `CHKFLOW` 中对一管多箭头冲突管线（如 `25C`）裁定并存盘重开后，回显为【已修复】的行在右键菜单中会同时露出 `一键修复：翻转管线流向` 与 `解除关联流向箭头`；
+  2. 在 `CHKQUAL`（成果质量核验）中，5.3 长度漂移行与 5.5 `ws` 属性块字段不合规行在右键菜单中也会误露出 `一键修复：翻转管线流向`。
+- **根因分析**：[`ucMainCheckWindow.xaml.cs`](../Forms/ucMainCheckWindow.xaml.cs) 的 `GetReversibleTargetRows()` 采用了负向黑名单（仅排除 `MatchGroup / CheckPlan / MaintainPipe`），遗漏了 `CheckQuality`（`CHKQUAL`）且未过滤 `Status == IssueReviewStatus.Resolved`。
+- **修复方案**：将 `GetReversibleTargetRows()` 改为严格正向白名单：`RuleId == FlowArrowService.DefaultRuleId && Status != IssueReviewStatus.Resolved`，彻底隔离非流向核查规则与已归档流向行。
+
+### BUG-22：`CHKATTR` 孤立/超距/多余文字标注行（样图 `13E, AD, B6, CA`）缺右键一键删除与关联至管线入口
+- **状态**：✅ 已修复
+- **关联提交**：`8a30b6a`
+- **故障现象**：`新版数据.dwg` 中检出的孤立/超距文字标注行（`13E, AD, B6, CA`）及一管多标多余文字行在右键菜单中仅有 `修改标注文字 [句柄]...`，用户无法直接在面板中一键删除多余文字或从文字端反向关联至最近/指定管线。
+- **根因分析**：规划文字标注修复菜单仅针对管线行（`!IsOrphanAttachmentRow`）开放关联与拾取，未针对孤立文字行提供专属删除操作和反向绑定管线流程；同时 `MatchAndEnrichPlanTextLabels` 按规划分类隔离匹配，跨分类 XData 关联后仍需全图汇总去重孤立标注。
+- **修复方案**：
+  1. 在 [`UndoRedoManager.cs`](../Core/UndoRedoManager.cs) 新增可逆操作 `EraseOrphanTextAnnotationsOperation`（支持单条/批量删除 `DBText`/`MText` 并融入原生 `Ctrl+Z`/`Ctrl+Y`），并增强 `LinkPipeTextAnnotationOperation` 支持无既有管线问题行时的回调联动；
+  2. 在 [`ucMainCheckWindow.xaml`](../Forms/ucMainCheckWindow.xaml) 与 [`ucMainCheckWindow.xaml.cs`](../Forms/ucMainCheckWindow.xaml.cs) 为未归档孤立文字行新增右键上下文菜单：`关联至最近管线 [句柄] (距X.Xm)`、`图面拾取管线关联...`、`删除该多余标注`（多选自动切换为 `批量删除选中多余标注 (共 N 项)`），反向关联后自动归档孤立行并联动刷新目标管线 `CHKATTR`/`CHKRULE`/`PIPEATTR`；
+  3. 在 [`PipeSpatialMatcher.cs`](../Geometry/PipeSpatialMatcher.cs) 的 `MatchAndEnrichPlanTextLabels` 汇总阶段增加跨分类 XData 孤立消重，并同步更新 [`CheckIssueItem.cs`](../Models/CheckIssueItem.cs) 悬停解决方案提示。
+
+### BUG-23：`CHKRULE` `E001` 非圆管（样图 `1D1`）与 `E005` 零候选三方冲突文案与右键菜单脱节
+- **状态**：✅ 已修复
+- **关联提交**：`631f375`
+- **故障现象**：`新版数据.dwg` 管线 `1D1` 因同路由勘测管为 `3000x3000` 矩形渠箱触发 `E001`，以及三方管径冲突 / 规划新建 `dA > dC` / 未命中九类规则触发 `E005` 零候选时，悬停「解决方案」提示“请人工核实后选择处置方案”，但右键菜单无任何指定 CASE 入口，`RouteCandidateMatcher.ApplySelectedCaseOverride` 也仅在 `E005` 且既有候选非空时才生效。
+- **根因分析**：规则评估引擎未在不可自动比大小（`E001`）与零候选冲突（`E005`）路径下提供可供人工选定的标准 CASE 构造器，且 UI 侧 `GetDynamicMaintOptions()` 仅展示 `eval.Candidates` 中的既有候选。
+- **修复方案**：
+  1. 在 [`MaintenanceRuleEngine.cs`](../Core/Maintenance/Rules/MaintenanceRuleEngine.cs) 新增 `BuildManualOverrideCandidates()`，严格遵守勘测 C 只读红线与上版 B 唯一属性块可写校验，按当前上下文动态生成合法可执行的 `CASE-01/02/03/04/05/06/07/08/09` 手工候选（并支持在 [`SurveyComparisonRules.cs`](../Core/Maintenance/Rules/SurveyComparisonRules.cs) 为矩形渠箱 `PlanA` 正确写入 `WIDTH` 与 `HEITH`）；
+  2. 在 [`RouteCandidateMatcher.cs`](../Core/Maintenance/RouteCandidateMatcher.cs) 扩展 `ApplySelectedCaseOverride()` 同时支持 `E001` 与 `E005` 零候选手工选定直达【待复核】，并在前置短路判定中放行有效矩形渠箱 `PlanA`（不误归为缺标注短路）；
+  3. 在 [`ucMainCheckWindow.xaml`](../Forms/ucMainCheckWindow.xaml) 与 [`ucMainCheckWindow.xaml.cs`](../Forms/ucMainCheckWindow.xaml.cs) 新增上下文感知二级菜单 `指定维护方案 ▸`（仅对非前置短路的 `E001`、零候选/三方冲突 `E005` 及已手工选定待执行行露出），选定后即可右键一键 `确认并执行推荐方案` 并支持完整 Undo/Redo。
