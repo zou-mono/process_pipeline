@@ -804,6 +804,7 @@ namespace process_pipeline.Forms
         public ICommand BindSelectedGroupCommand { get; }
         public ICommand LinkSingleDirectTextCommand { get; }
         public ICommand PickTextAnnotationToLinkCommand { get; }
+        public ICommand EditTextAnnotationCommand { get; }
         public ICommand UnlinkTextAnnotationCommand { get; }
         public ICommand MoveToRecommendedPlanLayerCommand { get; }
         public ICommand EraseSelectedPlanEntitiesCommand { get; }
@@ -1021,6 +1022,7 @@ namespace process_pipeline.Forms
             BindSelectedGroupCommand = new RelayCommand(_ => BindSelectedPipeGroups(), _ => CanBindSelectedGroup());
             LinkSingleDirectTextCommand = new RelayCommand(_ => ExecuteLinkSingleDirectText(), _ => GetSingleRowTextAnnotationCandidates().Count == 1);
             PickTextAnnotationToLinkCommand = new RelayCommand(_ => RunInCadCommandContext(() => ExecutePickTextAnnotationToLink()), _ => GetPickablePlanningTextPipeRows().Count > 0);
+            EditTextAnnotationCommand = new RelayCommand(_ => ExecuteEditTextAnnotation(), _ => CanEditSelectedTextAnnotation());
             UnlinkTextAnnotationCommand = new RelayCommand(_ => UnlinkSelectedPipesTextAnnotation(), _ => CanUnlinkSelectedTextAnnotation());
             MoveToRecommendedPlanLayerCommand = new RelayCommand(_ => ExecuteMoveToRecommendedPlanLayer(), _ => CanMoveToRecommendedPlanLayer());
             EraseSelectedPlanEntitiesCommand = new RelayCommand(_ => ExecuteEraseSelectedPlanEntities(), _ => CanEraseSelectedPlanEntities());
@@ -4067,6 +4069,16 @@ namespace process_pipeline.Forms
             }
         }
 
+        public System.Windows.Visibility EditTextAnnotationMenuVisibility =>
+            CanEditSelectedTextAnnotation()
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        public string EditTextAnnotationMenuHeader =>
+            TryGetSingleEditableTextAnnotation(out _, out _, out string textHandle, out _)
+                ? $"修改标注文字 [{textHandle}]..."
+                : "修改标注文字...";
+
         public System.Windows.Visibility UnlinkTextAnnotationMenuVisibility =>
             CanUnlinkSelectedTextAnnotation()
                 ? System.Windows.Visibility.Visible
@@ -4082,9 +4094,147 @@ namespace process_pipeline.Forms
         }
 
         public System.Windows.Visibility TextLinkSeparatorVisibility =>
-            (GetPickablePlanningTextPipeRows().Count > 0 || CanUnlinkSelectedTextAnnotation())
+            (GetPickablePlanningTextPipeRows().Count > 0 ||
+             CanEditSelectedTextAnnotation() ||
+             CanUnlinkSelectedTextAnnotation())
                 ? System.Windows.Visibility.Visible
                 : System.Windows.Visibility.Collapsed;
+
+        /// <summary>
+        /// 判断当前单选右键目标行是否可唯一解析到一个规划文字标注实体（DBText / MText）用于就地修改文字内容：
+        /// 1. 孤立文字标注行（目标图元本身即 DBText/MText）；
+        /// 2. 不规范文字标注行（即使同时存在多候选，优先定位其中不规范的标注实体）；
+        /// 3. 仅有唯一明确关联文字标注的规划管线行（含已修复回显行）。
+        /// 对含多个正常候选标注的歧义行（如 105）保持隐藏，避免菜单干扰。
+        /// </summary>
+        public bool TryGetSingleEditableTextAnnotation(
+            out PipeRowVm targetRow,
+            out ObjectId textId,
+            out string textHandle,
+            out ObjectId associatedPipeId)
+        {
+            targetRow = null;
+            textId = ObjectId.Null;
+            textHandle = string.Empty;
+            associatedPipeId = ObjectId.Null;
+
+            var rows = GetActionTargetRows();
+            if (rows.Count != 1)
+                return false;
+
+            PipeRowVm row = rows[0];
+            if (row?.SourceIssue == null)
+                return false;
+
+            bool isMatchGroupPlanText =
+                string.Equals(row.SourceIssue.RuleId, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                IsPlanningTextIssueRow(row);
+            bool isMaintMatchGroupShortCircuit =
+                string.Equals(row.SourceIssue.RuleId, MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                row.SourceIssue.RulePayload is MaintenanceIssuePayload mp &&
+                string.Equals(mp.PreconditionStage, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase);
+
+            if (!isMatchGroupPlanText && !isMaintMatchGroupShortCircuit)
+                return false;
+
+            ObjectId resolvedTextId = ObjectId.Null;
+            ObjectId resolvedPipeId = ObjectId.Null;
+
+            if (IsOrphanAttachmentRow(row))
+            {
+                resolvedTextId = row.TargetObjectId;
+                if (row.SourceIssue.RelatedObjectIds != null && row.SourceIssue.RelatedObjectIds.Count > 0)
+                {
+                    resolvedPipeId = row.SourceIssue.RelatedObjectIds[0];
+                }
+            }
+            else
+            {
+                resolvedPipeId = row.TargetObjectId;
+                PipeAttachmentMatchItem pm = TryGetTextMatchPayload(row);
+                if (pm != null)
+                {
+                    var validCandidates = new List<TextAnnotationCandidate>();
+                    if (pm.CandidateTextAnnotations != null)
+                    {
+                        var seen = new HashSet<ObjectId>();
+                        foreach (var cand in pm.CandidateTextAnnotations)
+                        {
+                            if (cand != null &&
+                                !cand.AttachmentId.IsNull &&
+                                cand.AttachmentId.IsValid &&
+                                !cand.AttachmentId.IsErased &&
+                                seen.Add(cand.AttachmentId))
+                            {
+                                validCandidates.Add(cand);
+                            }
+                        }
+                    }
+
+                    bool matchedIsIrregular =
+                        pm.MatchedAttachment?.Attributes != null &&
+                        pm.MatchedAttachment.Attributes.ContainsKey("IRREGULAR_LABEL");
+
+                    var firstIrregular = validCandidates.FirstOrDefault(c => c.IsIrregular);
+                    if (firstIrregular != null)
+                    {
+                        resolvedTextId = firstIrregular.AttachmentId;
+                    }
+                    else if (matchedIsIrregular &&
+                             pm.MatchedAttachment != null &&
+                             !pm.MatchedAttachment.AttachmentId.IsNull &&
+                             pm.MatchedAttachment.AttachmentId.IsValid &&
+                             !pm.MatchedAttachment.AttachmentId.IsErased)
+                    {
+                        resolvedTextId = pm.MatchedAttachment.AttachmentId;
+                    }
+                    else if (row.SourceIssue.Status == IssueReviewStatus.Resolved &&
+                             pm.MatchedAttachment != null &&
+                             !pm.MatchedAttachment.AttachmentId.IsNull &&
+                             pm.MatchedAttachment.AttachmentId.IsValid &&
+                             !pm.MatchedAttachment.AttachmentId.IsErased)
+                    {
+                        resolvedTextId = pm.MatchedAttachment.AttachmentId;
+                    }
+                }
+
+                if (resolvedTextId.IsNull &&
+                    row.SourceIssue.Status == IssueReviewStatus.Resolved &&
+                    row.SourceIssue.RelatedObjectIds != null &&
+                    row.SourceIssue.RelatedObjectIds.Count == 1)
+                {
+                    resolvedTextId = row.SourceIssue.RelatedObjectIds[0];
+                }
+            }
+
+            if (resolvedTextId.IsNull || !resolvedTextId.IsValid || resolvedTextId.IsErased)
+                return false;
+
+            string dxfName;
+            try
+            {
+                dxfName = resolvedTextId.ObjectClass?.DxfName ?? string.Empty;
+            }
+            catch
+            {
+                return false;
+            }
+
+            if (!string.Equals(dxfName, "TEXT", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(dxfName, "MTEXT", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            targetRow = row;
+            textId = resolvedTextId;
+            textHandle = resolvedTextId.Handle.ToString();
+            associatedPipeId = resolvedPipeId;
+            return true;
+        }
+
+        public bool CanEditSelectedTextAnnotation() =>
+            TryGetSingleEditableTextAnnotation(out _, out _, out _, out _);
 
         /// <summary>
         /// 获取当前右键目标行中已通过 XData（PIPE_FLOW_ARROW）持久化关联了流向箭头的 CHKFLOW 管线行（BUG-16）。
@@ -4173,6 +4323,8 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(SubmenuTextLinkVisibility));
             OnPropertyChanged(nameof(PickTextLinkMenuVisibility));
             OnPropertyChanged(nameof(PickTextLinkMenuHeader));
+            OnPropertyChanged(nameof(EditTextAnnotationMenuVisibility));
+            OnPropertyChanged(nameof(EditTextAnnotationMenuHeader));
             OnPropertyChanged(nameof(UnlinkTextAnnotationMenuVisibility));
             OnPropertyChanged(nameof(UnlinkTextAnnotationMenuHeader));
             OnPropertyChanged(nameof(TextLinkSeparatorVisibility));
@@ -4422,6 +4574,147 @@ namespace process_pipeline.Forms
             StatusText = pipeIds.Count == 1
                 ? $"已解除管线 [{targetRows[0].Id}] 的关联标注并重新核查"
                 : $"已批量解除 {pipeIds.Count} 条管线的关联标注并重新核查";
+        }
+
+        /// <summary>
+        /// 右键弹出“修改文字标注”轻量对话框，就地修改 DBText / MText 内容并自动触发增量核查与跨面板联动。
+        /// </summary>
+        public void ExecuteEditTextAnnotation(AcadDb.Database explicitDb = null)
+        {
+            if (!TryGetSingleEditableTextAnnotation(out PipeRowVm row, out ObjectId textId, out string textHandle, out ObjectId associatedPipeId))
+                return;
+
+            AcadDb.Database targetDb = explicitDb
+                ?? textId.Database
+                ?? _activeDatabase
+                ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            if (targetDb == null || targetDb.IsDisposed)
+                return;
+
+            string currentRawText = string.Empty;
+            string displayInitialText = string.Empty;
+            string textLayer = string.Empty;
+
+            try
+            {
+                using (var tr = targetDb.TransactionManager.StartOpenCloseTransaction())
+                {
+                    var ent = tr.GetObject(textId, AcadDb.OpenMode.ForRead, false) as AcadDb.Entity;
+                    if (ent == null || ent.IsErased)
+                    {
+                        StatusText = $"文字标注 [{textHandle}] 已失效或被删除";
+                        return;
+                    }
+
+                    textLayer = ent.Layer ?? string.Empty;
+                    if (ent is DBText dbText)
+                    {
+                        currentRawText = dbText.TextString ?? string.Empty;
+                        displayInitialText = currentRawText;
+                    }
+                    else if (ent is MText mText)
+                    {
+                        currentRawText = mText.Contents ?? string.Empty;
+                        displayInitialText = PipeLabelParser.CleanCadText(currentRawText);
+                        if (string.IsNullOrWhiteSpace(displayInitialText))
+                            displayInitialText = currentRawText;
+                    }
+                    else
+                    {
+                        return;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"读取文字标注 [{textHandle}] 失败：{ex.Message}";
+                return;
+            }
+
+            if (ConfigManager.IsHeadlessOrSuppressedUi)
+                return;
+
+            string pipeHandle = !associatedPipeId.IsNull && associatedPipeId.IsValid
+                ? associatedPipeId.Handle.ToString()
+                : string.Empty;
+
+            var dlg = new TextAnnotationEditWindow(textHandle, textLayer, displayInitialText, pipeHandle);
+            bool? dialogResult = null;
+            try
+            {
+                dialogResult = AcadApp.ShowModalWindow(dlg);
+            }
+            catch
+            {
+                dialogResult = dlg.ShowDialog();
+            }
+
+            if (dialogResult != true)
+                return;
+
+            string nextText = (dlg.EditedText ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(nextText))
+                return;
+
+            if (string.Equals(nextText, currentRawText.Trim(), StringComparison.Ordinal))
+            {
+                StatusText = $"文字标注 [{textHandle}] 内容未变化";
+                return;
+            }
+
+            var relatedPipes = !associatedPipeId.IsNull ? new[] { associatedPipeId } : null;
+            EditTextAnnotationValue(textId, nextText, relatedPipes, targetDb);
+        }
+
+        /// <summary>
+        /// 可逆地将指定文字标注（DBText / MText）修改为新内容，并立即触发 CHKATTR / CHKRULE / PIPEATTR 同步刷新（支持 Ctrl+Z / Ctrl+Y）。
+        /// </summary>
+        public EditTextAnnotationOperation EditTextAnnotationValue(
+            ObjectId textId,
+            string newText,
+            IEnumerable<ObjectId> relatedPipeIds = null,
+            AcadDb.Database explicitDb = null)
+        {
+            if (textId.IsNull || !textId.IsValid || textId.IsErased || string.IsNullOrWhiteSpace(newText))
+                return null;
+
+            AcadDb.Database targetDb = explicitDb
+                ?? textId.Database
+                ?? _activeDatabase
+                ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+            if (targetDb == null || targetDb.IsDisposed)
+                return null;
+
+            ClearCadSelection();
+
+            var op = new EditTextAnnotationOperation(
+                textId,
+                newText,
+                relatedPipeIds,
+                (touchedIds, isUndo) =>
+                {
+                    var session = DocumentSessionManager.TryGetSession(targetDb) ?? DocumentSessionManager.GetActiveSession();
+                    if (session != null)
+                    {
+                        UpdateFromIssueItems(session.GetAllIssueItems(), isIncremental: true);
+                    }
+                    if (touchedIds != null && touchedIds.Count > 0)
+                    {
+                        SyncRelatedMaintenanceRowsAfterPlanEdit(targetDb, touchedIds);
+                    }
+                    GraphicManager.ClearAuxiliaryGraphics();
+                    UpdateTreeCounts();
+                    RefreshFilter();
+                    NotifyUndoRedoStateChanged();
+                },
+                targetDatabase: targetDb);
+
+            HybridUndoRedoManager undoMgr = DocumentSessionManager.GetOrCreateSession(targetDb).UndoRedoManager;
+            undoMgr.ExecuteOperation(op);
+            NotifyUndoRedoStateChanged();
+
+            StatusText = $"已将文字标注 [{op.TextHandle}] 修改为 '{op.NewText}' 并自动重新核查";
+            return op;
         }
 
         /// <summary>
@@ -5804,6 +6097,7 @@ namespace process_pipeline.Forms
             (BindSelectedGroupCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (LinkSingleDirectTextCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (PickTextAnnotationToLinkCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (EditTextAnnotationCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (UnlinkTextAnnotationCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (MoveToRecommendedPlanLayerCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (EraseSelectedPlanEntitiesCommand as RelayCommand)?.RaiseCanExecuteChanged();

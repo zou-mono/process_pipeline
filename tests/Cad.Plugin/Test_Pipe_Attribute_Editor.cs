@@ -89,6 +89,8 @@ namespace Cad.Plugin
             RunCase("12.12-02 GIS Shapefile 边界防坑（Bulge/Arc曲线平滑离散、超254字节中文截断不劈半字、退化过滤、PRJ与取消清理）校验", TestShapefileEdgeCasesBulgeArcByteTruncationPrjAndCancel);
             RunCase("BUG-16 跨会话回显已关联标注/流向箭头、PIPE_TEXT_LINK与ws块隔离及双UI解除与Undo/Redo校验", TestBug16CrossSessionRelinkAndUnlinkTextAndFlowArrow);
             RunCase("BUG-17 跨核查规则节点（CHKFLOW与CHKATTR同管120）选中状态与瞬态高亮严格隔离校验", TestBug17CrossRuleNodeSelectionAndHighlightIsolation);
+            RunCase("BUG-18 CAD 原生编辑标注后增量核查归档、缓存更新与监听状态校验", TestBug18NativeEditIncrementalRecheckAndListenerState);
+            RunCase("2.4 不规范标注标准写法悬停提示、右键修改标注文字与弹窗 WPF STA 冒烟校验", TestIrregularTextTooltipAndRightClickEditAnnotationWithUndoRedo);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -4130,6 +4132,243 @@ namespace Cad.Plugin
 
                 process_pipeline.Core.DocumentSessionManager.RemoveSession(workDb);
             }
+        }
+
+        private static void TestBug18NativeEditIncrementalRecheckAndListenerState()
+        {
+            string planDwgPath = ResolveDataFilePath("新版数据.dwg");
+
+            // 1. 验证 PaletteRefreshManager.IsListeningFor 初始态判定
+            var refreshMgr = new process_pipeline.Utils.PaletteRefreshManager();
+            AssertTrue(!refreshMgr.IsListeningFor(null), "空文档 IsListeningFor 应返回 false");
+
+            // 2. 验证模拟 CAD 原生直接修改不规范文字标注 EB ('DN400-530' -> 'DN400') 后，
+            //    MatchGroupService.CheckIncremental 正确刷新 120 为 Resolved、更新规范配对描述并更新 DatasetContext 管径缓存
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                workDb.CloseInput(true);
+
+                var session = process_pipeline.Core.DocumentSessionManager.GetOrCreateSession(workDb);
+                session.ClearAll();
+
+                var planSvc = new process_pipeline.Core.PreCheck.PlanDataCheckService(workDb) { SuppressBlockingDialog = true };
+                planSvc.InspectPlanningData(CadConfig.PlanningData, session.DatasetContext);
+
+                var attrSvc = new process_pipeline.Commands.MatchGroupService(workDb, null) { SuppressBlockingDialog = true };
+                var initialIssues = attrSvc.CheckAll();
+
+                var issue120 = initialIssues.Values.FirstOrDefault(x =>
+                    string.Equals(x.TargetHandle, "120", StringComparison.OrdinalIgnoreCase));
+                AssertTrue(issue120 != null && issue120.Status == process_pipeline.Models.IssueReviewStatus.Pending,
+                    "初始核查中 120 应为 Pending 不规范文字标注问题");
+                AssertTrue(issue120.RelatedObjectIds != null && issue120.RelatedObjectIds.Count > 0,
+                    "120 应关联文字标注 EB");
+                ObjectId pipe120Id = issue120.TargetObjectId;
+                ObjectId textEbId = issue120.RelatedObjectIds[0];
+                AssertTrue(string.Equals(textEbId.Handle.ToString(), "EB", StringComparison.OrdinalIgnoreCase),
+                    $"120 关联标注句柄预期 EB，实际 {textEbId.Handle}");
+
+                // 模拟用户在 CAD 图面直接用 TEXTEDIT / Ctrl+1 修改文字内容为标准写法 'DN400'
+                using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                {
+                    Entity ent = tr.GetObject(textEbId, OpenMode.ForWrite, false) as Entity;
+                    AssertTrue(ent is DBText || ent is MText, "EB 应为文字实体");
+                    if (ent is DBText dt) dt.TextString = "DN400";
+                    else if (ent is MText mt) mt.Contents = "DN400";
+                    tr.Commit();
+                }
+
+                // 验证 GetAffectedTargetIds 能从文字 EB 精准追溯到 120，并执行增量重检
+                var affected = attrSvc.CheckIncremental(new List<ObjectId> { textEbId, pipe120Id });
+                AssertTrue(affected.TryGetValue(pipe120Id, out var updated120) && updated120 != null,
+                    "增量重检结果中应保留 120 记录以归档展示");
+                AssertTrue(updated120.Status == process_pipeline.Models.IssueReviewStatus.Resolved,
+                    $"修改 EB 为规范写法 'DN400' 后，120 状态应自动归档为 Resolved，实际={updated120.Status}");
+                AssertTrue(!string.IsNullOrWhiteSpace(updated120.Description) &&
+                           updated120.Description.Contains("已修复") &&
+                           updated120.Description.Contains("DN400"),
+                    $"归档后描述应更新为已修复规范配对文案，实际='{updated120.Description}'");
+
+                AssertTrue(session.DatasetContext.PlanPipesById.TryGetValue(pipe120Id, out var planInfo120) &&
+                           planInfo120 != null &&
+                           planInfo120.TextDiameter.HasValue &&
+                           Math.Abs(planInfo120.TextDiameter.Value - 400.0) < 1e-6,
+                    $"增量重检后 DatasetContext.PlanPipesById[120].TextDiameter 应更新为 400，实际={planInfo120?.TextDiameter}");
+
+                process_pipeline.Core.DocumentSessionManager.RemoveSession(workDb);
+            }
+        }
+
+        private static void TestIrregularTextTooltipAndRightClickEditAnnotationWithUndoRedo()
+        {
+            string planDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+
+            // 1. 真实图纸校验：2.4 不规范标注悬停“解决方案”标准写法 + 右键上下文显隐 + EditTextAnnotationOperation 可逆闭环 + PIPEATTR 联动
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                workDb.CloseInput(true);
+
+                var session = process_pipeline.Core.DocumentSessionManager.GetOrCreateSession(workDb);
+                session.ClearAll();
+
+                var planSvc = new process_pipeline.Core.PreCheck.PlanDataCheckService(workDb) { SuppressBlockingDialog = true };
+                planSvc.InspectPlanningData(CadConfig.PlanningData, session.DatasetContext);
+
+                var attrSvc = new process_pipeline.Commands.MatchGroupService(workDb, null) { SuppressBlockingDialog = true };
+                var attrIssues = attrSvc.CheckAll();
+
+                var mainVm = new MainCheckWindowViewModel();
+                mainVm.SwitchActiveDatabase(workDb);
+                mainVm.UpdateFromIssueItems(attrIssues.Values, isIncremental: false);
+
+                var row120 = mainVm.Rows.FirstOrDefault(r => string.Equals(r.Id, "120", StringComparison.OrdinalIgnoreCase));
+                var row105 = mainVm.Rows.FirstOrDefault(r => string.Equals(r.Id, "105", StringComparison.OrdinalIgnoreCase));
+                var row259 = mainVm.Rows.FirstOrDefault(r => string.Equals(r.Id, "259", StringComparison.OrdinalIgnoreCase));
+                var row264 = mainVm.Rows.FirstOrDefault(r => string.Equals(r.Id, "264", StringComparison.OrdinalIgnoreCase));
+                var row13E = mainVm.Rows.FirstOrDefault(r => string.Equals(r.Id, "13E", StringComparison.OrdinalIgnoreCase));
+                AssertTrue(row120 != null && row105 != null && row259 != null && row264 != null && row13E != null,
+                    "应在 CHKATTR 中同时找到 120（不规范）、105（多段共标）、259（多正常候选冲突）、264（冲突+不规范）与 13E（孤立标注）");
+
+                // 1a. 校验 2.4 与 264 悬停提示“解决方案”明确列出标准标注写法与右键修改提示
+                string tip120 = row120.RemarkToolTipText ?? string.Empty;
+                string sol120 = row120.SolutionText ?? string.Empty;
+                string sol264 = row264.SolutionText ?? string.Empty;
+                AssertTrue(sol120.Contains("修改标注文字") &&
+                           sol120.Contains("标准标注写法") &&
+                           sol120.Contains("d400") &&
+                           sol120.Contains("DN600") &&
+                           sol120.Contains("1200x1000") &&
+                           sol120.Contains("2DN1000") &&
+                           sol120.Contains("d600-700"),
+                    $"2.4 不规范标注解决方案应写明标准写法与避坑示例，实际='{sol120}'");
+                AssertTrue(sol264.Contains("标准标注写法") && sol264.Contains("修改标注文字"),
+                    $"同时含管径冲突与不规范标注的 264 也应展示标准标注写法，实际='{sol264}'");
+                AssertTrue(tip120.Contains("【问题描述】") && tip120.Contains("【解决方案】") && tip120.Contains("标准标注写法"),
+                    $"悬停提示应分离问题描述与标准写法解决方案，实际='{tip120}'");
+
+                // 1b. 校验右键菜单上下文显隐：
+                //     - 未关联的多段共标 105 与多正常候选冲突 259 保持隐藏
+                //     - 不规范标注 120（EB）、冲突含不规范 264（EA）、孤立标注 13E 精准显示“修改标注文字 [句柄]...”
+                mainVm.SetSelectedRows(new[] { row105 }, syncCadSelection: false);
+                AssertTrue(mainVm.EditTextAnnotationMenuVisibility == System.Windows.Visibility.Collapsed,
+                    "尚未关联的多段共标行 105 不应显示“修改标注文字”");
+
+                mainVm.SetSelectedRows(new[] { row259 }, syncCadSelection: false);
+                AssertTrue(mainVm.EditTextAnnotationMenuVisibility == System.Windows.Visibility.Collapsed,
+                    "含多个正常候选标注的歧义行 259 不应显示“修改标注文字”以免造成歧义");
+
+                mainVm.SetSelectedRows(new[] { row264 }, syncCadSelection: false);
+                AssertTrue(mainVm.EditTextAnnotationMenuVisibility == System.Windows.Visibility.Visible &&
+                           string.Equals(mainVm.EditTextAnnotationMenuHeader, "修改标注文字 [EA]...", StringComparison.Ordinal),
+                    $"264 应精准定位不规范候选并显示 '修改标注文字 [EA]...'，实际 Header='{mainVm.EditTextAnnotationMenuHeader}'");
+
+                mainVm.SetSelectedRows(new[] { row13E }, syncCadSelection: false);
+                AssertTrue(mainVm.EditTextAnnotationMenuVisibility == System.Windows.Visibility.Visible &&
+                           string.Equals(mainVm.EditTextAnnotationMenuHeader, "修改标注文字 [13E]...", StringComparison.Ordinal),
+                    $"孤立标注行 13E 应显示 '修改标注文字 [13E]...'，实际 Header='{mainVm.EditTextAnnotationMenuHeader}'");
+
+                mainVm.SetSelectedRows(new[] { row120 }, syncCadSelection: false);
+                AssertTrue(mainVm.EditTextAnnotationMenuVisibility == System.Windows.Visibility.Visible &&
+                           string.Equals(mainVm.EditTextAnnotationMenuHeader, "修改标注文字 [EB]...", StringComparison.Ordinal),
+                    $"120 应显示 '修改标注文字 [EB]...'，实际 Visibility={mainVm.EditTextAnnotationMenuVisibility}, Header='{mainVm.EditTextAnnotationMenuHeader}'");
+                AssertTrue(mainVm.TryGetSingleEditableTextAnnotation(out _, out ObjectId textEbId, out string textHandle, out ObjectId pipe120Id) &&
+                           string.Equals(textHandle, "EB", StringComparison.OrdinalIgnoreCase) &&
+                           pipe120Id == row120.TargetObjectId,
+                    "TryGetSingleEditableTextAnnotation 应准确解析出 EB 与 120");
+
+                // 1c. 执行可逆修改文字操作：DN400-530 -> DN400-i1.5-L120
+                var editOp = mainVm.EditTextAnnotationValue(textEbId, "DN400-i1.5-L120", new[] { pipe120Id }, workDb);
+                AssertTrue(editOp != null && editOp.LastApplied, "EditTextAnnotationValue 应成功执行");
+
+                string ReadText(ObjectId id)
+                {
+                    using (var tr = workDb.TransactionManager.StartOpenCloseTransaction())
+                    {
+                        var ent = tr.GetObject(id, OpenMode.ForRead, false) as Entity;
+                        if (ent is DBText dt) return dt.TextString;
+                        if (ent is MText mt) return mt.Contents;
+                        return string.Empty;
+                    }
+                }
+
+                AssertTrue(ReadText(textEbId) == "DN400-i1.5-L120", $"CAD 标注 EB 内容应已改为 'DN400-i1.5-L120'，实际 '{ReadText(textEbId)}'");
+                AssertTrue(row120.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Resolved,
+                    $"修改为规范标注后，CHKATTR:120 应自动变为 Resolved，实际={row120.SourceIssue.Status}");
+                AssertTrue(session.DatasetContext.PlanPipesById.TryGetValue(pipe120Id, out var infoAfterEdit) &&
+                           infoAfterEdit.TextDiameter == 400.0 &&
+                           infoAfterEdit.TextSlope == 1.5 &&
+                           infoAfterEdit.TextLength == 120.0,
+                    $"修改后管线 120 解析属性应为 WIDTH=400/PD=1.5/LEN=120，实际={infoAfterEdit?.TextDiameter}/{infoAfterEdit?.TextSlope}/{infoAfterEdit?.TextLength}");
+
+                // 校验属性编辑面板重新加载后 WIDTH=400、PD=1.5
+                var attrEditorVm = new PipeAttributeWindowViewModel();
+                attrEditorVm.LoadFromDatabase(workDb, null, prevDwgPath);
+                AssertTrue(attrEditorVm.SelectPipeByHandle("120", fromCadSelection: true), "属性面板应定位到 120");
+                var rec120 = attrEditorVm.SelectedTreeNode.Record;
+                AssertTrue(rec120.GetField("WIDTH").Value == "400" && rec120.GetField("PD").Value == "1.5",
+                    $"属性面板 120 应同步识别出 WIDTH=400, PD=1.5，实际 WIDTH='{rec120.GetField("WIDTH").Value}', PD='{rec120.GetField("PD").Value}'");
+
+                // 1d. 撤销 Ctrl+Z -> 恢复原始 DN400-530 与 Pending 待核查状态
+                AssertTrue(session.UndoRedoManager.CanUndo, "执行修改文字后应支持 Undo");
+                session.UndoRedoManager.Undo();
+                AssertTrue(ReadText(textEbId) == "DN400-530", $"撤销后 EB 应恢复为 'DN400-530'，实际 '{ReadText(textEbId)}'");
+                AssertTrue(row120.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Pending,
+                    $"撤销后 CHKATTR:120 应恢复为 Pending，实际={row120.SourceIssue.Status}");
+
+                // 1e. 重做 Ctrl+Y -> 再次改为 DN400-i1.5-L120 并归档为 Resolved
+                AssertTrue(session.UndoRedoManager.CanRedo, "撤销后应支持 Redo");
+                session.UndoRedoManager.Redo();
+                AssertTrue(ReadText(textEbId) == "DN400-i1.5-L120", $"重做后 EB 应再次变为 'DN400-i1.5-L120'，实际 '{ReadText(textEbId)}'");
+                AssertTrue(row120.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Resolved,
+                    $"重做后 CHKATTR:120 应再次归档为 Resolved，实际={row120.SourceIssue.Status}");
+
+                process_pipeline.Core.DocumentSessionManager.RemoveSession(workDb);
+            }
+
+            // 2. WPF STA 真实视觉树冒烟：实例化 TextAnnotationEditWindow 并校验实时规范性预览
+            System.Exception wpfEx = null;
+            var staThread = new Thread(() =>
+            {
+                try
+                {
+                    var win = new TextAnnotationEditWindow("EB", "2-管线规格-现状", "DN400-530", "120");
+                    AssertTrue(win.PreviewKind == TextAnnotationPreviewKind.Irregular && win.CanConfirm,
+                        $"初始 'DN400-530' 应判定为 Irregular 且允许确认，实际={win.PreviewKind}");
+                    AssertTrue(win.TargetMetaText.Contains("EB") && win.TargetMetaText.Contains("120"),
+                        $"元信息应包含句柄 EB 与管线 120，实际='{win.TargetMetaText}'");
+
+                    win.EditedText = "DN400-i1.5-L120";
+                    AssertTrue(win.PreviewKind == TextAnnotationPreviewKind.Compliant &&
+                               win.PreviewStatusText.Contains("400") &&
+                               win.PreviewStatusText.Contains("1.5") &&
+                               win.PreviewStatusText.Contains("120"),
+                        $"输入规范写法后应实时切换为 Compliant 并展示管径/坡度/管长，实际={win.PreviewKind} / '{win.PreviewStatusText}'");
+
+                    win.EditedText = "1200x1000";
+                    AssertTrue(win.PreviewKind == TextAnnotationPreviewKind.Compliant &&
+                               win.PreviewStatusText.Contains("1200×1000"),
+                        $"输入渠箱写法应实时识别为 Compliant，实际={win.PreviewKind} / '{win.PreviewStatusText}'");
+
+                    win.EditedText = "普通备注文字";
+                    AssertTrue(win.PreviewKind == TextAnnotationPreviewKind.Invalid && win.CanConfirm,
+                        "无法解析的普通文字应提示 Invalid");
+
+                    win.EditedText = "   ";
+                    AssertTrue(win.PreviewKind == TextAnnotationPreviewKind.Invalid && !win.CanConfirm,
+                        "空白文字应禁用确定按钮");
+                }
+                catch (System.Exception ex)
+                {
+                    wpfEx = ex;
+                }
+            });
+            staThread.SetApartmentState(ApartmentState.STA);
+            staThread.Start();
+            staThread.Join();
+            if (wpfEx != null) throw wpfEx;
         }
 
         private static string ResolveDataFilePath(string fileName)

@@ -1948,6 +1948,211 @@ namespace process_pipeline.Core
     }
 
     /// <summary>
+    /// 可逆的“修改规划文字标注内容（DBText / MText）”操作：
+    /// 1. 在文档锁与事件抑制保护下就地修改目标文字实体内容并刷新图形显示；
+    /// 2. 自动清理受影响管线的文字解析缓存并触发 CHKATTR 增量核查与 PIPEATTR 会话同步；
+    /// 3. 完整支持 Ctrl+Z 恢复原始文字与核查状态 / Ctrl+Y 重新应用修改。
+    /// </summary>
+    public class EditTextAnnotationOperation : IUserOperation
+    {
+        private readonly ObjectId _textObjectId;
+        private readonly string _newText;
+        private readonly List<ObjectId> _relatedPipeIds;
+        private readonly Action<IReadOnlyList<ObjectId>, bool> _onAfterExecuteOrUndo;
+        private readonly Database _targetDatabase;
+
+        private string _originalRawText = string.Empty;
+        private bool _hasCapturedOriginal;
+        private bool _lastApplied;
+
+        public string Description { get; }
+        public bool TouchesCadDatabase => true;
+        public ObjectId TargetObjectId => _textObjectId;
+        public string TextHandle { get; }
+        public string OriginalRawText => _originalRawText;
+        public string NewText => _newText;
+        public bool LastApplied => _lastApplied;
+
+        public EditTextAnnotationOperation(
+            ObjectId textObjectId,
+            string newText,
+            IEnumerable<ObjectId> relatedPipeIds = null,
+            Action<IReadOnlyList<ObjectId>, bool> onAfterExecuteOrUndo = null,
+            Database targetDatabase = null)
+        {
+            if (textObjectId.IsNull)
+                throw new ArgumentException("目标文字标注 ObjectId 不能为空", nameof(textObjectId));
+            if (string.IsNullOrWhiteSpace(newText))
+                throw new ArgumentException("新的标注文字内容不能为空", nameof(newText));
+
+            _textObjectId = textObjectId;
+            _newText = newText.Trim();
+            _relatedPipeIds = relatedPipeIds != null
+                ? relatedPipeIds.Where(id => !id.IsNull && id != textObjectId).Distinct().ToList()
+                : new List<ObjectId>();
+            _onAfterExecuteOrUndo = onAfterExecuteOrUndo;
+            _targetDatabase = targetDatabase;
+
+            TextHandle = textObjectId.IsValid ? textObjectId.Handle.ToString() : string.Empty;
+            Description = $"修改文字标注 [{TextHandle}] 为 '{_newText}'";
+        }
+
+        public void Execute()
+        {
+            Apply(isUndo: false);
+        }
+
+        public void Undo()
+        {
+            Apply(isUndo: true);
+        }
+
+        private void Apply(bool isUndo)
+        {
+            _lastApplied = false;
+            Database db = ResolveTargetDatabase();
+            if (db == null || !_textObjectId.IsValid || _textObjectId.IsErased)
+                return;
+
+            Document activeDoc = null;
+            try { activeDoc = AcadApp.DocumentManager?.MdiActiveDocument; } catch { activeDoc = null; }
+            bool isActiveDoc = activeDoc != null && !activeDoc.IsDisposed && WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, db);
+
+            DocumentLock docLock = WorkbenchXrefManager.AcquireDocumentLockIfNeeded(db);
+            Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
+            bool modified = false;
+
+            try
+            {
+                HostApplicationServices.WorkingDatabase = db;
+
+                if (isActiveDoc)
+                {
+                    try { process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphics(activeDoc); } catch { }
+                }
+
+                using (process_pipeline.Utils.PaletteRefreshManager.SuppressEventsScope())
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    Entity ent = tr.GetObject(_textObjectId, OpenMode.ForWrite, false) as Entity;
+                    if (ent != null && !ent.IsErased)
+                    {
+                        if (ent is DBText dbText)
+                        {
+                            if (!_hasCapturedOriginal)
+                            {
+                                _originalRawText = dbText.TextString ?? string.Empty;
+                                _hasCapturedOriginal = true;
+                            }
+
+                            string targetValue = isUndo ? _originalRawText : _newText;
+                            if (!string.Equals(dbText.TextString, targetValue, StringComparison.Ordinal))
+                            {
+                                dbText.TextString = targetValue;
+                                dbText.RecordGraphicsModified(true);
+                                modified = true;
+                            }
+                        }
+                        else if (ent is MText mText)
+                        {
+                            if (!_hasCapturedOriginal)
+                            {
+                                _originalRawText = mText.Contents ?? string.Empty;
+                                _hasCapturedOriginal = true;
+                            }
+
+                            string targetValue = isUndo ? _originalRawText : _newText;
+                            if (!string.Equals(mText.Contents, targetValue, StringComparison.Ordinal))
+                            {
+                                mText.Contents = targetValue;
+                                mText.RecordGraphicsModified(true);
+                                modified = true;
+                            }
+                        }
+                    }
+
+                    tr.Commit();
+                }
+
+                if (modified)
+                {
+                    _lastApplied = true;
+                    if (isActiveDoc)
+                    {
+                        try
+                        {
+                            db.TransactionManager?.QueueForGraphicsFlush();
+                            activeDoc.TransactionManager?.FlushGraphics();
+                            activeDoc.Editor?.UpdateScreen();
+                        }
+                        catch
+                        {
+                            // 无头或渲染忙时安全忽略局部刷新异常
+                        }
+                    }
+
+                    var affectedIds = CollectAffectedIds(db);
+                    UnlinkPipeTextAnnotationOperation.SyncPipesTextContext(
+                        db,
+                        affectedIds,
+                        isUndo ? "CHKATTR:UndoEditText" : "CHKATTR:EditText");
+                    _onAfterExecuteOrUndo?.Invoke(affectedIds, isUndo);
+                }
+            }
+            finally
+            {
+                if (prevWorkingDb != null)
+                {
+                    try { HostApplicationServices.WorkingDatabase = prevWorkingDb; } catch { }
+                }
+                docLock?.Dispose();
+            }
+        }
+
+        private List<ObjectId> CollectAffectedIds(Database db)
+        {
+            var set = new HashSet<ObjectId> { _textObjectId };
+            foreach (ObjectId pid in _relatedPipeIds)
+            {
+                if (!pid.IsNull && pid.IsValid && !pid.IsErased)
+                    set.Add(pid);
+            }
+
+            var session = DocumentSessionManager.TryGetSession(db);
+            if (session != null)
+            {
+                foreach (CheckIssueItem item in session.GetAllIssueItems())
+                {
+                    if (item == null ||
+                        !string.Equals(item.RuleId, Commands.MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    bool referencesText =
+                        item.TargetObjectId == _textObjectId ||
+                        (item.RelatedObjectIds != null && item.RelatedObjectIds.Contains(_textObjectId)) ||
+                        (item.PossibleMatches != null && item.PossibleMatches.Any(m => m.Id == _textObjectId));
+
+                    if (referencesText && !item.TargetObjectId.IsNull && item.TargetObjectId.IsValid && !item.TargetObjectId.IsErased)
+                    {
+                        set.Add(item.TargetObjectId);
+                    }
+                }
+            }
+
+            return set.ToList();
+        }
+
+        private Database ResolveTargetDatabase()
+        {
+            if (_targetDatabase != null)
+                return _targetDatabase;
+            if (!_textObjectId.IsNull && _textObjectId.Database != null)
+                return _textObjectId.Database;
+            try { return AcadApp.DocumentManager?.MdiActiveDocument?.Database; } catch { return null; }
+        }
+    }
+
+    /// <summary>
     /// 可逆的“规划异常管线一键移入标准规划图层并设为随层 ByLayer”复合操作（支持单条与批量，完整支持 Ctrl+Z / Ctrl+Y）。
     /// 适用场景：
     /// 1. 误放至 0{专业}-* 维护图层且无已入库标记的规划管线（如 1A3/10D/10F）；

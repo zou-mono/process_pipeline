@@ -1335,6 +1335,9 @@
                 <MenuItem Header="{Binding PickTextLinkMenuHeader}"
                           Command="{Binding PickTextAnnotationToLinkCommand}"
                           Visibility="{Binding PickTextLinkMenuVisibility}"/>
+                <MenuItem Header="{Binding EditTextAnnotationMenuHeader}"
+                          Command="{Binding EditTextAnnotationCommand}"
+                          Visibility="{Binding EditTextAnnotationMenuVisibility}"/>
                 <MenuItem Header="{Binding UnlinkTextAnnotationMenuHeader}"
                           Command="{Binding UnlinkTextAnnotationCommand}"
                           Visibility="{Binding UnlinkTextAnnotationMenuVisibility}"/>

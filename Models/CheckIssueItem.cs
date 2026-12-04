@@ -289,6 +289,20 @@ namespace process_pipeline.Models
                 if (Status == IssueReviewStatus.ToRecheck)
                     return "点击行可查看配对连线，右键可一键绑定 Group 与 XData";
 
+                if (desc.Contains("不规范"))
+                {
+                    const string standardLabelFormatGuide =
+                        "\n标准标注写法：\n" +
+                        "• 圆管：d400、D500、DN600、φ800（50~10000mm，可附坡度 -i1.5、管长 -L350，如 d600-i2.0-L350、DN800-L220）\n" +
+                        "• 渠箱：1200x1000、2000×1500（宽×高，100~20000mm，可附坡度与管长）\n" +
+                        "• 避免：并排多管前缀（如 2DN1000）及变径/范围写法（如 d600-700、DN400-530、DN600/800）";
+
+                    if (desc.Contains("管径冲突") || desc.Contains("一管多标"))
+                        return "点击行可查看全部关联标注外框与连线；可右键“修改标注文字...”修正不规范标注，或在 CAD 图面直接编辑该标注（修改后自动重新核查），亦可右键改关联其他合规标注（沿线变径未打断时请在变径点打断管线）。" + standardLabelFormatGuide;
+
+                    return "点击行可查看配对连线；可右键“修改标注文字...”就地修正，或在 CAD 图面直接编辑该标注（修改后自动重新核查），亦可右键改关联其他合规标注。" + standardLabelFormatGuide;
+                }
+
                 if (desc.Contains("管径冲突"))
                     return "点击行可查看全部关联标注外框与连线；若属沿线变径未打断请在变径点打断管线，若可确定适用标注可在右键菜单直接关联指定标注";
 
@@ -300,9 +314,6 @@ namespace process_pipeline.Models
 
                 if (desc.Contains("多段共标"))
                     return "点击行可查看邻近共用标注及占用管线；若肉眼确认可共用该标注，可在右键菜单直接一键关联，或按需补充标注";
-
-                if (desc.Contains("不规范"))
-                    return "点击行可查看配对连线，需人工核查和编辑标注中的管径与根数，或右键改关联其他合规标注";
 
                 if (desc.Contains("无配对"))
                     return "双击行可定位到该管段；若可复用附近已有标注可在右键菜单图面拾取关联，否则需在管线旁补充绘制文字标注或属性块";
