@@ -88,6 +88,7 @@ namespace Cad.Plugin
             RunCase("12.12-01 GIS Shapefile 合并导出（UTF-8/GBK双编码、强类型数值NULL与MISS_FLDS缺值列、中文无乱码及源图零侵入）校验", TestExportShapefileRealDrawingUtf8AndGbkAndUi);
             RunCase("12.12-02 GIS Shapefile 边界防坑（Bulge/Arc曲线平滑离散、超254字节中文截断不劈半字、退化过滤、PRJ与取消清理）校验", TestShapefileEdgeCasesBulgeArcByteTruncationPrjAndCancel);
             RunCase("BUG-16 跨会话回显已关联标注/流向箭头、PIPE_TEXT_LINK与ws块隔离及双UI解除与Undo/Redo校验", TestBug16CrossSessionRelinkAndUnlinkTextAndFlowArrow);
+            RunCase("BUG-17 跨核查规则节点（CHKFLOW与CHKATTR同管120）选中状态与瞬态高亮严格隔离校验", TestBug17CrossRuleNodeSelectionAndHighlightIsolation);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -4038,6 +4039,96 @@ namespace Cad.Plugin
             finally
             {
                 try { if (File.Exists(tempDwgPath)) File.Delete(tempDwgPath); } catch { }
+            }
+        }
+
+        private static void TestBug17CrossRuleNodeSelectionAndHighlightIsolation()
+        {
+            string planDwgPath = ResolveDataFilePath("新版数据.dwg");
+
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                workDb.CloseInput(true);
+
+                var session = process_pipeline.Core.DocumentSessionManager.GetOrCreateSession(workDb);
+                session.ClearAll();
+
+                var attrSvc = new process_pipeline.Commands.MatchGroupService(workDb, null) { SuppressBlockingDialog = true };
+                var attrIssues = attrSvc.CheckAll();
+
+                var flowSvc = new FlowArrowService(workDb, null, false)
+                {
+                    MaxBufferDistance = CadConfig.MaxBufferDistance,
+                    ArrowLayerName = CadConfig.ArrowLayers,
+                    AngleTolerance = CadConfig.AngleTolerance,
+                    PipeLayerName = CadConfig.PipeLayers,
+                    SuppressBlockingDialog = true
+                };
+                var flowIssues = flowSvc.CheckAll();
+
+                var allIssues = new List<process_pipeline.Models.CheckIssueItem>();
+                allIssues.AddRange(attrIssues.Values);
+                allIssues.AddRange(flowIssues.Values);
+
+                var mainVm = new MainCheckWindowViewModel();
+                mainVm.UpdateFromIssueItems(allIssues, isIncremental: false);
+
+                var attrNode = mainVm.TreeNodes.FirstOrDefault(n =>
+                    string.Equals(n.RuleNameFilter, attrSvc.RuleName, StringComparison.OrdinalIgnoreCase));
+                var flowNode = mainVm.TreeNodes.FirstOrDefault(n =>
+                    string.Equals(n.RuleNameFilter, flowSvc.RuleName, StringComparison.OrdinalIgnoreCase));
+                var attrPendingNode = attrNode?.Children.FirstOrDefault(c =>
+                    c.StatusFilter == process_pipeline.Models.IssueReviewStatus.Pending);
+
+                AssertTrue(attrNode != null && flowNode != null && attrPendingNode != null,
+                    "应同时存在 CHKATTR 与 CHKFLOW 核查节点");
+
+                var attrRow120 = mainVm.Rows.FirstOrDefault(r =>
+                    string.Equals(r.Id, "120", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(r.SourceIssue?.RuleId, process_pipeline.Commands.MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase));
+                var flowRow120 = mainVm.Rows.FirstOrDefault(r =>
+                    string.Equals(r.Id, "120", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(r.SourceIssue?.RuleId, FlowArrowService.DefaultRuleId, StringComparison.OrdinalIgnoreCase));
+
+                AssertTrue(attrRow120 != null && flowRow120 != null && attrRow120.TargetObjectId == flowRow120.TargetObjectId,
+                    "120 号管线应同时出现在 CHKATTR 与 CHKFLOW 节点下且指向同一 CAD 管线");
+
+                // 校验两条记录关联的瞬态辅助目标完全不同（CHKATTR -> 文字标注 EB，CHKFLOW -> 流向箭头）
+                var attrTargets = new HashSet<ObjectId>(
+                    (attrRow120.SourceIssue.RelatedObjectIds ?? Enumerable.Empty<ObjectId>())
+                    .Concat((attrRow120.SourceIssue.PossibleMatches ?? Enumerable.Empty<process_pipeline.Utils.MatchItem>()).Select(m => m.Id)));
+                var flowTargets = new HashSet<ObjectId>(
+                    (flowRow120.SourceIssue.RelatedObjectIds ?? Enumerable.Empty<ObjectId>())
+                    .Concat((flowRow120.SourceIssue.PossibleMatches ?? Enumerable.Empty<process_pipeline.Utils.MatchItem>()).Select(m => m.Id)));
+                AssertTrue(attrTargets.Count > 0 && flowTargets.Count > 0 && !attrTargets.Overlaps(flowTargets),
+                    "CHKATTR:120 与 CHKFLOW:120 的瞬态高亮关联目标应彼此独立无重叠");
+
+                // 1. 切到 CHKFLOW 并选中 120 -> 仅选中 CHKFLOW:120
+                mainVm.SelectedTreeNode = flowNode;
+                mainVm.SetSelectedRows(new[] { flowRow120 }, syncCadSelection: false);
+                AssertTrue(mainVm.SelectedRows.Count == 1 && ReferenceEquals(mainVm.SelectedRows[0], flowRow120),
+                    "CHKFLOW 节点下应仅选中 CHKFLOW:120");
+
+                // 2. 切到 CHKATTR -> CHKATTR:120 绝不能被自动选中！
+                mainVm.SelectedTreeNode = attrNode;
+                AssertTrue(mainVm.SelectedRows.Count == 0 && mainVm.GetActionTargetRows().Count == 0,
+                    $"从 CHKFLOW 切换至 CHKATTR 后，CHKATTR:120 不得被连带选中，实际选中={mainVm.SelectedRows.Count}");
+
+                // 3. 在 CHKATTR 中选中 120 -> 仅选中 CHKATTR:120，且同规则内切到子状态【待核查】仍保持选中
+                mainVm.SetSelectedRows(new[] { attrRow120 }, syncCadSelection: false);
+                AssertTrue(mainVm.SelectedRows.Count == 1 && ReferenceEquals(mainVm.SelectedRows[0], attrRow120),
+                    "CHKATTR 节点下应仅选中 CHKATTR:120");
+                mainVm.SelectedTreeNode = attrPendingNode;
+                AssertTrue(mainVm.SelectedRows.Count == 1 && ReferenceEquals(mainVm.SelectedRows[0], attrRow120),
+                    "同规则内切到【待核查】子状态时应保留 CHKATTR:120 选中态");
+
+                // 4. 再切回 CHKFLOW -> CHKFLOW:120 不应被连带选中
+                mainVm.SelectedTreeNode = flowNode;
+                AssertTrue(mainVm.SelectedRows.Count == 0 && mainVm.GetActionTargetRows().Count == 0,
+                    $"从 CHKATTR 切回 CHKFLOW 后，CHKFLOW:120 不得被连带选中，实际选中={mainVm.SelectedRows.Count}");
+
+                process_pipeline.Core.DocumentSessionManager.RemoveSession(workDb);
             }
         }
 

@@ -174,6 +174,31 @@ namespace process_pipeline.Forms
         private void DataGrid_PreviewUserInput(object sender, RoutedEventArgs e)
         {
             _vm?.NotifyUserGridInteraction();
+
+            // 若用户普通左键再次点击已唯一选中的行（不触发 SelectionChanged），主动重绘该行瞬态高亮以确保与当前节点一致（BUG-17）
+            if (e is MouseButtonEventArgs mouseArgs &&
+                dgIssues != null &&
+                _vm != null &&
+                (Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Shift)) == ModifierKeys.None)
+            {
+                DependencyObject dep = mouseArgs.OriginalSource as DependencyObject;
+                while (dep != null && !(dep is DataGridRow))
+                {
+                    dep = VisualTreeHelper.GetParent(dep);
+                }
+
+                if (dep is DataGridRow clickedRow &&
+                    clickedRow.IsSelected &&
+                    dgIssues.SelectedItems != null &&
+                    dgIssues.SelectedItems.Count == 1 &&
+                    ReferenceEquals(dgIssues.SelectedItems[0], clickedRow.Item))
+                {
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        _vm?.ZoomToSelectedRow(isZoomTo: false);
+                    }), System.Windows.Threading.DispatcherPriority.Background);
+                }
+            }
         }
 
         /// <summary>
@@ -602,9 +627,9 @@ namespace process_pipeline.Forms
         }
 
         /// <summary>
-        /// 将种子行及其同一 CAD 管线要素（相同 TargetObjectId）在其他核查规则/树节点下的活动行一并纳入持久选择集快照，
-        /// 实现仿 ArcGIS 跨左侧树根节点切换时同一选中要素行始终保持选中状态（Stage 7 Commit 7.6）。
-        /// 通过二级索引 _objectIdToRowsMap 实现 O(1) 定位，杜绝每次选择变化时 O(N) 全表遍历。
+        /// 仅将本次实际选中的行纳入持久选择集快照，严格按核查规则/树节点隔离（BUG-17）：
+        /// 绝不按相同 TargetObjectId 自动扩散选中其他核查规则下的同名管线行（如选中 CHKFLOW 的 120 时绝不连带选中 CHKATTR 的 120），
+        /// 同时在同一规则的父/子状态与图层节点间仍保留原选中行的可见连续性。
         /// </summary>
         private void UpdateSelectionSnapshotWithSameFeatureRows(IEnumerable<PipeRowVm> seedRows, bool clearExisting)
         {
@@ -616,38 +641,11 @@ namespace process_pipeline.Forms
             if (seedRows == null)
                 return;
 
-            var seedList = seedRows.Where(r => r != null).Distinct().ToList();
-            if (seedList.Count == 0)
-                return;
-
-            var primaryPipeIds = new HashSet<ObjectId>();
-            foreach (PipeRowVm row in seedList)
+            foreach (PipeRowVm row in seedRows)
             {
-                _selectedFilterSnapshot.Add(row);
-                if (!row.TargetObjectId.IsNull && !IsOrphanAttachmentRow(row))
+                if (row != null)
                 {
-                    primaryPipeIds.Add(row.TargetObjectId);
-                }
-            }
-
-            if (primaryPipeIds.Count > 0)
-            {
-                foreach (ObjectId pipeId in primaryPipeIds)
-                {
-                    if (_objectIdToRowsMap.TryGetValue(pipeId, out List<PipeRowVm> candidates) && candidates != null)
-                    {
-                        foreach (PipeRowVm candidate in candidates)
-                        {
-                            if (candidate == null || candidate.TargetObjectId != pipeId || IsOrphanAttachmentRow(candidate))
-                                continue;
-
-                            IssueReviewStatus status = candidate.SourceIssue?.Status ?? IssueReviewStatus.Pending;
-                            if (status == IssueReviewStatus.Resolved)
-                                continue;
-
-                            _selectedFilterSnapshot.Add(candidate);
-                        }
-                    }
+                    _selectedFilterSnapshot.Add(row);
                 }
             }
         }
@@ -1208,6 +1206,50 @@ namespace process_pipeline.Forms
                 OnPropertyChanged(nameof(SelectedTreeNode));
                 RefreshFilter();
                 NotifyUndoRedoStateChanged();
+
+                if (isUserInitiated)
+                {
+                    SyncTransientHighlightsAfterTreeNodeSwitch();
+                }
+            }
+        }
+
+        /// <summary>
+        /// 用户切换左侧树节点后同步刷新 CAD 瞬态高亮（BUG-17）：
+        /// 若新节点下存在当前可见选中行，仅绘制新节点下选中行的专属瞬态高亮；
+        /// 若新节点下无选中行（如从 CHKFLOW 切换至 CHKATTR），立即清理上一节点的残留瞬态高亮与预选集。
+        /// </summary>
+        private void SyncTransientHighlightsAfterTreeNodeSwitch()
+        {
+            if (_selectedRows.Count > 0)
+            {
+                ZoomToSelectedRow(isZoomTo: false);
+                return;
+            }
+
+            try
+            {
+                var doc = AcadApp.DocumentManager?.MdiActiveDocument;
+                if (doc == null || doc.IsDisposed || doc.Database == null || doc.Database.IsDisposed)
+                    return;
+
+                if (_activeDatabase != null && !WorkbenchXrefManager.IsSameDatabase(doc.Database, _activeDatabase))
+                    return;
+
+                if (!ConfigManager.IsHeadlessOrSuppressedUi && !string.IsNullOrEmpty(doc.CommandInProgress))
+                    return;
+
+                using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(doc.Database))
+                using (CadSelectionSyncBehavior.SuppressSyncScope())
+                {
+                    GraphicManager.ClearAuxiliaryGraphics(doc);
+                    doc.Editor?.SetImpliedSelection(Array.Empty<ObjectId>());
+                    try { doc.Editor?.UpdateScreen(); } catch { }
+                }
+            }
+            catch
+            {
+                // 静默忽略非关键瞬态清理异常
             }
         }
 
