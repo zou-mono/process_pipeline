@@ -1600,6 +1600,10 @@ namespace process_pipeline.Core
                             afterSnapshot.PeerReferenceObjectIds = new List<ObjectId>();
                             afterList.Add((rec.PipeId, afterSnapshot));
                         }
+                        else
+                        {
+                            afterList.Add((rec.PipeId, null));
+                        }
                     }
 
                     tr.Commit();
@@ -2177,6 +2181,192 @@ namespace process_pipeline.Core
                 return _targetDatabase;
             if (!_textObjectId.IsNull && _textObjectId.Database != null)
                 return _textObjectId.Database;
+            try { return AcadApp.DocumentManager?.MdiActiveDocument?.Database; } catch { return null; }
+        }
+    }
+
+    /// <summary>
+    /// 可逆的“删除多余/孤立规划文字标注（DBText / MText）”复合操作（支持单条与批量，完整融入 AutoCAD 原生 Ctrl+Z / Ctrl+Y，BUG-22）。
+    /// </summary>
+    public class EraseOrphanTextAnnotationsOperation : IUserOperation
+    {
+        private sealed class EraseTextRecord
+        {
+            public ObjectId EntityId { get; set; }
+            public string Handle { get; set; } = string.Empty;
+            public CheckIssueItem BeforeSnapshot { get; set; }
+            public bool WasErasedByOp { get; set; }
+        }
+
+        private readonly List<EraseTextRecord> _records;
+        private readonly Action<List<(ObjectId EntityId, CheckIssueItem Snapshot)>, bool> _onBatchStateRestoredOrChanged;
+        private readonly Database _targetDatabase;
+
+        public string Description { get; }
+        public bool TouchesCadDatabase => true;
+        public ObjectId TargetObjectId => _records.Count > 0 ? _records[0].EntityId : ObjectId.Null;
+        public int LastAffectedCount { get; private set; }
+
+        public EraseOrphanTextAnnotationsOperation(
+            IEnumerable<(ObjectId EntityId, CheckIssueItem BeforeSnapshot)> items,
+            Action<List<(ObjectId EntityId, CheckIssueItem Snapshot)>, bool> onBatchStateRestoredOrChanged = null,
+            Database targetDatabase = null)
+        {
+            _records = new List<EraseTextRecord>();
+            if (items != null)
+            {
+                var seen = new HashSet<ObjectId>();
+                foreach (var item in items)
+                {
+                    if (!item.EntityId.IsNull && seen.Add(item.EntityId))
+                    {
+                        string handle = item.BeforeSnapshot?.TargetHandle;
+                        if (string.IsNullOrWhiteSpace(handle) && item.EntityId.IsValid)
+                            handle = item.EntityId.Handle.ToString();
+                        _records.Add(new EraseTextRecord
+                        {
+                            EntityId = item.EntityId,
+                            Handle = handle ?? string.Empty,
+                            BeforeSnapshot = item.BeforeSnapshot?.CloneSnapshot()
+                        });
+                    }
+                }
+            }
+
+            _onBatchStateRestoredOrChanged = onBatchStateRestoredOrChanged;
+            _targetDatabase = targetDatabase;
+
+            Description = _records.Count == 1
+                ? $"删除多余文字标注 [{_records[0].Handle}]"
+                : $"批量删除 {_records.Count} 个多余文字标注";
+        }
+
+        public void Execute()
+        {
+            Apply(isUndo: false);
+        }
+
+        public void Undo()
+        {
+            Apply(isUndo: true);
+        }
+
+        private void Apply(bool isUndo)
+        {
+            LastAffectedCount = 0;
+            if (_records.Count == 0)
+                return;
+
+            Database db = ResolveTargetDatabase();
+            if (db == null)
+                return;
+
+            Document activeDoc = null;
+            try { activeDoc = AcadApp.DocumentManager?.MdiActiveDocument; } catch { activeDoc = null; }
+            bool isActiveDoc = activeDoc != null && !activeDoc.IsDisposed && WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, db);
+
+            DocumentLock docLock = WorkbenchXrefManager.AcquireDocumentLockIfNeeded(db);
+            Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
+
+            try
+            {
+                if (prevWorkingDb != db)
+                {
+                    HostApplicationServices.WorkingDatabase = db;
+                }
+
+                if (isActiveDoc)
+                {
+                    try { activeDoc.Editor?.SetImpliedSelection(Array.Empty<ObjectId>()); } catch { }
+                    try { process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphics(activeDoc); } catch { }
+                }
+
+                var resultList = new List<(ObjectId EntityId, CheckIssueItem Snapshot)>(_records.Count);
+
+                using (process_pipeline.Utils.PaletteRefreshManager.SuppressEventsScope())
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    foreach (EraseTextRecord rec in _records)
+                    {
+                        if (rec.EntityId.IsNull || !rec.EntityId.IsValid)
+                            continue;
+
+                        if (!isUndo)
+                        {
+                            if (!rec.EntityId.IsErased &&
+                                tr.GetObject(rec.EntityId, OpenMode.ForWrite, false) is Entity ent &&
+                                !ent.IsErased &&
+                                (ent is DBText || ent is MText))
+                            {
+                                if (string.IsNullOrWhiteSpace(rec.Handle))
+                                    rec.Handle = ent.Handle.ToString();
+                                ent.Erase(true);
+                                rec.WasErasedByOp = true;
+                                LastAffectedCount++;
+                            }
+
+                            CheckIssueItem afterSnap = rec.BeforeSnapshot?.CloneSnapshot();
+                            if (afterSnap != null)
+                            {
+                                afterSnap.Status = IssueReviewStatus.Resolved;
+                                afterSnap.Description = $"已删除多余文字标注 [{rec.Handle}]";
+                                afterSnap.Remark = $"已删除多余文字标注 [{rec.Handle}]（已修复，可按 Ctrl+Z 撤销恢复）";
+                                afterSnap.PossibleMatches?.Clear();
+                            }
+                            resultList.Add((rec.EntityId, afterSnap));
+                        }
+                        else
+                        {
+                            if (rec.WasErasedByOp &&
+                                tr.GetObject(rec.EntityId, OpenMode.ForWrite, true) is Entity ent &&
+                                ent.IsErased)
+                            {
+                                ent.Erase(false);
+                                LastAffectedCount++;
+                            }
+
+                            resultList.Add((rec.EntityId, rec.BeforeSnapshot?.CloneSnapshot()));
+                        }
+                    }
+
+                    tr.Commit();
+                }
+
+                if (isActiveDoc && LastAffectedCount > 0)
+                {
+                    try
+                    {
+                        db.TransactionManager?.QueueForGraphicsFlush();
+                        activeDoc.TransactionManager?.FlushGraphics();
+                        activeDoc.Editor?.UpdateScreen();
+                    }
+                    catch { }
+                }
+
+                _onBatchStateRestoredOrChanged?.Invoke(resultList, isUndo);
+                DocumentSessionManager.RaiseSessionDataChanged(
+                    db,
+                    isUndo ? "CHKATTR:UndoEraseOrphanText" : "CHKATTR:EraseOrphanText");
+            }
+            finally
+            {
+                if (prevWorkingDb != null)
+                {
+                    try { HostApplicationServices.WorkingDatabase = prevWorkingDb; } catch { }
+                }
+                docLock?.Dispose();
+            }
+        }
+
+        private Database ResolveTargetDatabase()
+        {
+            if (_targetDatabase != null)
+                return _targetDatabase;
+            foreach (var rec in _records)
+            {
+                if (!rec.EntityId.IsNull && rec.EntityId.Database != null)
+                    return rec.EntityId.Database;
+            }
             try { return AcadApp.DocumentManager?.MdiActiveDocument?.Database; } catch { return null; }
         }
     }

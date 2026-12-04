@@ -911,6 +911,9 @@ namespace process_pipeline.Forms
         public ICommand LinkSingleDirectTextCommand { get; }
         public ICommand PickTextAnnotationToLinkCommand { get; }
         public ICommand EditTextAnnotationCommand { get; }
+        public ICommand LinkOrphanTextToNearestPipeCommand { get; }
+        public ICommand PickPipeForOrphanTextCommand { get; }
+        public ICommand EraseOrphanTextAnnotationsCommand { get; }
         public ICommand UnlinkTextAnnotationCommand { get; }
         public ICommand MoveToRecommendedPlanLayerCommand { get; }
         public ICommand EraseSelectedPlanEntitiesCommand { get; }
@@ -1129,6 +1132,9 @@ namespace process_pipeline.Forms
             LinkSingleDirectTextCommand = new RelayCommand(_ => ExecuteLinkSingleDirectText(), _ => GetSingleRowTextAnnotationCandidates().Count == 1);
             PickTextAnnotationToLinkCommand = new RelayCommand(_ => RunInCadCommandContext(() => ExecutePickTextAnnotationToLink()), _ => GetPickablePlanningTextPipeRows().Count > 0);
             EditTextAnnotationCommand = new RelayCommand(_ => ExecuteEditTextAnnotation(), _ => CanEditSelectedTextAnnotation());
+            LinkOrphanTextToNearestPipeCommand = new RelayCommand(_ => ExecuteLinkOrphanTextToNearestPipe(), _ => CanLinkOrphanTextToNearestPipe());
+            PickPipeForOrphanTextCommand = new RelayCommand(_ => RunInCadCommandContext(() => ExecutePickPipeForOrphanText()), _ => CanPickPipeForOrphanText());
+            EraseOrphanTextAnnotationsCommand = new RelayCommand(_ => EraseSelectedOrphanTextAnnotations(), _ => CanEraseOrphanTextAnnotations());
             UnlinkTextAnnotationCommand = new RelayCommand(_ => UnlinkSelectedPipesTextAnnotation(), _ => CanUnlinkSelectedTextAnnotation());
             MoveToRecommendedPlanLayerCommand = new RelayCommand(_ => ExecuteMoveToRecommendedPlanLayer(), _ => CanMoveToRecommendedPlanLayer());
             EraseSelectedPlanEntitiesCommand = new RelayCommand(_ => ExecuteEraseSelectedPlanEntities(), _ => CanEraseSelectedPlanEntities());
@@ -4203,9 +4209,164 @@ namespace process_pipeline.Forms
         public System.Windows.Visibility TextLinkSeparatorVisibility =>
             (GetPickablePlanningTextPipeRows().Count > 0 ||
              CanEditSelectedTextAnnotation() ||
-             CanUnlinkSelectedTextAnnotation())
+             CanUnlinkSelectedTextAnnotation() ||
+             CanEraseOrphanTextAnnotations() ||
+             CanLinkOrphanTextToNearestPipe() ||
+             CanPickPipeForOrphanText())
                 ? System.Windows.Visibility.Visible
                 : System.Windows.Visibility.Collapsed;
+
+        /// <summary>
+        /// 获取当前右键目标行中可删除或反绑的“孤立/超距/多余规划文字标注”行（CHKATTR 规划文字模式、未归档且实体为有效 DBText/MText，BUG-22）。
+        /// </summary>
+        public IReadOnlyList<PipeRowVm> GetFixableOrphanTextRows()
+        {
+            var result = new List<PipeRowVm>();
+            foreach (PipeRowVm row in GetActionTargetRows())
+            {
+                if (row?.SourceIssue == null ||
+                    row.SourceIssue.Status == IssueReviewStatus.Resolved ||
+                    !string.Equals(row.SourceIssue.RuleId, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) ||
+                    !IsPlanningTextIssueRow(row) ||
+                    !IsOrphanAttachmentRow(row))
+                {
+                    continue;
+                }
+
+                ObjectId id = row.TargetObjectId;
+                if (id.IsNull || !id.IsValid || id.IsErased)
+                    continue;
+
+                string dxfName;
+                try { dxfName = id.ObjectClass?.DxfName ?? string.Empty; }
+                catch { continue; }
+
+                if (string.Equals(dxfName, "TEXT", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(dxfName, "MTEXT", StringComparison.OrdinalIgnoreCase))
+                {
+                    result.Add(row);
+                }
+            }
+
+            return result;
+        }
+
+        public bool CanEraseOrphanTextAnnotations() => GetFixableOrphanTextRows().Count > 0;
+
+        public System.Windows.Visibility EraseOrphanTextAnnotationsVisibility =>
+            CanEraseOrphanTextAnnotations()
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        public string EraseOrphanTextAnnotationsHeader
+        {
+            get
+            {
+                int count = GetFixableOrphanTextRows().Count;
+                return count > 1
+                    ? $"批量删除选中多余标注 (共 {count} 项)"
+                    : "删除该多余标注";
+            }
+        }
+
+        /// <summary>
+        /// 当单选孤立/多余文字标注行时，解析其最近参考规划管线（用于“关联至最近管线 [句柄]”一键反绑，BUG-22）。
+        /// </summary>
+        public bool TryGetSingleOrphanTextNearestPipe(
+            out PipeRowVm orphanRow,
+            out ObjectId textId,
+            out ObjectId nearestPipeId,
+            out string nearestPipeHandle,
+            out double distToCurve)
+        {
+            orphanRow = null;
+            textId = ObjectId.Null;
+            nearestPipeId = ObjectId.Null;
+            nearestPipeHandle = string.Empty;
+            distToCurve = double.MaxValue;
+
+            var rows = GetFixableOrphanTextRows();
+            if (rows.Count != 1)
+                return false;
+
+            PipeRowVm row = rows[0];
+            ObjectId candPipeId = ObjectId.Null;
+            string candPipeHandle = string.Empty;
+            double candDist = double.MaxValue;
+
+            if (row.SourceIssue.RulePayload is PipeAttachmentMatchItem pm)
+            {
+                if (pm.Pipe != null && !pm.Pipe.PipeId.IsNull)
+                {
+                    candPipeId = pm.Pipe.PipeId;
+                    candPipeHandle = pm.Pipe.Handle ?? string.Empty;
+                }
+                candDist = pm.DistanceToCurve;
+            }
+
+            if (candPipeId.IsNull &&
+                row.SourceIssue.RelatedObjectIds != null &&
+                row.SourceIssue.RelatedObjectIds.Count > 0)
+            {
+                candPipeId = row.SourceIssue.RelatedObjectIds[0];
+            }
+
+            if (candPipeId.IsNull || !candPipeId.IsValid || candPipeId.IsErased || candPipeId == row.TargetObjectId)
+                return false;
+
+            string dxfName;
+            try { dxfName = candPipeId.ObjectClass?.DxfName ?? string.Empty; }
+            catch { return false; }
+
+            if (!string.Equals(dxfName, "LWPOLYLINE", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(dxfName, "POLYLINE", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(dxfName, "LINE", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(dxfName, "ARC", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(dxfName, "SPLINE", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            orphanRow = row;
+            textId = row.TargetObjectId;
+            nearestPipeId = candPipeId;
+            nearestPipeHandle = !string.IsNullOrWhiteSpace(candPipeHandle)
+                ? candPipeHandle
+                : candPipeId.Handle.ToString();
+            distToCurve = candDist;
+            return true;
+        }
+
+        public bool CanLinkOrphanTextToNearestPipe() =>
+            TryGetSingleOrphanTextNearestPipe(out _, out _, out _, out _, out _);
+
+        public System.Windows.Visibility LinkOrphanTextToNearestPipeVisibility =>
+            CanLinkOrphanTextToNearestPipe()
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        public string LinkOrphanTextToNearestPipeHeader
+        {
+            get
+            {
+                if (!TryGetSingleOrphanTextNearestPipe(out _, out _, out _, out string pipeHandle, out double dist))
+                    return "关联至最近管线";
+                string distPart = dist >= 0 && dist < 1e6 ? $" (距{dist:F1}m)" : string.Empty;
+                return $"关联至最近管线 [{pipeHandle}]{distPart}";
+            }
+        }
+
+        public bool CanPickPipeForOrphanText() => GetFixableOrphanTextRows().Count == 1;
+
+        public System.Windows.Visibility PickPipeForOrphanTextVisibility =>
+            CanPickPipeForOrphanText()
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        public string PickPipeForOrphanTextHeader =>
+            CanLinkOrphanTextToNearestPipe()
+                ? "图面拾取其他管线关联..."
+                : "图面拾取管线关联...";
 
         /// <summary>
         /// 判断当前单选右键目标行是否可唯一解析到一个规划文字标注实体（DBText / MText）用于就地修改文字内容：
@@ -4432,6 +4593,12 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(PickTextLinkMenuHeader));
             OnPropertyChanged(nameof(EditTextAnnotationMenuVisibility));
             OnPropertyChanged(nameof(EditTextAnnotationMenuHeader));
+            OnPropertyChanged(nameof(LinkOrphanTextToNearestPipeVisibility));
+            OnPropertyChanged(nameof(LinkOrphanTextToNearestPipeHeader));
+            OnPropertyChanged(nameof(PickPipeForOrphanTextVisibility));
+            OnPropertyChanged(nameof(PickPipeForOrphanTextHeader));
+            OnPropertyChanged(nameof(EraseOrphanTextAnnotationsVisibility));
+            OnPropertyChanged(nameof(EraseOrphanTextAnnotationsHeader));
             OnPropertyChanged(nameof(UnlinkTextAnnotationMenuVisibility));
             OnPropertyChanged(nameof(UnlinkTextAnnotationMenuHeader));
             OnPropertyChanged(nameof(TextLinkSeparatorVisibility));
@@ -4809,6 +4976,293 @@ namespace process_pipeline.Forms
                 StatusText = $"已将文字标注 [{op.TextHandle}] 修改为 '{op.NewText}' 并自动重新核查";
             });
             return op;
+        }
+
+        private void ExecuteLinkOrphanTextToNearestPipe()
+        {
+            if (!TryGetSingleOrphanTextNearestPipe(out PipeRowVm orphanRow, out ObjectId textId, out ObjectId nearestPipeId, out _, out _))
+                return;
+
+            LinkOrphanTextToPipe(textId, nearestPipeId, orphanRow);
+        }
+
+        private void ExecutePickPipeForOrphanText()
+        {
+            var rows = GetFixableOrphanTextRows();
+            if (rows.Count != 1 || ConfigManager.IsHeadlessOrSuppressedUi)
+                return;
+
+            var doc = AcadApp.DocumentManager?.MdiActiveDocument;
+            if (doc?.Editor == null)
+                return;
+
+            PipeRowVm orphanRow = rows[0];
+            ObjectId textId = orphanRow.TargetObjectId;
+            ClearCadSelection();
+
+            try
+            {
+                try { AcadApp.MainWindow?.Focus(); } catch { }
+                var peo = new Autodesk.AutoCAD.EditorInput.PromptEntityOptions(
+                    $"\n请选择要关联文字标注 [{orphanRow.Id}] 的目标管线: ");
+                peo.SetRejectMessage("\n请选择有效的管线图元（多段线或直线）。");
+                peo.AddAllowedClass(typeof(Curve), exactMatch: false);
+                peo.AllowNone = false;
+
+                var res = doc.Editor.GetEntity(peo);
+                if (res.Status != Autodesk.AutoCAD.EditorInput.PromptStatus.OK || res.ObjectId.IsNull)
+                {
+                    StatusText = "已取消图面拾取管线";
+                    return;
+                }
+
+                LinkOrphanTextToPipe(textId, res.ObjectId, orphanRow, doc.Database);
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"图面拾取管线失败：{ex.Message}";
+            }
+        }
+
+        /// <summary>
+        /// 将孤立/超距/多余规划文字标注反向关联至指定管线（在目标管线写入单向 PIPE_TEXT_LINK，
+        /// 同步归档该孤立标注行并联动更新目标管线的 CHKATTR / CHKRULE / PIPEATTR，支持原生 Ctrl+Z / Ctrl+Y，BUG-22）。
+        /// </summary>
+        public void LinkOrphanTextToPipe(
+            ObjectId textId,
+            ObjectId targetPipeId,
+            PipeRowVm explicitOrphanRow = null,
+            AcadDb.Database explicitDb = null)
+        {
+            if (textId.IsNull || !textId.IsValid || textId.IsErased)
+            {
+                StatusText = "目标文字标注已失效或被删除，无法关联";
+                return;
+            }
+            if (targetPipeId.IsNull || !targetPipeId.IsValid || targetPipeId.IsErased || targetPipeId == textId)
+            {
+                StatusText = "目标管线已失效，无法关联文字标注";
+                return;
+            }
+
+            PipeRowVm orphanRow = explicitOrphanRow;
+            if (orphanRow == null && _objectIdToRowsMap.TryGetValue(textId, out var textRows) && textRows != null)
+            {
+                orphanRow = textRows.FirstOrDefault(r =>
+                    r?.SourceIssue != null &&
+                    string.Equals(r.SourceIssue.RuleId, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                    IsOrphanAttachmentRow(r));
+            }
+            CheckIssueItem orphanBeforeSnapshot = orphanRow?.SourceIssue?.CloneSnapshot();
+
+            var pipeAttrRows = new List<(PipeRowVm Row, CheckIssueItem BeforeSnapshot)>();
+            if (_objectIdToRowsMap.TryGetValue(targetPipeId, out var siblingRows) && siblingRows != null)
+            {
+                foreach (PipeRowVm sib in siblingRows)
+                {
+                    if (sib?.SourceIssue != null &&
+                        string.Equals(sib.SourceIssue.RuleId, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                        !IsOrphanAttachmentRow(sib) &&
+                        !pipeAttrRows.Any(x => ReferenceEquals(x.Row, sib)))
+                    {
+                        pipeAttrRows.Add((sib, sib.SourceIssue.CloneSnapshot()));
+                    }
+                }
+            }
+
+            CheckIssueItem pipeBeforeSnapshot = pipeAttrRows.Count > 0
+                ? pipeAttrRows[0].BeforeSnapshot?.CloneSnapshot()
+                : null;
+
+            var batchItems = new List<(ObjectId PipeId, CheckIssueItem BeforeSnapshot)>
+            {
+                (targetPipeId, pipeBeforeSnapshot)
+            };
+
+            AcadDb.Database targetDb = explicitDb
+                ?? _activeDatabase
+                ?? targetPipeId.Database
+                ?? textId.Database
+                ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+
+            string textHandle = textId.Handle.ToString();
+            string pipeHandle = targetPipeId.Handle.ToString();
+
+            ClearCadSelection();
+
+            var op = new LinkPipeTextAnnotationOperation(
+                batchItems,
+                textId,
+                (restoredList, isUndo) =>
+                {
+                    var affectedIds = new List<ObjectId> { textId, targetPipeId };
+                    var session = targetDb != null
+                        ? DocumentSessionManager.GetOrCreateSession(targetDb)
+                        : DocumentSessionManager.GetActiveSession();
+
+                    if (orphanRow != null && orphanBeforeSnapshot != null)
+                    {
+                        CheckIssueItem orphanTargetSnap;
+                        if (isUndo)
+                        {
+                            orphanTargetSnap = orphanBeforeSnapshot.CloneSnapshot();
+                        }
+                        else
+                        {
+                            orphanTargetSnap = orphanBeforeSnapshot.CloneSnapshot();
+                            orphanTargetSnap.Status = IssueReviewStatus.Resolved;
+                            orphanTargetSnap.Description = $"已将文字标注 [{textHandle}] 关联至管线 [{pipeHandle}]";
+                            orphanTargetSnap.Remark = $"已关联至管线 [{pipeHandle}]（已修复，可右键对管线解除或按 Ctrl+Z 撤销）";
+                            orphanTargetSnap.RelatedObjectIds = new List<ObjectId> { targetPipeId };
+                            orphanTargetSnap.PossibleMatches = new List<MatchItem>();
+                        }
+
+                        ApplyIssueSnapshotToRow(orphanRow, orphanTargetSnap, refreshTreeAndFilter: false);
+                        if (session != null && !string.IsNullOrWhiteSpace(orphanTargetSnap.IssueId))
+                        {
+                            session.IssuesById[orphanTargetSnap.IssueId] = orphanTargetSnap;
+                        }
+                    }
+
+                    if (restoredList != null && pipeAttrRows.Count > 0)
+                    {
+                        var pipeItem = restoredList.FirstOrDefault(x => x.PipeId == targetPipeId);
+                        foreach (var pair in pipeAttrRows)
+                        {
+                            CheckIssueItem targetSnap = isUndo
+                                ? pair.BeforeSnapshot?.CloneSnapshot()
+                                : pipeItem.Snapshot?.CloneSnapshot();
+                            if (targetSnap != null)
+                            {
+                                ApplyIssueSnapshotToRow(pair.Row, targetSnap, refreshTreeAndFilter: false);
+                                if (session != null && !string.IsNullOrWhiteSpace(targetSnap.IssueId))
+                                {
+                                    session.IssuesById[targetSnap.IssueId] = targetSnap;
+                                }
+                            }
+                        }
+                    }
+
+                    PaletteRefreshManager.SuppressIds(affectedIds);
+                    SyncRelatedMaintenanceRowsAfterPlanEdit(targetDb, affectedIds);
+                    GraphicManager.ClearAuxiliaryGraphics();
+                    UpdateTreeCounts();
+                    RefreshFilter();
+                },
+                targetDatabase: targetDb);
+
+            DispatchUndoableOperation(targetDb, op, () =>
+            {
+                string textDesc = string.IsNullOrWhiteSpace(op.LinkedTextDisplay)
+                    ? $"[{op.LinkedTextHandle}]"
+                    : $"[{op.LinkedTextHandle}] '{op.LinkedTextDisplay}'";
+                StatusText = $"已将文字标注 {textDesc} 关联至管线 [{pipeHandle}]，并归档至【已修复】";
+            });
+        }
+
+        /// <summary>
+        /// 一键删除选中的孤立/超距/多余规划文字标注（支持单条与批量及 AutoCAD 原生 Ctrl+Z / Ctrl+Y 完整恢复，BUG-22）。
+        /// </summary>
+        public void EraseSelectedOrphanTextAnnotations(AcadDb.Database explicitDb = null)
+        {
+            var targetRows = GetFixableOrphanTextRows();
+            if (targetRows.Count == 0)
+                return;
+
+            var rowsByEntityId = new Dictionary<ObjectId, List<(PipeRowVm Row, CheckIssueItem BeforeSnapshot)>>(targetRows.Count);
+            var batchItems = new List<(ObjectId EntityId, CheckIssueItem BeforeSnapshot)>(targetRows.Count);
+            var seenIds = new HashSet<ObjectId>();
+
+            foreach (PipeRowVm row in targetRows)
+            {
+                ObjectId id = row.TargetObjectId;
+                if (id.IsNull || !id.IsValid || id.IsErased)
+                    continue;
+
+                CheckIssueItem snapshot = row.SourceIssue.CloneSnapshot();
+                if (!rowsByEntityId.TryGetValue(id, out var rowList))
+                {
+                    rowList = new List<(PipeRowVm, CheckIssueItem)>();
+                    rowsByEntityId[id] = rowList;
+                }
+                rowList.Add((row, snapshot));
+
+                if (seenIds.Add(id))
+                {
+                    batchItems.Add((id, snapshot));
+                }
+            }
+
+            if (batchItems.Count == 0)
+                return;
+
+            if (batchItems.Count >= 2 && !ConfigManager.IsHeadlessOrSuppressedUi)
+            {
+                bool confirmed = CadDialogService.ShowConfirmation(
+                    $"即将从当前图纸删除选中的 {batchItems.Count} 个多余文字标注。\n删除后可随时按 Ctrl+Z 撤销恢复，是否继续？",
+                    "批量删除多余标注确认",
+                    MessageBoxType.Warning);
+                if (!confirmed)
+                {
+                    StatusText = "已取消批量删除多余标注操作";
+                    return;
+                }
+            }
+
+            AcadDb.Database targetDb = explicitDb
+                ?? _activeDatabase
+                ?? batchItems[0].EntityId.Database
+                ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+
+            ClearCadSelection();
+
+            var op = new EraseOrphanTextAnnotationsOperation(
+                batchItems,
+                (restoredList, isUndo) =>
+                {
+                    if (restoredList != null && restoredList.Count > 0)
+                    {
+                        var affectedIds = new List<ObjectId>(restoredList.Count);
+                        var session = targetDb != null
+                            ? DocumentSessionManager.GetOrCreateSession(targetDb)
+                            : DocumentSessionManager.GetActiveSession();
+
+                        foreach (var item in restoredList)
+                        {
+                            affectedIds.Add(item.EntityId);
+                            if (rowsByEntityId.TryGetValue(item.EntityId, out var matchedRows))
+                            {
+                                foreach (var pair in matchedRows)
+                                {
+                                    CheckIssueItem targetSnap = isUndo
+                                        ? pair.BeforeSnapshot?.CloneSnapshot()
+                                        : item.Snapshot?.CloneSnapshot();
+                                    if (targetSnap != null)
+                                    {
+                                        ApplyIssueSnapshotToRow(pair.Row, targetSnap, refreshTreeAndFilter: false);
+                                        if (session != null && !string.IsNullOrWhiteSpace(targetSnap.IssueId))
+                                        {
+                                            session.IssuesById[targetSnap.IssueId] = targetSnap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        PaletteRefreshManager.SuppressIds(affectedIds);
+                        GraphicManager.ClearAuxiliaryGraphics();
+                        UpdateTreeCounts();
+                        RefreshFilter();
+                    }
+                },
+                targetDatabase: targetDb);
+
+            DispatchUndoableOperation(targetDb, op, () =>
+            {
+                StatusText = batchItems.Count == 1
+                    ? $"已删除多余文字标注 [{targetRows[0].Id}] 并归档至【已修复】（可按 Ctrl+Z 撤销恢复）"
+                    : $"已批量删除 {batchItems.Count} 个多余文字标注并归档至【已修复】（可按 Ctrl+Z 撤销恢复）";
+            });
         }
 
         /// <summary>
@@ -6188,6 +6642,9 @@ namespace process_pipeline.Forms
             (LinkSingleDirectTextCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (PickTextAnnotationToLinkCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (EditTextAnnotationCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (LinkOrphanTextToNearestPipeCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (PickPipeForOrphanTextCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (EraseOrphanTextAnnotationsCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (UnlinkTextAnnotationCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (MoveToRecommendedPlanLayerCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (EraseSelectedPlanEntitiesCommand as RelayCommand)?.RaiseCanExecuteChanged();

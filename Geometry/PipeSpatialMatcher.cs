@@ -1091,6 +1091,25 @@ namespace process_pipeline.Geometry
                     var catSummary = MatchDatabaseTextLabels(db, cat.PipeLayers, cat.TextLayers, options, progress);
                     MergeMatchSummaries(summary, catSummary);
                 }
+
+                // 跨分类兜底：若某孤立文字标注已被其他规划分类的管线通过 XData(PIPE_TEXT_LINK) 显式关联，则从全图孤立列表中移除（BUG-22）
+                if (summary.OrphanAttachments.Count > 0 && summary.UniqueMatches.Count > 0)
+                {
+                    var crossCategoryXDataAttIds = new HashSet<ObjectId>(
+                        summary.UniqueMatches
+                            .Where(u => u != null &&
+                                        u.Channel == SpatialMatchChannel.XDataLink &&
+                                        u.MatchedAttachment != null &&
+                                        !u.MatchedAttachment.AttachmentId.IsNull)
+                            .Select(u => u.MatchedAttachment.AttachmentId));
+
+                    if (crossCategoryXDataAttIds.Count > 0)
+                    {
+                        summary.OrphanAttachments.RemoveAll(o =>
+                            o?.MatchedAttachment != null &&
+                            crossCategoryXDataAttIds.Contains(o.MatchedAttachment.AttachmentId));
+                    }
+                }
             }
             else
             {

@@ -94,6 +94,7 @@ namespace Cad.Plugin
             RunCase("BUG-19 CHKATTR 不规范标注(120)与多标冲突(259)在 PIPEATTR 严禁自动识别 WIDTH 必须归入待核查校验", TestBug19PipeAttrBlocksIrregularAndConflictWidthUntilResolved);
             RunCase("BUG-20 原生 Undo 序号树分支回放、增量缓存零重读与 PIPEATTR 原地热刷新等价性校验", TestBug20UnifiedUndoJournalAndFastIncrementalRefresh);
             RunCase("BUG-21 CHKFLOW 已修复行与 CHKQUAL 行严格禁止误露翻转管线流向菜单校验", TestBug21ReverseFlowMenuPositiveWhitelist);
+            RunCase("BUG-22 孤立/超距文字标注(13E/AD)一键删除、关联最近管线与完整 Undo/Redo 校验", TestBug22OrphanTextDeleteAndLinkWithUndoRedo);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -4678,6 +4679,111 @@ namespace Cad.Plugin
                 mainVm.SetSelectedRows(new[] { rowQualAttr }, syncCadSelection: false);
                 AssertTrue(mainVm.ReversePipeMenuVisibility == System.Windows.Visibility.Collapsed && mainVm.GetReversibleTargetRows().Count == 0,
                     "BUG-21: CHKQUAL 5.5 属性不合规行严禁误露翻转管线流向菜单");
+
+                DocumentSessionManager.RemoveSession(workDb);
+            }
+        }
+
+        private static void TestBug22OrphanTextDeleteAndLinkWithUndoRedo()
+        {
+            string newDwgPath = ResolveDataFilePath("新版数据.dwg");
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(newDwgPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                workDb.CloseInput(true);
+
+                var session = DocumentSessionManager.GetOrCreateSession(workDb);
+                session.ClearAll();
+
+                var mainVm = new MainCheckWindowViewModel();
+                var attrRuleOpt = mainVm.AvailableSingleRules.First(r => r.RuleId == process_pipeline.Commands.MatchGroupService.DefaultRuleId);
+                mainVm.SelectedSingleRule = attrRuleOpt;
+                var issuesList = mainVm.ExecuteRunSingleCheck(workDb, null, showPalette: false);
+                AssertTrue(issuesList != null && issuesList.Count > 0, "新版数据.dwg CHKATTR 应检出问题");
+
+                var issue13E = issuesList.FirstOrDefault(i =>
+                    string.Equals(i.TargetHandle, "13E", StringComparison.OrdinalIgnoreCase));
+                var issueAD = issuesList.FirstOrDefault(i =>
+                    string.Equals(i.TargetHandle, "AD", StringComparison.OrdinalIgnoreCase));
+                AssertTrue(issue13E != null && issueAD != null, "新版数据.dwg 应检出孤立文字标注 13E 与 AD");
+
+                string sol13E = issue13E.GetEffectiveSolution();
+                AssertTrue(sol13E.Contains("删除该多余标注") && sol13E.Contains("关联至最近管线"),
+                    $"孤立标注悬停解决方案应包含新增修复菜单引导，实际='{sol13E}'");
+
+                var row13E = mainVm.Rows.First(r => r.TargetObjectId == issue13E.TargetObjectId);
+                var rowAD = mainVm.Rows.First(r => r.TargetObjectId == issueAD.TargetObjectId);
+
+                // 1. 单选孤立文字 13E：验证删除 + 关联至最近管线 + 图面拾取管线 + 修改文字 菜单全可见
+                mainVm.SetSelectedRows(new[] { row13E }, syncCadSelection: false);
+                AssertTrue(mainVm.EraseOrphanTextAnnotationsVisibility == System.Windows.Visibility.Visible &&
+                           mainVm.EraseOrphanTextAnnotationsHeader == "删除该多余标注",
+                    $"单选 13E 应显示删除菜单，实际={mainVm.EraseOrphanTextAnnotationsVisibility}/'{mainVm.EraseOrphanTextAnnotationsHeader}'");
+                AssertTrue(mainVm.LinkOrphanTextToNearestPipeVisibility == System.Windows.Visibility.Visible &&
+                           mainVm.LinkOrphanTextToNearestPipeHeader.Contains("关联至最近管线 ["),
+                    $"单选 13E 应显示关联至最近管线菜单，实际={mainVm.LinkOrphanTextToNearestPipeVisibility}/'{mainVm.LinkOrphanTextToNearestPipeHeader}'");
+                AssertTrue(mainVm.PickPipeForOrphanTextVisibility == System.Windows.Visibility.Visible &&
+                           mainVm.TextLinkSeparatorVisibility == System.Windows.Visibility.Visible,
+                    "单选 13E 应显示图面拾取管线关联菜单及分隔线");
+
+                AssertTrue(mainVm.TryGetSingleOrphanTextNearestPipe(out _, out ObjectId id13E, out ObjectId nearestPipeId, out string nearestPipeH, out _),
+                    "应解析到 13E 的最近参考管线");
+
+                // 2. 多选孤立文字 13E + AD：验证批量删除文案与单选反绑菜单自动隐藏
+                mainVm.SetSelectedRows(new[] { row13E, rowAD }, syncCadSelection: false);
+                AssertTrue(mainVm.EraseOrphanTextAnnotationsVisibility == System.Windows.Visibility.Visible &&
+                           mainVm.EraseOrphanTextAnnotationsHeader == "批量删除选中多余标注 (共 2 项)",
+                    $"多选 13E+AD 应显示批量删除文案，实际='{mainVm.EraseOrphanTextAnnotationsHeader}'");
+                AssertTrue(mainVm.LinkOrphanTextToNearestPipeVisibility == System.Windows.Visibility.Collapsed &&
+                           mainVm.PickPipeForOrphanTextVisibility == System.Windows.Visibility.Collapsed,
+                    "多选孤立文字时单选反绑管线菜单应自动隐藏");
+
+                // 3. 测试删除 13E -> CAD 实体被擦除 + 行转 Resolved -> Undo 恢复实体与 Pending
+                mainVm.SetSelectedRows(new[] { row13E }, syncCadSelection: false);
+                mainVm.EraseSelectedOrphanTextAnnotations(workDb);
+
+                AssertTrue(id13E.IsErased, "删除 13E 后 CAD 实体应处于 IsErased 状态");
+                AssertTrue(row13E.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Resolved,
+                    $"删除 13E 后核查行应归档至 Resolved，实际={row13E.SourceIssue.Status}");
+
+                mainVm.ExecuteUndo();
+                AssertTrue(!id13E.IsErased, "Undo 删除 13E 后 CAD 实体应完整恢复");
+                AssertTrue(row13E.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Pending,
+                    $"Undo 删除 13E 后核查行应恢复 Pending，实际={row13E.SourceIssue.Status}");
+
+                // 4. 测试将 13E 反向关联至最近管线 -> 目标管线写 PIPE_TEXT_LINK + 13E 脱离孤立列表 -> Undo 完整回滚
+                mainVm.LinkOrphanTextToPipe(id13E, nearestPipeId, row13E, workDb);
+                AssertTrue(row13E.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Resolved,
+                    $"13E 关联至最近管线 [{nearestPipeH}] 后应归档至 Resolved，实际={row13E.SourceIssue.Status}");
+
+                using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                {
+                    var pipeEnt = (Entity)tr.GetObject(nearestPipeId, OpenMode.ForRead);
+                    string linkedH = process_pipeline.Geometry.PipeSpatialMatcher.ReadTextLinkedHandleFromXData(pipeEnt);
+                    AssertTrue(string.Equals(linkedH, "13E", StringComparison.OrdinalIgnoreCase),
+                        $"最近管线 [{nearestPipeH}] 应写入 PIPE_TEXT_LINK=13E，实际='{linkedH}'");
+                    tr.Commit();
+                }
+
+                // 重跑空间匹配验证 13E 已从全图孤立标注列表中消除
+                var matcher = new process_pipeline.Geometry.PipeSpatialMatcher();
+                var reSummary = matcher.MatchAndEnrichPlanTextLabels(workDb, session.DatasetContext, CadConfig.PlanningData);
+                AssertTrue(!reSummary.OrphanAttachments.Any(o =>
+                    o?.MatchedAttachment != null &&
+                    string.Equals(o.MatchedAttachment.Handle, "13E", StringComparison.OrdinalIgnoreCase)),
+                    "关联至最近管线后，重跑 MatchAndEnrichPlanTextLabels 时 13E 不得再出现在 OrphanAttachments 中");
+
+                mainVm.ExecuteUndo();
+                AssertTrue(row13E.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Pending,
+                    $"Undo 反向关联后 13E 应恢复 Pending，实际={row13E.SourceIssue.Status}");
+                using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                {
+                    var pipeEnt = (Entity)tr.GetObject(nearestPipeId, OpenMode.ForRead);
+                    string linkedH = process_pipeline.Geometry.PipeSpatialMatcher.ReadTextLinkedHandleFromXData(pipeEnt);
+                    AssertTrue(string.IsNullOrEmpty(linkedH),
+                        $"Undo 反向关联后管线 [{nearestPipeH}] 的 PIPE_TEXT_LINK 应清除，实际='{linkedH}'");
+                    tr.Commit();
+                }
 
                 DocumentSessionManager.RemoveSession(workDb);
             }

@@ -1338,6 +1338,15 @@
                 <MenuItem Header="{Binding EditTextAnnotationMenuHeader}"
                           Command="{Binding EditTextAnnotationCommand}"
                           Visibility="{Binding EditTextAnnotationMenuVisibility}"/>
+                <MenuItem Header="{Binding LinkOrphanTextToNearestPipeHeader}"
+                          Command="{Binding LinkOrphanTextToNearestPipeCommand}"
+                          Visibility="{Binding LinkOrphanTextToNearestPipeVisibility}"/>
+                <MenuItem Header="{Binding PickPipeForOrphanTextHeader}"
+                          Command="{Binding PickPipeForOrphanTextCommand}"
+                          Visibility="{Binding PickPipeForOrphanTextVisibility}"/>
+                <MenuItem Header="{Binding EraseOrphanTextAnnotationsHeader}"
+                          Command="{Binding EraseOrphanTextAnnotationsCommand}"
+                          Visibility="{Binding EraseOrphanTextAnnotationsVisibility}"/>
                 <MenuItem Header="{Binding UnlinkTextAnnotationMenuHeader}"
                           Command="{Binding UnlinkTextAnnotationCommand}"
                           Visibility="{Binding UnlinkTextAnnotationMenuVisibility}"/>
