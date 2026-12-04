@@ -91,6 +91,7 @@ namespace Cad.Plugin
             RunCase("BUG-17 跨核查规则节点（CHKFLOW与CHKATTR同管120）选中状态与瞬态高亮严格隔离校验", TestBug17CrossRuleNodeSelectionAndHighlightIsolation);
             RunCase("BUG-18 CAD 原生编辑标注后增量核查归档、缓存更新与监听状态校验", TestBug18NativeEditIncrementalRecheckAndListenerState);
             RunCase("2.4 不规范标注标准写法悬停提示、右键修改标注文字与弹窗 WPF STA 冒烟校验", TestIrregularTextTooltipAndRightClickEditAnnotationWithUndoRedo);
+            RunCase("BUG-19 CHKATTR 不规范标注(120)与多标冲突(259)在 PIPEATTR 严禁自动识别 WIDTH 必须归入待核查校验", TestBug19PipeAttrBlocksIrregularAndConflictWidthUntilResolved);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -4369,6 +4370,69 @@ namespace Cad.Plugin
             staThread.Start();
             staThread.Join();
             if (wpfEx != null) throw wpfEx;
+        }
+
+        private static void TestBug19PipeAttrBlocksIrregularAndConflictWidthUntilResolved()
+        {
+            string planDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                workDb.CloseInput(true);
+
+                var session = process_pipeline.Core.DocumentSessionManager.GetOrCreateSession(workDb);
+                session.ClearAll();
+
+                var attrEditorVm = new PipeAttributeWindowViewModel();
+                attrEditorVm.LoadFromDatabase(workDb, null, prevDwgPath);
+
+                // 1. 2.4 不规范标注（120 -> EB 'DN400-530'）：必须归入【待核查】、WIDTH 红色冲突且值为空、摘要为“标注不规范”
+                AssertTrue(attrEditorVm.SelectPipeByHandle("120", fromCadSelection: true), "属性面板应找到 120");
+                var rec120 = attrEditorVm.SelectedTreeNode.Record;
+                var width120 = rec120.GetField("WIDTH");
+                AssertTrue(rec120.GroupState == PipeAttributeGroupState.PendingCheck,
+                    $"不规范标注管线 120 在修复前必须归入待核查（PendingCheck），实际={rec120.GroupState}");
+                AssertTrue(width120.State == PipeAttributeFieldState.MissingOrConflict && string.IsNullOrEmpty(width120.Value),
+                    $"不规范标注管线 120 的 WIDTH 应被拦截为空且标红，实际 State={width120.State}, Value='{width120.Value}'");
+                AssertTrue(rec120.SummarySuffix == "标注不规范",
+                    $"120 左侧树摘要应为 '标注不规范'，实际='{rec120.SummarySuffix}'");
+                AssertTrue(!string.IsNullOrWhiteSpace(width120.SourceSummary) && width120.SourceSummary.Contains("前置核查冲突"),
+                    $"120 WIDTH 来源说明应明确提示前置核查冲突，实际='{width120.SourceSummary}'");
+
+                // 2. 2.3 一管多标管径冲突（259）：同样必须归入【待核查】、WIDTH 红色冲突且值为空、摘要为“标注重叠待决”
+                AssertTrue(attrEditorVm.SelectPipeByHandle("259", fromCadSelection: true), "属性面板应找到 259");
+                var rec259 = attrEditorVm.SelectedTreeNode.Record;
+                var width259 = rec259.GetField("WIDTH");
+                AssertTrue(rec259.GroupState == PipeAttributeGroupState.PendingCheck,
+                    $"一管多标管径冲突管线 259 在解决前必须归入待核查（PendingCheck），实际={rec259.GroupState}");
+                AssertTrue(width259.State == PipeAttributeFieldState.MissingOrConflict && string.IsNullOrEmpty(width259.Value),
+                    $"一管多标管径冲突管线 259 的 WIDTH 应被拦截为空且标红，实际 State={width259.State}, Value='{width259.Value}'");
+                AssertTrue(rec259.SummarySuffix == "标注重叠待决",
+                    $"259 左侧树摘要应为 '标注重叠待决'，实际='{rec259.SummarySuffix}'");
+
+                // 3. 将 120 的不规范标注 EB 修改为标准写法 'DN400' 后重新加载，120 应解除拦截、自动识别 WIDTH=400 并流转至【待更新】
+                ObjectId ebId = ObjectId.Null;
+                AssertTrue(workDb.TryGetObjectId(new Handle(Convert.ToInt64("EB", 16)), out ebId) && !ebId.IsNull,
+                    "应能定位文字标注 EB");
+                var mainVm = new MainCheckWindowViewModel();
+                mainVm.SwitchActiveDatabase(workDb);
+                var op = mainVm.EditTextAnnotationValue(ebId, "DN400", new[] { rec120.PipeId }, workDb);
+                AssertTrue(op != null && op.LastApplied, "修改 EB 为 DN400 应成功");
+
+                attrEditorVm.LoadFromDatabase(workDb, null, prevDwgPath);
+                AssertTrue(attrEditorVm.SelectPipeByHandle("120", fromCadSelection: true), "修改后应再次定位到 120");
+                var rec120Fixed = attrEditorVm.SelectedTreeNode.Record;
+                var width120Fixed = rec120Fixed.GetField("WIDTH");
+                AssertTrue(rec120Fixed.GroupState == PipeAttributeGroupState.PendingUpdate,
+                    $"修改 EB 为规范写法 'DN400' 后，120 应自动流转至待更新（PendingUpdate），实际={rec120Fixed.GroupState} ({rec120Fixed.SummarySuffix})");
+                AssertTrue(width120Fixed.Value == "400" &&
+                           (width120Fixed.State == PipeAttributeFieldState.AutoMatched || width120Fixed.State == PipeAttributeFieldState.Inherited),
+                    $"规范化后 120 的 WIDTH 应自动识别为 400，实际 Value='{width120Fixed.Value}', State={width120Fixed.State}");
+
+                process_pipeline.Core.DocumentSessionManager.RemoveSession(workDb);
+            }
         }
 
         private static string ResolveDataFilePath(string fileName)

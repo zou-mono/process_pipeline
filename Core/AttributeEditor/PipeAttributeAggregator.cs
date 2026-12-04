@@ -195,6 +195,8 @@ namespace process_pipeline.Core.AttributeEditor
             int diffFromBlockCount = 0;
             int manualCount = 0;
 
+            bool hasUpstreamTextConflict = !string.IsNullOrWhiteSpace(upstreamConflict);
+
             foreach (var field in rec.Fields)
             {
                 string tag = field.Tag;
@@ -215,6 +217,7 @@ namespace process_pipeline.Core.AttributeEditor
                     ruleUpdates,
                     inheritedVal,
                     maintSettings,
+                    hasUpstreamTextConflict,
                     out string newAutoVal,
                     out string newSourceHandle,
                     out string newSourceDesc);
@@ -229,10 +232,11 @@ namespace process_pipeline.Core.AttributeEditor
                 string autoSourceHandle = string.Empty;
                 string previousValueForDiff = inheritedVal ?? string.Empty;
 
+                // BUG-19：只要 CHKATTR 存在未解决的文字标注冲突（2.3 一管多标管径冲突 / 2.4 不规范标注），
+                // 严禁采纳暂取/不规范的 TextDiameter 绕过拦截，必须将 WIDTH 标红并归入【待核查】
                 bool isWidthBlockedByConflict =
                     string.Equals(tag, "WIDTH", StringComparison.OrdinalIgnoreCase) &&
-                    !string.IsNullOrWhiteSpace(upstreamConflict) &&
-                    !hasNewAuto &&
+                    hasUpstreamTextConflict &&
                     !(planInfo != null && planInfo.CanExemptMissingPlanAnnotation && planInfo.InheritedDiameter.HasValue);
 
                 bool isLxBlockedByConflict =
@@ -389,9 +393,11 @@ namespace process_pipeline.Core.AttributeEditor
             if (missingRequiredTags.Count > 0)
             {
                 rec.GroupState = PipeAttributeGroupState.PendingCheck;
-                if (!string.IsNullOrWhiteSpace(upstreamConflict) && missingRequiredTags.Contains("WIDTH", StringComparer.OrdinalIgnoreCase))
+                if (hasUpstreamTextConflict && missingRequiredTags.Contains("WIDTH", StringComparer.OrdinalIgnoreCase))
                 {
-                    rec.SummarySuffix = "标注重叠待决";
+                    rec.SummarySuffix = upstreamConflict.Contains("不规范")
+                        ? "标注不规范"
+                        : "标注重叠待决";
                 }
                 else if (planInfo != null && planInfo.HasFlowArrowConflict && missingRequiredTags.Contains("LX", StringComparer.OrdinalIgnoreCase))
                 {
@@ -433,6 +439,7 @@ namespace process_pipeline.Core.AttributeEditor
             Dictionary<string, string> ruleUpdates,
             string inheritedVal,
             MaintenanceRuleSettings maintSettings,
+            bool hasUpstreamTextConflict,
             out string value,
             out string sourceHandle,
             out string sourceDesc)
@@ -480,7 +487,9 @@ namespace process_pipeline.Core.AttributeEditor
             switch (upper)
             {
                 case "WIDTH":
-                    if (planInfo?.TextDiameter.HasValue == true && planInfo.TextDiameter.Value > 0)
+                    if (!hasUpstreamTextConflict &&
+                        planInfo?.TextDiameter.HasValue == true &&
+                        planInfo.TextDiameter.Value > 0)
                     {
                         value = planInfo.TextDiameter.Value.ToString("0", CultureInfo.InvariantCulture);
                         sourceHandle = planInfo.MatchedTextHandle ?? string.Empty;
@@ -489,7 +498,11 @@ namespace process_pipeline.Core.AttributeEditor
                             : $"来源：新版文字标注 [{planInfo.MatchedTextHandle}] \"{planInfo.RawLabelText}\"";
                         return true;
                     }
-                    if (planInfo != null && planInfo.CanExemptMissingPlanAnnotation && planInfo.InheritedDiameter.HasValue && planInfo.InheritedDiameter.Value > 0)
+                    if (!hasUpstreamTextConflict &&
+                        planInfo != null &&
+                        planInfo.CanExemptMissingPlanAnnotation &&
+                        planInfo.InheritedDiameter.HasValue &&
+                        planInfo.InheritedDiameter.Value > 0)
                     {
                         value = planInfo.InheritedDiameter.Value.ToString("0", CultureInfo.InvariantCulture);
                         sourceHandle = planInfo.HomologousPreviousBlockHandle ?? string.Empty;
@@ -499,7 +512,7 @@ namespace process_pipeline.Core.AttributeEditor
                     return false;
 
                 case "PD":
-                    if (planInfo?.TextSlope.HasValue == true)
+                    if (!hasUpstreamTextConflict && planInfo?.TextSlope.HasValue == true)
                     {
                         value = planInfo.TextSlope.Value.ToString("0.##", CultureInfo.InvariantCulture);
                         sourceHandle = planInfo.MatchedTextHandle ?? string.Empty;
@@ -509,7 +522,9 @@ namespace process_pipeline.Core.AttributeEditor
                     return false;
 
                 case "LEN":
-                    if (planInfo?.TextLength.HasValue == true && planInfo.TextLength.Value > 0)
+                    if (!hasUpstreamTextConflict &&
+                        planInfo?.TextLength.HasValue == true &&
+                        planInfo.TextLength.Value > 0)
                     {
                         value = planInfo.TextLength.Value.ToString("0.##", CultureInfo.InvariantCulture);
                         sourceHandle = planInfo.MatchedTextHandle ?? string.Empty;
@@ -559,7 +574,8 @@ namespace process_pipeline.Core.AttributeEditor
                     var sjly = maintSettings?.SjlyCodes ?? new SjlyCodeMapping();
                     if (planInfo != null && planInfo.HasHomologousPreviousMatch)
                     {
-                        bool widthChanged = planInfo.TextDiameter.HasValue &&
+                        bool widthChanged = !hasUpstreamTextConflict &&
+                                            planInfo.TextDiameter.HasValue &&
                                             planInfo.InheritedDiameter.HasValue &&
                                             Math.Abs(planInfo.TextDiameter.Value - planInfo.InheritedDiameter.Value) > 1.0;
                         value = widthChanged ? sjly.Adjusted : sjly.NoChange;
