@@ -92,6 +92,7 @@ namespace Cad.Plugin
             RunCase("BUG-18 CAD 原生编辑标注后增量核查归档、缓存更新与监听状态校验", TestBug18NativeEditIncrementalRecheckAndListenerState);
             RunCase("2.4 不规范标注标准写法悬停提示、右键修改标注文字与弹窗 WPF STA 冒烟校验", TestIrregularTextTooltipAndRightClickEditAnnotationWithUndoRedo);
             RunCase("BUG-19 CHKATTR 不规范标注(120)与多标冲突(259)在 PIPEATTR 严禁自动识别 WIDTH 必须归入待核查校验", TestBug19PipeAttrBlocksIrregularAndConflictWidthUntilResolved);
+            RunCase("BUG-20 原生 Undo 序号树分支回放、增量缓存零重读与 PIPEATTR 原地热刷新等价性校验", TestBug20UnifiedUndoJournalAndFastIncrementalRefresh);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -4430,6 +4431,151 @@ namespace Cad.Plugin
                 AssertTrue(width120Fixed.Value == "400" &&
                            (width120Fixed.State == PipeAttributeFieldState.AutoMatched || width120Fixed.State == PipeAttributeFieldState.Inherited),
                     $"规范化后 120 的 WIDTH 应自动识别为 400，实际 Value='{width120Fixed.Value}', State={width120Fixed.State}");
+
+                process_pipeline.Core.DocumentSessionManager.RemoveSession(workDb);
+            }
+        }
+
+        private sealed class FakeJournalSideEffectOp : process_pipeline.Core.INativeUndoSideEffectOperation
+        {
+            private readonly List<string> _log;
+            private readonly string _tag;
+            public FakeJournalSideEffectOp(List<string> log, string tag) { _log = log; _tag = tag; }
+            public string Description => _tag;
+            public bool TouchesCadDatabase => false;
+            public ObjectId TargetObjectId => ObjectId.Null;
+            public void Execute() => _log.Add($"+{_tag}");
+            public void Undo() => _log.Add($"-{_tag}");
+            public void ReplaySideEffectUndo() => _log.Add($"U:{_tag}");
+            public void ReplaySideEffectRedo() => _log.Add($"R:{_tag}");
+        }
+
+        private static void TestBug20UnifiedUndoJournalAndFastIncrementalRefresh()
+        {
+            // 1. 校验 NativeUndoTimelineState 树状 LCA 路径在单步、多步（UNDO N / MREDO N）与分支撤回重做下的精确回放
+            var replayLog = new List<string>();
+            var timeline = new process_pipeline.Core.NativeUndoTimelineState();
+            int s1 = timeline.RecordPureMemoryJournalStepForTest(new FakeJournalSideEffectOp(replayLog, "A"));
+            int s2 = timeline.RecordPureMemoryJournalStepForTest(new FakeJournalSideEffectOp(replayLog, "B"));
+            AssertTrue(s1 == 1 && s2 == 2 && timeline.CurrentJournalSeq == 2, "序号应单调递增至 2");
+
+            // 单步撤销 2 -> 1（应仅回放 U:B）
+            AssertTrue(timeline.ReconcileToSeq(1) && timeline.CurrentJournalSeq == 1, "2->1 回放应成功");
+            AssertTrue(string.Join(",", replayLog) == "U:B", $"2->1 预期 U:B，实际 {string.Join(",", replayLog)}");
+
+            // 分支新建步骤 1 -> 3（Op C）
+            replayLog.Clear();
+            int s3 = timeline.RecordPureMemoryJournalStepForTest(new FakeJournalSideEffectOp(replayLog, "C"));
+            AssertTrue(s3 == 3 && timeline.CurrentJournalSeq == 3, "分支序号应为 3");
+
+            // 多步撤销 3 -> 0（应逆序回放 U:C, U:A）
+            AssertTrue(timeline.ReconcileToSeq(0) && timeline.CurrentJournalSeq == 0, "3->0 多步回放应成功");
+            AssertTrue(string.Join(",", replayLog) == "U:C,U:A", $"3->0 预期 U:C,U:A，实际 {string.Join(",", replayLog)}");
+
+            // 多步重做 0 -> 3（应正序回放 R:A, R:C）
+            replayLog.Clear();
+            AssertTrue(timeline.ReconcileToSeq(3) && timeline.CurrentJournalSeq == 3, "0->3 多步重做应成功");
+            AssertTrue(string.Join(",", replayLog) == "R:A,R:C", $"0->3 预期 R:A,R:C，实际 {string.Join(",", replayLog)}");
+
+            // 跨分支跳转 3 -> 2（应先 U:C 再 R:B）
+            replayLog.Clear();
+            AssertTrue(timeline.ReconcileToSeq(2) && timeline.CurrentJournalSeq == 2, "跨分支 3->2 应成功");
+            AssertTrue(string.Join(",", replayLog) == "U:C,R:B", $"3->2 预期 U:C,R:B，实际 {string.Join(",", replayLog)}");
+
+            // 2. 真实样图校验：
+            //    (a) MatchGroup.CheckIncremental 改文字不破坏上版缓存（IsPreviousDataCacheCurrent 保持 true）
+            //    (b) PipeAttributeAggregator.TryRefreshRecordsInPlace 与全量 BuildAggregatedSnapshot 100% 字段级完全等价
+            //    (c) 策略 A 写回已有 ws 块后清除内存 _preservedManualEdits，避免遮蔽原生 Undo
+            string planDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(planDwgPath, FileOpenMode.OpenForReadAndAllShare, true, string.Empty);
+                workDb.CloseInput(true);
+
+                var session = process_pipeline.Core.DocumentSessionManager.GetOrCreateSession(workDb);
+                session.ClearAll();
+
+                var attrEditorVm = new PipeAttributeWindowViewModel();
+                attrEditorVm.LoadFromDatabase(workDb, null, prevDwgPath);
+
+                // 确保上版数据缓存已预热就绪
+                AssertTrue(session.DatasetContext.IsPreviousDataCacheCurrent() && session.DatasetContext.IsHomologousBindingValid,
+                    "首次加载后上版数据缓存与 1:1 同源挂接应处于有效状态");
+
+                ObjectId ebId = ObjectId.Null;
+                ObjectId pipe120Id = ObjectId.Null;
+                AssertTrue(workDb.TryGetObjectId(new Handle(Convert.ToInt64("EB", 16)), out ebId) && !ebId.IsNull, "应找到 EB");
+                AssertTrue(workDb.TryGetObjectId(new Handle(Convert.ToInt64("120", 16)), out pipe120Id) && !pipe120Id.IsNull, "应找到 120");
+
+                // 修改 EB 为标准写法 'DN400'
+                using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                {
+                    var ent = tr.GetObject(ebId, OpenMode.ForWrite, false) as Entity;
+                    if (ent is DBText dt) dt.TextString = "DN400";
+                    else if (ent is MText mt) mt.Contents = "DN400";
+                    tr.Commit();
+                }
+
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var matchSvc = new process_pipeline.Commands.MatchGroupService(workDb, null) { SuppressBlockingDialog = true };
+                matchSvc.CheckIncremental(new List<ObjectId> { ebId, pipe120Id });
+                sw.Stop();
+
+                AssertTrue(session.DatasetContext.IsPreviousDataCacheCurrent(),
+                    "BUG-20: 仅修改本图文字标注后，上版数据磁盘缓存必须保持有效不被无条件失效");
+                Logger.Info($"[PERF] BUG-20 MatchGroup.CheckIncremental(text edit, cache reused): {sw.ElapsedMilliseconds} ms");
+
+                // 触发 PIPEATTR 原地热刷新，并与全量 BuildAggregatedSnapshot 逐字段严格比对
+                var swInPlace = System.Diagnostics.Stopwatch.StartNew();
+                attrEditorVm.HandleExternalSessionDataChanged(workDb, "CHKATTR:EditText", new[] { "120" }, forceFullReload: false);
+                swInPlace.Stop();
+                Logger.Info($"[PERF] BUG-20 PIPEATTR HandleExternalSessionDataChanged(in-place): {swInPlace.ElapsedMilliseconds} ms");
+
+                AssertTrue(attrEditorVm.SelectPipeByHandle("120", fromCadSelection: true), "原地热刷新后应定位到 120");
+                var inPlace120 = attrEditorVm.SelectedTreeNode.Record;
+
+                var fullSnapshot = PipeAttributeAggregator.BuildAggregatedSnapshot(workDb, session, null, prevDwgPath);
+                var full120 = fullSnapshot.Records.First(r => string.Equals(r.PipeHandle, "120", StringComparison.OrdinalIgnoreCase));
+
+                AssertTrue(inPlace120.GroupState == full120.GroupState && inPlace120.GroupState == PipeAttributeGroupState.PendingUpdate,
+                    $"原地热刷新 GroupState 预期 PendingUpdate，实际 inPlace={inPlace120.GroupState}, full={full120.GroupState}");
+                AssertTrue(inPlace120.SummarySuffix == full120.SummarySuffix,
+                    $"原地热刷新 SummarySuffix 不一致：inPlace='{inPlace120.SummarySuffix}', full='{full120.SummarySuffix}'");
+                foreach (var fullField in full120.Fields)
+                {
+                    var ipField = inPlace120.GetField(fullField.Tag);
+                    AssertTrue(ipField != null &&
+                               ipField.Value == fullField.Value &&
+                               ipField.State == fullField.State &&
+                               ipField.SourceSummary == fullField.SourceSummary,
+                        $"字段 {fullField.Tag} 原地热刷新与全量汇总不一致：inPlace=({ipField?.Value},{ipField?.State}), full=({fullField.Value},{fullField.State})");
+                }
+
+                // 再把 EB 改回不规范 'DN400-530'（模拟原生 Undo），验证原地热刷新能精确回滚到 PendingCheck + 标注不规范
+                using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                {
+                    var ent = tr.GetObject(ebId, OpenMode.ForWrite, false) as Entity;
+                    if (ent is DBText dt) dt.TextString = "DN400-530";
+                    else if (ent is MText mt) mt.Contents = "DN400-530";
+                    tr.Commit();
+                }
+                matchSvc.CheckIncremental(new List<ObjectId> { ebId, pipe120Id });
+                attrEditorVm.HandleExternalSessionDataChanged(workDb, "CAD:IncrementalRefresh", new[] { "120" }, forceFullReload: false);
+
+                AssertTrue(attrEditorVm.SelectPipeByHandle("120", fromCadSelection: true), "回滚后应定位到 120");
+                var reverted120 = attrEditorVm.SelectedTreeNode.Record;
+                AssertTrue(reverted120.GroupState == PipeAttributeGroupState.PendingCheck &&
+                           reverted120.SummarySuffix == "标注不规范" &&
+                           reverted120.GetField("WIDTH").State == PipeAttributeFieldState.MissingOrConflict &&
+                           string.IsNullOrEmpty(reverted120.GetField("WIDTH").Value),
+                    $"回滚后原地热刷新应精准回到 PendingCheck/标注不规范/WIDTH空红，实际={reverted120.GroupState}/{reverted120.SummarySuffix}/{reverted120.GetField("WIDTH").Value}");
+
+                // 校验未知句柄时 TryRefreshRecordsInPlace 安全返回 false（触发全量回退零漏检）
+                bool unknownOk = PipeAttributeAggregator.TryRefreshRecordsInPlace(
+                    workDb, fullSnapshot, new[] { "NON_EXISTENT_HANDLE_9999" }, session, null, out _, out _);
+                AssertTrue(!unknownOk, "未知句柄时原地热刷新必须返回 false 以回退全量刷新");
 
                 process_pipeline.Core.DocumentSessionManager.RemoveSession(workDb);
             }

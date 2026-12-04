@@ -193,7 +193,7 @@ namespace process_pipeline.Core
     /// <summary>
     /// 人工核查状态与属性修改操作（支持单条与批量，Commit 4.2 & Commit 5.5）。
     /// </summary>
-    public class ChangeIssueStatusOperation : IUserOperation
+    public class ChangeIssueStatusOperation : IUserOperation, INativeUndoSideEffectOperation
     {
         private readonly List<(CheckIssueItem Before, CheckIssueItem After, Action<CheckIssueItem> ApplyAction)> _items;
         private readonly Action _onBatchCompleted;
@@ -260,6 +260,10 @@ namespace process_pipeline.Core
             }
             _onBatchCompleted?.Invoke();
         }
+
+        public void ReplaySideEffectUndo() => Undo();
+
+        public void ReplaySideEffectRedo() => Execute();
     }
 
     /// <summary>
@@ -1926,7 +1930,32 @@ namespace process_pipeline.Core
                     SuppressBlockingDialog = true
                 };
                 matchSvc.CheckIncremental(pipeIds);
-                DocumentSessionManager.RaiseSessionDataChanged(db, reason);
+
+                var affectedHandles = new List<string>();
+                var seenHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (ObjectId id in pipeIds)
+                {
+                    if (id.IsNull || !id.IsValid)
+                        continue;
+                    string dxf = string.Empty;
+                    try { dxf = id.ObjectClass?.DxfName ?? string.Empty; } catch { }
+                    if (string.Equals(dxf, "LWPOLYLINE", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(dxf, "POLYLINE", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(dxf, "LINE", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string h = id.Handle.ToString();
+                        if (!string.IsNullOrWhiteSpace(h) && seenHandles.Add(h))
+                        {
+                            affectedHandles.Add(h);
+                        }
+                    }
+                }
+
+                DocumentSessionManager.RaiseSessionDataChanged(
+                    db,
+                    reason,
+                    affectedPipeHandles: affectedHandles.Count > 0 ? affectedHandles : null,
+                    isStructuralChange: false);
             }
             catch
             {
@@ -2074,10 +2103,10 @@ namespace process_pipeline.Core
                     tr.Commit();
                 }
 
-                if (modified)
+                if (modified || (isUndo && _hasCapturedOriginal))
                 {
                     _lastApplied = true;
-                    if (isActiveDoc)
+                    if (isActiveDoc && modified)
                     {
                         try
                         {

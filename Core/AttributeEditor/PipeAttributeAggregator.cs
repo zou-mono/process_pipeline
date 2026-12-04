@@ -129,6 +129,154 @@ namespace process_pipeline.Core.AttributeEditor
             return snapshot;
         }
 
+        /// <summary>
+        /// 毫秒级原地局部热刷新（BUG-20）：仅对受影响的少量管线重跑与全量汇总 100% 等价的 <see cref="EnrichSingleRecord"/>，
+        /// 避免每次改一个文字标注都全图重扫 ModelSpace 与销毁重建整棵属性树。
+        /// 若任意目标句柄不在当前快照中、目标管线已失效、或关联 ws 块状态发生变化，则立即返回 false 交由调用方平滑回退全量刷新（零漏检）。
+        /// </summary>
+        public static bool TryRefreshRecordsInPlace(
+            Database targetDb,
+            PipeAttributeSnapshot existingSnapshot,
+            IReadOnlyCollection<string> affectedPipeHandles,
+            DocumentCheckSession session,
+            IDictionary<string, Dictionary<string, string>> preservedManualEdits,
+            out bool anyGroupStateChanged,
+            out List<PipeAttributeRecord> refreshedRecords)
+        {
+            anyGroupStateChanged = false;
+            refreshedRecords = new List<PipeAttributeRecord>();
+
+            if (targetDb == null || targetDb.IsDisposed ||
+                existingSnapshot?.Records == null || existingSnapshot.Records.Count == 0 ||
+                affectedPipeHandles == null || affectedPipeHandles.Count == 0)
+            {
+                return false;
+            }
+
+            session = session ?? DocumentSessionManager.TryGetSession(targetDb);
+            var ctx = session?.DatasetContext;
+            if (ctx == null || ctx.PlanPipesByHandle.Count == 0)
+                return false;
+
+            var recordByHandle = new Dictionary<string, PipeAttributeRecord>(existingSnapshot.Records.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var r in existingSnapshot.Records)
+            {
+                if (r != null && !string.IsNullOrWhiteSpace(r.PipeHandle))
+                    recordByHandle[r.PipeHandle] = r;
+            }
+
+            var targetRecords = new List<PipeAttributeRecord>(affectedPipeHandles.Count);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string rawH in affectedPipeHandles)
+            {
+                string h = rawH?.Trim();
+                if (string.IsNullOrEmpty(h) || !seen.Add(h))
+                    continue;
+                if (!recordByHandle.TryGetValue(h, out PipeAttributeRecord rec) || rec == null)
+                    return false; // 存在新管线等快照未收录句柄 -> 回退全量刷新
+                if (rec.PipeId.IsNull || !rec.PipeId.IsValid || rec.PipeId.IsErased)
+                    return false; // 管线已删除/失效 -> 回退全量刷新
+                if (rec.HasBoundBlock && (rec.BlockId.IsNull || !rec.BlockId.IsValid || rec.BlockId.IsErased))
+                    return false; // 原绑定 ws 块已失效 -> 回退全量刷新
+                targetRecords.Add(rec);
+            }
+
+            if (targetRecords.Count == 0)
+                return false;
+
+            var maintSettings = CadConfig.Maintenance ?? new MaintenanceRuleSettings();
+            var ruleRecommendationByHandle = CollectMaintenanceRecommendations(session);
+            var conflictReasonByHandle = CollectUpstreamConflictReasons(ctx, session);
+
+            // 若目标管线绑定有 ws 块，通过极轻量单对象 OpenCloseTransaction 核实最新块属性与持久化人工编辑标签
+            var blockValsByHandle = new Dictionary<string, (Dictionary<string, string> Vals, HashSet<string> ManualTags)>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                using (var tr = targetDb.TransactionManager.StartOpenCloseTransaction())
+                {
+                    foreach (var rec in targetRecords)
+                    {
+                        if (!rec.HasBoundBlock)
+                            continue;
+
+                        if (!(tr.GetObject(rec.BlockId, OpenMode.ForRead, false) is BlockReference br) || br.IsErased)
+                            return false;
+
+                        var vals = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (ObjectId attId in br.AttributeCollection)
+                        {
+                            if (attId.IsNull || attId.IsErased) continue;
+                            if (tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference att && !att.IsErased)
+                            {
+                                string t = att.Tag?.Trim();
+                                if (!string.IsNullOrEmpty(t))
+                                    vals[t] = PipeAttributeSchemaReader.NormalizeToStoredCode(t, att.TextString ?? string.Empty);
+                            }
+                        }
+
+                        var manualTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        var xdataStates = PipeAttributeStateXDataCodec.ReadFieldStates(br);
+                        if (xdataStates != null)
+                        {
+                            foreach (var kv in xdataStates)
+                            {
+                                if (kv.Value == PipeAttributeFieldState.ManuallyEdited)
+                                    manualTags.Add(kv.Key);
+                            }
+                        }
+
+                        blockValsByHandle[rec.PipeHandle] = (vals, manualTags);
+                    }
+                }
+            }
+            catch
+            {
+                return false;
+            }
+
+            foreach (var rec in targetRecords)
+            {
+                PipeAttributeGroupState prevGroupState = rec.GroupState;
+
+                ctx.PlanPipesByHandle.TryGetValue(rec.PipeHandle, out EnrichedPlanPipeInfo planInfo);
+                ruleRecommendationByHandle.TryGetValue(rec.PipeHandle, out Dictionary<string, string> ruleUpdates);
+                conflictReasonByHandle.TryGetValue(rec.PipeHandle, out string upstreamConflict);
+
+                Dictionary<string, string> manualOverrides = null;
+                preservedManualEdits?.TryGetValue(rec.PipeHandle, out manualOverrides);
+
+                Dictionary<string, string> existingBlockVals = null;
+                HashSet<string> persistedManualTags = null;
+                if (blockValsByHandle.TryGetValue(rec.PipeHandle, out var blkInfo))
+                {
+                    existingBlockVals = blkInfo.Vals;
+                    persistedManualTags = blkInfo.ManualTags;
+                }
+
+                bool isRectBox = IsRectangularBox(planInfo, existingBlockVals);
+                var requiredTags = maintSettings.GetRequiredAttributeTagSet(isRectBox);
+
+                EnrichSingleRecord(
+                    rec,
+                    planInfo,
+                    ruleUpdates,
+                    upstreamConflict,
+                    existingBlockVals,
+                    persistedManualTags,
+                    manualOverrides,
+                    requiredTags,
+                    maintSettings);
+
+                if (rec.GroupState != prevGroupState)
+                {
+                    anyGroupStateChanged = true;
+                }
+                refreshedRecords.Add(rec);
+            }
+
+            return true;
+        }
+
         private static void EnsureSharedPreparationReady(Database targetDb, PipeDatasetContext ctx, Database explicitPrevDb)
         {
             if (targetDb == null || ctx == null)

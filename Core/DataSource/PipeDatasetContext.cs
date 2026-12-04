@@ -616,6 +616,14 @@ namespace process_pipeline.Core.DataSource
         }
 
         /// <summary>
+        /// 仅标记 1:1 同源几何挂接失效，保留已缓存的上版数据磁盘快照避免重复 ReadDwgFile（BUG-20）。
+        /// </summary>
+        public void InvalidateHomologousBinding()
+        {
+            IsHomologousBindingValid = false;
+        }
+
+        /// <summary>
         /// 标记上版数据缓存失效（当监听到上版数据管线、ws 属性块或 Group 发生增删改时调用）。
         /// </summary>
         public void InvalidatePreviousData()

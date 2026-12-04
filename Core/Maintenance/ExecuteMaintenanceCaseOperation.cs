@@ -19,13 +19,15 @@ namespace process_pipeline.Core.Maintenance
     /// 3. Undo() 按逆序精准回退主图 A.dwg（擦除新建 Group 与 ws 块、还原图层与 XData）与上版 B.dwg（还原图层与原属性值并重载 Xref），
     ///    同时将面板行状态完整还原为执行前的待复核（ToRecheck）快照。
     /// </summary>
-    public class ExecuteMaintenanceCaseOperation : IUserOperation
+    public class ExecuteMaintenanceCaseOperation : IUserOperation, INativeUndoSideEffectOperation
     {
         private sealed class ItemExecutionEntry
         {
             public CheckIssueItem TargetIssue { get; set; }
             public CheckIssueItem BeforeSnapshot { get; set; }
+            public CheckIssueItem AfterSnapshot { get; set; }
             public MaintenanceExecutionReceipt LastReceipt { get; set; }
+            public MaintenanceExecutionReceipt SavedReceiptForRedo { get; set; }
         }
 
         private readonly Database _planDb;
@@ -142,6 +144,8 @@ namespace process_pipeline.Core.Maintenance
                         if (receipt.Succeeded && !receipt.SkippedAsAlreadyExecuted)
                         {
                             entry.LastReceipt = receipt;
+                            entry.SavedReceiptForRedo = receipt;
+                            entry.AfterSnapshot = entry.TargetIssue?.CloneSnapshot();
                             affectedIssues.Add(entry.TargetIssue);
                             DocumentSessionManager.GetOrCreateSession(_planDb)?.RecordCommittedReceipt(receipt);
                         }
@@ -169,6 +173,38 @@ namespace process_pipeline.Core.Maintenance
 
         public void Undo()
         {
+            UndoCore(skipPlanDbMutation: false);
+        }
+
+        public void ReplaySideEffectUndo()
+        {
+            UndoCore(skipPlanDbMutation: true);
+        }
+
+        public void ReplaySideEffectRedo()
+        {
+            var session = DocumentSessionManager.GetOrCreateSession(_planDb);
+            var restoredIssues = new List<CheckIssueItem>(_entries.Count);
+            foreach (ItemExecutionEntry entry in _entries)
+            {
+                if (entry.SavedReceiptForRedo == null || !entry.SavedReceiptForRedo.Succeeded)
+                    continue;
+
+                entry.LastReceipt = entry.SavedReceiptForRedo;
+                session?.RecordCommittedReceipt(entry.SavedReceiptForRedo);
+                if (entry.TargetIssue != null && entry.AfterSnapshot != null)
+                {
+                    RestoreIssueState(entry.TargetIssue, entry.AfterSnapshot);
+                    restoredIssues.Add(entry.TargetIssue);
+                }
+            }
+
+            session?.DatasetContext.InvalidatePreviousData();
+            _onBatchCompleted?.Invoke(restoredIssues, false);
+        }
+
+        private void UndoCore(bool skipPlanDbMutation)
+        {
             Document activeDoc = null;
             try
             {
@@ -180,11 +216,13 @@ namespace process_pipeline.Core.Maintenance
             }
 
             bool isActiveDocDb = activeDoc != null && WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, _planDb);
-            DocumentLock docLock = isActiveDocDb ? WorkbenchXrefManager.AcquireDocumentLockIfNeeded(_planDb) : null;
+            DocumentLock docLock = (!skipPlanDbMutation && isActiveDocDb)
+                ? WorkbenchXrefManager.AcquireDocumentLockIfNeeded(_planDb)
+                : null;
 
             try
             {
-                if (isActiveDocDb)
+                if (isActiveDocDb && !skipPlanDbMutation)
                 {
                     try
                     {
@@ -213,12 +251,14 @@ namespace process_pipeline.Core.Maintenance
                             _planDb,
                             receiptToRollback,
                             _explicitPreviousDb,
-                            _roleRegistry);
+                            _roleRegistry,
+                            skipPlanDbMutation: skipPlanDbMutation);
 
                         if (rolledBack && entry.TargetIssue != null && entry.BeforeSnapshot != null)
                         {
                             session?.UnrecordCommittedReceipt(receiptToRollback);
                             RestoreIssueState(entry.TargetIssue, entry.BeforeSnapshot);
+                            entry.SavedReceiptForRedo = receiptToRollback;
                             entry.LastReceipt = null;
                             restoredIssues.Add(entry.TargetIssue);
                         }
@@ -227,7 +267,7 @@ namespace process_pipeline.Core.Maintenance
 
                 DocumentSessionManager.GetOrCreateSession(_planDb)?.DatasetContext.InvalidatePreviousData();
 
-                if (isActiveDocDb && restoredIssues.Count > 0)
+                if (isActiveDocDb && !skipPlanDbMutation && restoredIssues.Count > 0)
                 {
                     try { _planDb.TransactionManager?.QueueForGraphicsFlush(); } catch { }
                     try { activeDoc.TransactionManager?.FlushGraphics(); } catch { }

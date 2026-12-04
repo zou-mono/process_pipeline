@@ -226,7 +226,16 @@ namespace process_pipeline.Commands
                 }
             }
 
-            session?.DatasetContext.InvalidatePreviousData();
+            ResolveTargetLayers(out HashSet<string> pipeLayers, out HashSet<string> attrLayers, out bool isPlanTextMode);
+            IsPlanningTextMode = isPlanTextMode;
+
+            // BUG-20 性能优化：仅在编辑上版属性块模式（!isPlanTextMode）时才令上版缓存失效；
+            // 在新版规划文字模式下，修改本图文字或 XData 绝不破坏已缓存的上版数据磁盘快照，避免每次改字重读整个上版数据.dwg
+            if (!isPlanTextMode)
+            {
+                session?.DatasetContext.InvalidatePreviousData();
+            }
+
             if (session?.DatasetContext != null)
             {
                 if (targetIds != null)
@@ -247,11 +256,10 @@ namespace process_pipeline.Commands
                 session.DatasetContext.LastPlanTextMatchSummary = null;
             }
 
-            ResolveTargetLayers(out HashSet<string> pipeLayers, out HashSet<string> attrLayers, out bool isPlanTextMode);
-            IsPlanningTextMode = isPlanTextMode;
             if (isPlanTextMode && session?.DatasetContext != null)
             {
-                HomologousPipeBinder.EnsureHomologousPreviousEnriched(_db, session.DatasetContext, forceRebind: true);
+                // 若磁盘上版文件发生修改，IsPreviousDataCacheCurrent() 会自动触发重载；否则 0ms 复用缓存
+                HomologousPipeBinder.EnsureHomologousPreviousEnriched(_db, session.DatasetContext, forceRebind: false);
             }
 
             var options = MatchOptions ?? PipeSpatialMatchOptions.FromConfig();

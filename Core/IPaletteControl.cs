@@ -44,7 +44,7 @@ namespace process_pipeline.Core
         {
             AcadApp.DocumentManager.DocumentToBeDestroyed += OnDocumentToBeDestroyed;
             AcadApp.DocumentManager.DocumentActivated += OnDocumentActivated;
-            _refreshManager = new PaletteRefreshManager();
+            _refreshManager = PaletteRefreshManager.Shared;
         }
 
         private void OnDocumentToBeDestroyed(object sender, DocumentCollectionEventArgs e)
@@ -90,7 +90,7 @@ namespace process_pipeline.Core
                 }
 
                 _listeningDoc = e.Document;
-                if (IsVisible)
+                if (IsVisible || Forms.PipeAttributePaletteManager.Instance.IsVisible)
                 {
                     _refreshManager?.StartListening(_listeningDoc);
                 }

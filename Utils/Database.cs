@@ -78,14 +78,72 @@ namespace process_pipeline.Utils
             new Dictionary<string, HashSet<ObjectId>>(StringComparer.OrdinalIgnoreCase);
         // 标记用户在 CAD 原生 LAYER 管理器中手动开关/冻结了 REF_*|* 外部参照图层，用于在 Idle 时同步刷新工具栏 [参考底图] 按钮状态
         private static bool _xrefLayerStateChanged = false;
-        // 延迟至 Application.Idle 再桥接执行的 CAD 原生 U/UNDO/REDO/MREDO 命令名及目标库，避免在 CommandEnded 反应器内直接改动数据库
-        private static string _pendingCadUndoRedoCmd;
-        private static AcadDb.Database _pendingCadUndoRedoDb;
+        // 非持久化序号 Xrecord 发生原生 Undo/Redo 变更后的目标序号（在 Idle 阶段回放纯非主图副作用，不写主图 DB 以保护原生 Redo 栈）
+        private static int? _pendingJournalTargetSeq;
+        private static AcadDb.Database _pendingJournalDb;
+        // 标记本次变更是否包含实体新增/删除/撤销新增/重做新增或属性块/编组结构变化（决定 PIPEATTR 走全量刷新还是原地热刷新）
+        private static bool _hasStructuralEntityMutation = false;
+        // 标记当前正在执行的非插件 CAD 命令是否实际改写了数据库（用于准确维护原生时间轴按钮提示）
+        private static bool _currentCommandModifiedDb = false;
         private static int _suppressEventDepth = 0;
+        private static readonly PaletteRefreshManager _sharedMonitor = new PaletteRefreshManager();
+        public static PaletteRefreshManager Shared => _sharedMonitor;
         private Document _currentDoc;
         private AcadDb.Database _currentDb;
         private ICheckRule _activeRule;
         private bool _isListening;
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static bool IsCheckPaletteVisibleCore() => palCheckPipe.IsCreatedAndVisible;
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static bool IsAttrPaletteVisibleCore() => PipeAttributePaletteManager.IsCreatedAndVisible;
+
+        internal static bool IsCheckPaletteVisibleSafe() =>
+            !Core.Config.ConfigManager.IsHeadlessOrSuppressedUi && IsCheckPaletteVisibleCore();
+
+        internal static bool IsAttrPaletteVisibleSafe() =>
+            !Core.Config.ConfigManager.IsHeadlessOrSuppressedUi && IsAttrPaletteVisibleCore();
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static void SyncXrefToolbarStateCore(AcadDb.Database db)
+        {
+            if (palCheckPipe.IsCreatedAndVisible)
+            {
+                palCheckPipe.Instance.SyncReferenceXrefToolbarState(db);
+            }
+        }
+        /// <summary>
+        /// 确保共享的文档数据库与命令监听器已挂载至指定文档（核查面板或属性编辑面板任意一方可见时均可驱动，BUG-20）。
+        /// </summary>
+        public static void EnsureSharedListening(Document doc)
+        {
+            if (doc == null || doc.IsDisposed || doc.Database == null || doc.Database.IsDisposed)
+                return;
+
+            if (!_sharedMonitor.IsListeningFor(doc))
+            {
+                _sharedMonitor.StartListening(doc);
+            }
+        }
+
+        private static bool _bypassCommandGuardForTest = false;
+
+        /// <summary>
+        /// 在无界面控制台（accoreconsole.exe）自动化端到端测试中显式冲刷一次待处理的 Idle 刷新队列。
+        /// </summary>
+        internal static void FlushPendingIdleForTest()
+        {
+            _bypassCommandGuardForTest = true;
+            try
+            {
+                SafeRefreshPalette_Idle(null, EventArgs.Empty);
+            }
+            finally
+            {
+                _bypassCommandGuardForTest = false;
+            }
+        }
 
         /// <summary>
         /// 当前是否正在监听指定文档的数据库与命令事件（避免面板隐藏期间切图导致漏挂监听，BUG-18）。
@@ -143,12 +201,14 @@ namespace process_pipeline.Utils
 
             _changedObjectIds = new HashSet<ObjectId>();
         
-            // 1. 监听底层数据库的增、删、改
+            // 1. 监听底层数据库的增、删、改、撤销新建（ObjectUnappended）、重做新建（ObjectReappended）全链路事件
             if (_currentDb != null)
             {
-                _currentDb.ObjectAppended += Db_ObjectChanged;
+                _currentDb.ObjectAppended += Db_ObjectAppended;
                 _currentDb.ObjectModified += Db_ObjectChanged;
                 _currentDb.ObjectErased += Db_ObjectErased;
+                _currentDb.ObjectUnappended += Db_ObjectUnappended;
+                _currentDb.ObjectReappended += Db_ObjectReappended;
             }
 
             // 2. 监听命令结束与命令取消（如 TEXTEDIT 双击改字后按 ESC 退出会触发 CommandCancelled 而非 CommandEnded，BUG-18）
@@ -165,9 +225,11 @@ namespace process_pipeline.Utils
             {
                 try
                 {
-                    _currentDb.ObjectAppended -= Db_ObjectChanged;
+                    _currentDb.ObjectAppended -= Db_ObjectAppended;
                     _currentDb.ObjectModified -= Db_ObjectChanged;
                     _currentDb.ObjectErased -= Db_ObjectErased;
+                    _currentDb.ObjectUnappended -= Db_ObjectUnappended;
+                    _currentDb.ObjectReappended -= Db_ObjectReappended;
                 }
                 catch
                 {
@@ -201,8 +263,10 @@ namespace process_pipeline.Utils
             _changedObjectIds?.Clear();
             _changedObjectIdsByRuleId?.Clear();
             _xrefLayerStateChanged = false;
-            _pendingCadUndoRedoCmd = null;
-            _pendingCadUndoRedoDb = null;
+            _pendingJournalTargetSeq = null;
+            _pendingJournalDb = null;
+            _hasStructuralEntityMutation = false;
+            _currentCommandModifiedDb = false;
             try { Application.Idle -= SafeRefreshPalette_Idle; } catch { }
         }
 
@@ -242,12 +306,35 @@ namespace process_pipeline.Utils
             }
         }
 
+        private void Db_ObjectAppended(object sender, ObjectEventArgs e)
+        {
+            if (_suppressEventDepth > 0 || e?.DBObject == null) return;
+            try
+            {
+                if (TryCaptureJournalXrecordChange(e.DBObject, isUnappended: false))
+                    return;
+
+                _hasStructuralEntityMutation = true;
+                _currentCommandModifiedDb = true;
+                ArrowCacheManager.UpdateArrow(e.DBObject);
+                RecordIfTargetObject(e.DBObject);
+                ScheduleIdleRefreshForNonCommandEdit();
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(ex, "PaletteRefreshManager.Db_ObjectAppended 回调执行异常");
+            }
+        }
+
         // 数据库对象发生变化时的回调（极速执行，严防任何异常穿透回 ObjectARX C++ 反应器）
         private void Db_ObjectChanged(object sender, ObjectEventArgs e)
         {
             if (_suppressEventDepth > 0 || e?.DBObject == null) return;
             try
             {
+                if (TryCaptureJournalXrecordChange(e.DBObject, isUnappended: false))
+                    return;
+
                 if (e.DBObject is LayerTableRecord ltr &&
                     Core.Maintenance.WorkbenchXrefManager.IsXrefDependentLayerName(ltr.Name))
                 {
@@ -256,6 +343,12 @@ namespace process_pipeline.Utils
                     Application.Idle += SafeRefreshPalette_Idle;
                     return;
                 }
+
+                if (e.DBObject is BlockReference || e.DBObject is AttributeReference || e.DBObject is Group)
+                {
+                    _hasStructuralEntityMutation = true;
+                }
+                _currentCommandModifiedDb = true;
                 ArrowCacheManager.UpdateArrow(e.DBObject);
                 RecordIfTargetObject(e.DBObject);
                 ScheduleIdleRefreshForNonCommandEdit();
@@ -272,6 +365,11 @@ namespace process_pipeline.Utils
             if (_suppressEventDepth > 0 || e?.DBObject == null) return;
             try
             {
+                if (TryCaptureJournalXrecordChange(e.DBObject, isUnappended: e.Erased))
+                    return;
+
+                _hasStructuralEntityMutation = true;
+                _currentCommandModifiedDb = true;
                 if (e.Erased)
                 {
                     ArrowCacheManager.RemoveArrow(e.DBObject.Id);
@@ -286,13 +384,81 @@ namespace process_pipeline.Utils
             }
         }
 
+        // 处理 AutoCAD 原生 UNDO 撤销新建实体（如撤销新建 ws 属性块或新绘制的标注/管线，BUG-20）
+        private void Db_ObjectUnappended(object sender, ObjectEventArgs e)
+        {
+            if (_suppressEventDepth > 0 || e?.DBObject == null) return;
+            try
+            {
+                if (TryCaptureJournalXrecordChange(e.DBObject, isUnappended: true))
+                    return;
+
+                _hasStructuralEntityMutation = true;
+                _currentCommandModifiedDb = true;
+                ArrowCacheManager.RemoveArrow(e.DBObject.Id);
+                RecordIfTargetObject(e.DBObject);
+                ScheduleIdleRefreshForNonCommandEdit();
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(ex, "PaletteRefreshManager.Db_ObjectUnappended 回调执行异常");
+            }
+        }
+
+        // 处理 AutoCAD 原生 REDO/MREDO 重做新建实体（BUG-20）
+        private void Db_ObjectReappended(object sender, ObjectEventArgs e)
+        {
+            if (_suppressEventDepth > 0 || e?.DBObject == null) return;
+            try
+            {
+                if (TryCaptureJournalXrecordChange(e.DBObject, isUnappended: false))
+                    return;
+
+                _hasStructuralEntityMutation = true;
+                _currentCommandModifiedDb = true;
+                ArrowCacheManager.UpdateArrow(e.DBObject);
+                RecordIfTargetObject(e.DBObject);
+                ScheduleIdleRefreshForNonCommandEdit();
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(ex, "PaletteRefreshManager.Db_ObjectReappended 回调执行异常");
+            }
+        }
+
+        private bool TryCaptureJournalXrecordChange(DBObject obj, bool isUnappended)
+        {
+            if (obj == null || _currentDb == null)
+                return false;
+
+            var session = DocumentSessionManager.TryGetSession(_currentDb);
+            if (session == null)
+                return false;
+
+            ObjectId journalId = session.NativeUndoTimeline.JournalXrecordId;
+            if (journalId.IsNull || obj.ObjectId != journalId)
+                return false;
+
+            int? seq = isUnappended ? 0 : NativeUndoTimelineState.TryReadSeqFromXrecord(obj);
+            if (seq.HasValue)
+            {
+                _pendingJournalTargetSeq = seq.Value;
+                _pendingJournalDb = _currentDb;
+                Application.Idle -= SafeRefreshPalette_Idle;
+                Application.Idle += SafeRefreshPalette_Idle;
+            }
+            return true;
+        }
+
         /// <summary>
         /// 兼容特性面板（Ctrl+1）、工具栏图层/颜色下拉等不触发 CommandEnded 的原生编辑：
         /// 当当前无命令执行（CommandInProgress 为空）且已捕获到受影响图元时，直接调度 Application.Idle 结算重检（BUG-18）。
         /// </summary>
         private void ScheduleIdleRefreshForNonCommandEdit()
         {
-            if (_changedObjectIds == null || _changedObjectIds.Count == 0)
+            if ((_changedObjectIds == null || _changedObjectIds.Count == 0) &&
+                !_pendingJournalTargetSeq.HasValue &&
+                !_hasStructuralEntityMutation)
                 return;
 
             try
@@ -339,6 +505,11 @@ namespace process_pipeline.Utils
                     if (isPrevPipe || isPrevAttr)
                     {
                         session.DatasetContext.InvalidatePreviousData();
+                    }
+                    else if (obj is Polyline || obj is Line)
+                    {
+                        // 本图管线几何或图层变动时，仅令 1:1 同源几何挂接失效，保留已缓存的上版磁盘快照避免重读 DWG（BUG-20）
+                        session.DatasetContext.InvalidateHomologousBinding();
                     }
                 }
             }
@@ -403,6 +574,14 @@ namespace process_pipeline.Utils
                         ruleSet.Add(targetId);
                     }
                 }
+
+                // 若核查面板未执行过规则但侧边属性面板打开（或发生了 ws 块/管线/文字变更），也记录该实体供 PIPEATTR 同步（BUG-20）
+                if (_changedObjectIds.Count == 0 &&
+                    IsAttrPaletteVisibleSafe() &&
+                    (obj is Polyline || obj is Line || obj is DBText || obj is MText || obj is BlockReference || obj is AttributeReference))
+                {
+                    _changedObjectIds.Add(obj.ObjectId);
+                }
             }
         }
 
@@ -412,22 +591,49 @@ namespace process_pipeline.Utils
             try
             {
                 string cmdName = e?.GlobalCommandName?.Trim().TrimStart('_');
-                if (!string.IsNullOrWhiteSpace(cmdName) && palCheckPipe.Instance.IsVisible)
+                AcadDb.Database cmdDb = (sender as Document)?.Database ?? _currentDb;
+                var session = cmdDb != null ? DocumentSessionManager.TryGetSession(cmdDb) : null;
+
+                bool wasModifiedDuringCmd = _currentCommandModifiedDb;
+                _currentCommandModifiedDb = false;
+
+                if (CadNativeUndoBridge.IsExecutingPluginUndoStep ||
+                    string.Equals(cmdName, CadNativeUndoBridge.InternalStepCommandName.TrimStart('_'), StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
+                if (!string.IsNullOrWhiteSpace(cmdName))
                 {
                     if (string.Equals(cmdName, "U", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(cmdName, "UNDO", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(cmdName, "REDO", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(cmdName, "MREDO", StringComparison.OrdinalIgnoreCase))
+                        string.Equals(cmdName, "UNDO", StringComparison.OrdinalIgnoreCase))
                     {
-                        _pendingCadUndoRedoCmd = cmdName;
-                        _pendingCadUndoRedoDb = (sender as Document)?.Database ?? _currentDb;
+                        session?.NativeUndoTimeline.RecordNativeUndoCompleted();
+                        // BUG-20：绝不再清空 _changedObjectIds 或二次调 op.Undo()！
+                        // AutoCAD 原生引擎已完成图元与非持久化序号 Xrecord 的回滚，统一交由 Idle 结算界面与非主图副作用。
                         Application.Idle -= SafeRefreshPalette_Idle;
                         Application.Idle += SafeRefreshPalette_Idle;
                         return;
                     }
+
+                    if (string.Equals(cmdName, "REDO", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cmdName, "MREDO", StringComparison.OrdinalIgnoreCase))
+                    {
+                        session?.NativeUndoTimeline.RecordNativeRedoCompleted();
+                        Application.Idle -= SafeRefreshPalette_Idle;
+                        Application.Idle += SafeRefreshPalette_Idle;
+                        return;
+                    }
+
+                    if (wasModifiedDuringCmd)
+                    {
+                        session?.NativeUndoTimeline.RecordNativeCadStep(cmdName);
+                    }
                 }
 
-                if (_changedObjectIds != null && _changedObjectIds.Count > 0)
+                if ((_changedObjectIds != null && _changedObjectIds.Count > 0) ||
+                    _pendingJournalTargetSeq.HasValue ||
+                    _hasStructuralEntityMutation)
                 {
                     Application.Idle -= SafeRefreshPalette_Idle;
                     Application.Idle += SafeRefreshPalette_Idle;
@@ -448,47 +654,53 @@ namespace process_pipeline.Utils
                 Document doc = Application.DocumentManager?.MdiActiveDocument;
                 if (doc == null || doc.IsDisposed || doc.Database == null || doc.Database.IsDisposed)
                 {
-                    _pendingCadUndoRedoCmd = null;
-                    _pendingCadUndoRedoDb = null;
+                    _pendingJournalTargetSeq = null;
+                    _pendingJournalDb = null;
+                    _hasStructuralEntityMutation = false;
                     return;
                 }
 
-                if (!string.IsNullOrWhiteSpace(_pendingCadUndoRedoCmd))
-                {
-                    string pendingCmd = _pendingCadUndoRedoCmd;
-                    AcadDb.Database pendingDb = _pendingCadUndoRedoDb;
-                    _pendingCadUndoRedoCmd = null;
-                    _pendingCadUndoRedoDb = null;
+                // 若此时仍有 CAD 命令正在执行（如 TEXTEDIT 连续编辑中途触发 Idle），保留队列等待命令结束/取消后再结算（BUG-18）
+                if (!_bypassCommandGuardForTest && !string.IsNullOrEmpty(doc.CommandInProgress))
+                    return;
 
-                    if (palCheckPipe.Instance.IsVisible &&
-                        string.IsNullOrEmpty(doc.CommandInProgress) &&
-                        (pendingDb == null || Core.Maintenance.WorkbenchXrefManager.IsSameDatabase(pendingDb, doc.Database)))
+                // 1. 先回放非持久化序号 Xrecord 驱动的纯非主图副作用（纯内存状态标记 / 外部 B.dwg），严禁写入主图 DB 以保护原生 Redo 栈（BUG-20）
+                if (_pendingJournalTargetSeq.HasValue)
+                {
+                    int targetSeq = _pendingJournalTargetSeq.Value;
+                    AcadDb.Database journalDb = _pendingJournalDb;
+                    _pendingJournalTargetSeq = null;
+                    _pendingJournalDb = null;
+
+                    if (journalDb == null || Core.Maintenance.WorkbenchXrefManager.IsSameDatabase(journalDb, doc.Database))
                     {
-                        if (palCheckPipe.Instance.SyncCadUndoRedoCommand(pendingCmd))
-                        {
-                            _changedObjectIds?.Clear();
-                            _changedObjectIdsByRuleId?.Clear();
-                            return;
-                        }
+                        var session = DocumentSessionManager.TryGetSession(doc.Database);
+                        session?.NativeUndoTimeline.ReconcileToSeq(targetSeq);
                     }
                 }
 
                 if (_xrefLayerStateChanged)
                 {
                     _xrefLayerStateChanged = false;
-                    if (palCheckPipe.Instance.IsVisible)
+                    if (!Core.Config.ConfigManager.IsHeadlessOrSuppressedUi)
                     {
-                        palCheckPipe.Instance.SyncReferenceXrefToolbarState(doc.Database);
+                        SyncXrefToolbarStateCore(doc.Database);
                     }
                 }
 
-                if (_changedObjectIds == null || _changedObjectIds.Count == 0) return;
+                bool hasStructural = _hasStructuralEntityMutation;
+                _hasStructuralEntityMutation = false;
 
-                // 若此时仍有 CAD 命令正在执行（如 TEXTEDIT 连续编辑中途触发 Idle），保留队列等待命令结束/取消后再结算（BUG-18）
-                if (!string.IsNullOrEmpty(doc.CommandInProgress))
+                if (_changedObjectIds == null || _changedObjectIds.Count == 0)
+                {
+                    if (hasStructural && IsAttrPaletteVisibleSafe())
+                    {
+                        DocumentSessionManager.RaiseSessionDataChanged(doc.Database, "CAD:StructuralRefresh", null, isStructuralChange: true);
+                    }
                     return;
+                }
 
-                // 1. 把收集到的 ID 拿出来（仅保留属于当前活动文档 Database 的有效 ObjectId），并立刻清空集合
+                // 2. 把收集到的 ID 拿出来（仅保留属于当前活动文档 Database 的有效 ObjectId），并立刻清空集合
                 List<ObjectId> idsToProcess = _changedObjectIds
                     .Where(id => !id.IsNull && id.IsValid && Core.Maintenance.WorkbenchXrefManager.IsSameDatabase(id.Database, doc.Database))
                     .ToList();
@@ -515,12 +727,20 @@ namespace process_pipeline.Utils
 
                 _changedObjectIds.Clear();
 
-                if (idsToProcess.Count == 0) return;
-
-                // 2. 在文档锁保护下触发面板表格的局部增量重算与单行刷新（仅重算真正受图元变更影响的规则）
-                using (Core.Maintenance.WorkbenchXrefManager.AcquireDocumentLockIfNeeded(doc.Database))
+                if (idsToProcess.Count == 0)
                 {
-                    GraphicManager.RefreshDataGrid(doc, idsToProcess, affectedByRuleId);
+                    if (hasStructural && IsAttrPaletteVisibleSafe())
+                    {
+                        DocumentSessionManager.RaiseSessionDataChanged(doc.Database, "CAD:StructuralRefresh", null, isStructuralChange: true);
+                    }
+                    return;
+                }
+
+                // 3. 在只读文档锁（DocumentLockMode.Read）保护下触发局部增量重算与跨面板刷新：
+                //    严禁使用默认 Write 写锁，否则在原生 _.U 后的 Idle 帧里会清空 AutoCAD 原生 Redo 栈（BUG-20）
+                using (Core.Maintenance.WorkbenchXrefManager.AcquireReadDocumentLockIfNeeded(doc.Database))
+                {
+                    GraphicManager.RefreshDataGrid(doc, idsToProcess, affectedByRuleId, hasStructural);
                 }
             }
             catch (Exception ex)

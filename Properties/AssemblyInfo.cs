@@ -49,3 +49,5 @@ using System.Runtime.InteropServices;
 [assembly: CommandClass(typeof(process_pipeline.Commands.CheckQualityCommands))]
 [assembly: CommandClass(typeof(process_pipeline.Commands.UnifiedMenuCommands))]
 [assembly: CommandClass(typeof(process_pipeline.Commands.PipeAttributeEditorCommands))]
+[assembly: CommandClass(typeof(process_pipeline.Core.CadNativeUndoStepCommands))]
+[assembly: InternalsVisibleTo("Cad.Plugin")]

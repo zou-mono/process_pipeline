@@ -117,6 +117,47 @@ namespace process_pipeline.Core.Maintenance
         }
 
         /// <summary>
+        /// 仅用于纯只读数据库扫描、预选集同步与瞬态高亮刷新（BUG-20）：
+        /// 获取 <see cref="DocumentLockMode.Read"/> 读锁而非默认 Write 锁，
+        /// 严防在 Application.Idle 或点击表格行时触发 AutoCAD 写锁清空原生 Redo 栈（导致原生重做按钮变灰）。
+        /// </summary>
+        public static DocumentLock AcquireReadDocumentLockIfNeeded(Database hostDb)
+        {
+            if (hostDb == null || (ConfigManager.IsHeadlessOrSuppressedUi && !CadNativeUndoBridge.ForceEnableInHeadlessTest))
+                return null;
+
+            try
+            {
+                var dm = AcadApp.DocumentManager;
+                if (dm == null)
+                    return null;
+
+                foreach (Document doc in dm)
+                {
+                    if (doc == null)
+                        continue;
+
+                    Database docDb = null;
+                    try { docDb = doc.Database; } catch { docDb = null; }
+                    if (!IsSameDatabase(docDb, hostDb))
+                        continue;
+
+                    DocumentLockMode mode = doc.LockMode();
+                    if (mode == DocumentLockMode.None || mode == DocumentLockMode.NotLocked)
+                    {
+                        return doc.LockDocument(DocumentLockMode.Read, null, null, false);
+                    }
+                    return null;
+                }
+            }
+            catch
+            {
+                // 忽略无文档或后台非驻留 Database 环境异常
+            }
+            return null;
+        }
+
+        /// <summary>
         /// 最近一次挂载过程中捕获的非致命诊断提示列表（供状态栏或日志展示）。
         /// </summary>
         public List<string> LastWarnings { get; } = new List<string>();

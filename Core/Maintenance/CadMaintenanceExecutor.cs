@@ -401,7 +401,8 @@ namespace process_pipeline.Core.Maintenance
             Database planDb,
             MaintenanceExecutionReceipt receipt,
             Database explicitPreviousDb = null,
-            SourceRoleRegistry roleRegistry = null)
+            SourceRoleRegistry roleRegistry = null,
+            bool skipPlanDbMutation = false)
         {
             if (planDb == null || receipt == null)
                 return false;
@@ -409,8 +410,10 @@ namespace process_pipeline.Core.Maintenance
             Database prevWorking = HostApplicationServices.WorkingDatabase;
             try
             {
-                // 1. 回滚主图 A.dwg
-                HostApplicationServices.WorkingDatabase = planDb;
+                if (!skipPlanDbMutation)
+                {
+                    // 1. 回滚主图 A.dwg
+                    HostApplicationServices.WorkingDatabase = planDb;
 
                 // 1.1 独立事务擦除新建的 CAD Group（不持有 Entity ForWrite）
                 if (!receipt.CreatedPlanAGroupId.IsNull && receipt.CreatedPlanAGroupId.IsValid && !receipt.CreatedPlanAGroupId.IsErased)
@@ -490,6 +493,33 @@ namespace process_pipeline.Core.Maintenance
                     }
 
                     trA.Commit();
+                    }
+                }
+                else
+                {
+                    // 原生 AutoCAD Undo 已直接回滚主图 A.dwg 实体与 XData，此处仅同步内存角色血缘表
+                    if (receipt.HadPriorPlanARoleXData && receipt.PriorPlanARoleRecord != null)
+                    {
+                        roleRegistry?.RegisterRole(
+                            planDb,
+                            receipt.PlanAHandle,
+                            receipt.PriorPlanARoleRecord.Role,
+                            pipeId: receipt.PriorPlanARoleRecord.PipeId,
+                            sourceDwgPath: receipt.PriorPlanARoleRecord.SourceDwgPath,
+                            sourcePipeHandle: receipt.PriorPlanARoleRecord.SourcePipeHandle,
+                            sourceAttachmentHandle: receipt.PriorPlanARoleRecord.SourceAttachmentHandle,
+                            originalLayerName: receipt.PriorPlanARoleRecord.OriginalLayerName,
+                            originalSourceName: receipt.PriorPlanARoleRecord.OriginalSourceName,
+                            committedLengthMeters: receipt.PriorPlanARoleRecord.CommittedLengthMeters,
+                            committedLocationX: receipt.PriorPlanARoleRecord.CommittedLocationX,
+                            committedLocationY: receipt.PriorPlanARoleRecord.CommittedLocationY,
+                            committedCaseId: receipt.PriorPlanARoleRecord.CommittedCaseId,
+                            claimedPreviousBHandle: receipt.PriorPlanARoleRecord.ClaimedPreviousBHandle);
+                    }
+                    else
+                    {
+                        roleRegistry?.RemoveRecord(planDb, receipt.PlanAHandle);
+                    }
                 }
 
                 // 2. 回滚上版 B.dwg

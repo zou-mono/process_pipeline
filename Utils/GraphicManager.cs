@@ -1751,9 +1751,13 @@ namespace process_pipeline.Utils
         public static void RefreshDataGrid(
             Document doc,
             List<ObjectId> idsToProcess,
-            Dictionary<string, List<ObjectId>> affectedIdsByRuleId = null)
+            Dictionary<string, List<ObjectId>> affectedIdsByRuleId = null,
+            bool isStructuralChange = false)
         {
-            GraphicManager.ClearAuxiliaryGraphics();
+            if (!Core.Config.ConfigManager.IsHeadlessOrSuppressedUi)
+            {
+                GraphicManager.ClearAuxiliaryGraphics();
+            }
 
             if (doc?.Database == null || idsToProcess == null || idsToProcess.Count == 0)
                 return;
@@ -1765,26 +1769,47 @@ namespace process_pipeline.Utils
             if (validIds.Count == 0)
                 return;
 
-            // Commit 3.3 & 5.4：所有核查命令（MATCHPIPE / MATCHARROW 等）已统一收拢至主核查面板 palCheckPipe，
-            // 当面板可见时，复用当前文档会话的已激活规则执行局部增量重算与单行就地刷新
-            if (palCheckPipe.Instance.IsVisible)
+            var session = DocumentSessionManager.GetOrCreateSession(doc.Database);
+            bool checkVisible = PaletteRefreshManager.IsCheckPaletteVisibleSafe();
+            bool attrVisible = PaletteRefreshManager.IsAttrPaletteVisibleSafe();
+
+            // Commit 3.3 & 5.4 & BUG-20：主核查面板或属性编辑面板可见（或在无头原生 Undo 集成测试中已有已激活规则）时执行局部增量重算
+            var activeRules = new List<ICheckRule>();
+            if (session?.ActiveRules != null && session.ActiveRules.Count > 0)
             {
-                var session = DocumentSessionManager.GetOrCreateSession(doc.Database);
-                var activeRules = new List<ICheckRule>();
-                if (session?.ActiveRules != null && session.ActiveRules.Count > 0)
-                {
-                    activeRules.AddRange(session.ActiveRules.Values.Where(r => r != null));
-                }
-                else if (session?.ActiveRule != null)
-                {
-                    activeRules.Add(session.ActiveRule);
-                }
+                activeRules.AddRange(session.ActiveRules.Values.Where(r => r != null));
+            }
+            else if (session?.ActiveRule != null)
+            {
+                activeRules.Add(session.ActiveRule);
+            }
 
-                // 若当前文档尚未执行过任何核查规则，静默跳过后台增量重算，防止凭空伪造 FlowArrowService 弹窗报错
-                if (activeRules.Count == 0)
-                    return;
+            bool anyRuleRefreshed = false;
+            var affectedPipeHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                bool anyRuleRefreshed = false;
+            void CollectPipeHandles(IEnumerable<ObjectId> ids)
+            {
+                if (ids == null) return;
+                foreach (ObjectId id in ids)
+                {
+                    if (id.IsNull || !id.IsValid) continue;
+                    string dxf = string.Empty;
+                    try { dxf = id.ObjectClass?.DxfName ?? string.Empty; } catch { }
+                    if (string.Equals(dxf, "LWPOLYLINE", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(dxf, "POLYLINE", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(dxf, "LINE", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string h = id.Handle.ToString();
+                        if (!string.IsNullOrWhiteSpace(h))
+                            affectedPipeHandles.Add(h);
+                    }
+                }
+            }
+
+            CollectPipeHandles(validIds);
+
+            if (activeRules.Count > 0 && (checkVisible || attrVisible || CadNativeUndoBridge.ForceEnableInHeadlessTest))
+            {
                 bool hasRuleSpecificFilter = affectedIdsByRuleId != null && affectedIdsByRuleId.Count > 0;
                 foreach (ICheckRule activeRule in activeRules)
                 {
@@ -1799,22 +1824,41 @@ namespace process_pipeline.Utils
                             specificIds == null ||
                             specificIds.Count == 0)
                         {
-                            // 本次 CAD 图元变更未影响该规则，跳过重算以避免无关规则连带全图扫描
                             continue;
                         }
                         ruleTargets = specificIds;
                     }
 
-                    var service = new CheckPipeService(doc.Database, doc.Editor, activeRule);
-                    service.Run(activeRule.RuleName ?? CadConfig.TaskNames.FlowArrow, true, ruleTargets);
+                    CollectPipeHandles(ruleTargets);
+
+                    if (checkVisible)
+                    {
+                        var service = new CheckPipeService(doc.Database, doc.Editor, activeRule);
+                        service.Run(activeRule.RuleName ?? CadConfig.TaskNames.FlowArrow, true, ruleTargets);
+                    }
+                    else
+                    {
+                        activeRule.CheckIncremental(ruleTargets, session?.GetRuleIssueDictionary(activeRule.RuleId), null);
+                    }
                     anyRuleRefreshed = true;
                 }
+            }
+            else if (attrVisible && !checkVisible)
+            {
+                // 仅打开了属性编辑面板而未跑过核查规则时，按需增量刷新文字标注缓存以确保 PIPEATTR 实时同步（BUG-20）
+                var matchSvc = new MatchGroupService(doc.Database, null) { SuppressBlockingDialog = true };
+                matchSvc.CheckIncremental(validIds);
+                anyRuleRefreshed = true;
+            }
 
-                // 通知侧边属性编辑面板（PIPEATTR）等跨面板订阅者同步刷新最新 CAD 编辑成果（BUG-18）
-                if (anyRuleRefreshed)
-                {
-                    DocumentSessionManager.RaiseSessionDataChanged(doc.Database, "CAD:IncrementalRefresh");
-                }
+            // 通知侧边属性编辑面板（PIPEATTR）等跨面板订阅者同步刷新最新 CAD 编辑 / 原生 Undo/Redo 成果（BUG-18 & BUG-20）
+            if (anyRuleRefreshed || isStructuralChange)
+            {
+                DocumentSessionManager.RaiseSessionDataChanged(
+                    doc.Database,
+                    "CAD:IncrementalRefresh",
+                    affectedPipeHandles: (!isStructuralChange && affectedPipeHandles.Count > 0) ? affectedPipeHandles.ToList() : null,
+                    isStructuralChange: isStructuralChange);
             }
         }
 

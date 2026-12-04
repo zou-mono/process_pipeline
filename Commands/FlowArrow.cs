@@ -930,7 +930,8 @@ namespace process_pipeline.Commands
 
             if (session?.DatasetContext != null)
             {
-                HomologousPipeBinder.EnsureHomologousPreviousEnriched(_db, session.DatasetContext, forceRebind: true);
+                // BUG-20 性能优化：翻转流向或旋转箭头不改动上版数据，forceRebind=false 复用缓存（若磁盘上版有更新仍自动重载）
+                HomologousPipeBinder.EnsureHomologousPreviousEnriched(_db, session.DatasetContext, forceRebind: false);
             }
 
             Dictionary<ObjectId, ArrowCacheInfo> arrowData = ArrowCacheManager.GetOrBuildCache(_db);

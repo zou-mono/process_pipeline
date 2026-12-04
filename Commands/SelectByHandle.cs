@@ -122,7 +122,9 @@ namespace process_pipeline.Commands
                 bool hasExtents = false;
                 bool hasValidEntity = false;
 
-                using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(Db))
+                using (bZoomToExtent
+                    ? WorkbenchXrefManager.AcquireDocumentLockIfNeeded(Db)
+                    : WorkbenchXrefManager.AcquireReadDocumentLockIfNeeded(Db))
                 {
                     using (OpenCloseTransaction tr = Db.TransactionManager.StartOpenCloseTransaction())
                     {

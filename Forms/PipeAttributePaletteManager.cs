@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
@@ -20,6 +21,7 @@ namespace process_pipeline.Forms
             new Lazy<PipeAttributePaletteManager>(() => new PipeAttributePaletteManager());
 
         public static PipeAttributePaletteManager Instance => _instance.Value;
+        public static bool IsCreatedAndVisible => _instance.IsValueCreated && _instance.Value.IsVisible;
 
         private static readonly Guid PaletteGuid = new Guid("d4c72e18-5a4b-4f93-9c12-8b3a6e7f1042");
 
@@ -29,13 +31,16 @@ namespace process_pipeline.Forms
         private Database _pendingActivatedDb;
         private bool _isPendingActivateIdleHooked;
         private bool _pendingSessionRefreshQueued;
+        private readonly HashSet<string> _pendingAffectedHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private bool _pendingForceFullRefresh;
+        private string _pendingRefreshReason = string.Empty;
         private bool _disposed;
 
         private PipeAttributePaletteManager()
         {
             try
             {
-                DocumentSessionManager.SessionDataChanged += OnSessionDataChanged;
+                DocumentSessionManager.SessionDataChangedDetailed += OnSessionDataChangedDetailed;
                 if (AcadApp.DocumentManager != null)
                 {
                     AcadApp.DocumentManager.DocumentActivated += OnDocumentActivated;
@@ -63,6 +68,7 @@ namespace process_pipeline.Forms
 
             EnsurePaletteCreated();
             _listeningDoc = doc;
+            process_pipeline.Utils.PaletteRefreshManager.EnsureSharedListening(doc);
 
             LoadForDatabase(doc.Database);
 
@@ -185,7 +191,11 @@ namespace process_pipeline.Forms
             }
         }
 
-        private void OnSessionDataChanged(Database changedDb, string reason)
+        private void OnSessionDataChangedDetailed(
+            Database changedDb,
+            string reason,
+            System.Collections.Generic.IReadOnlyCollection<string> affectedPipeHandles,
+            bool isStructuralChange)
         {
             try
             {
@@ -199,6 +209,21 @@ namespace process_pipeline.Forms
                 if (activeDoc?.Database == null || !WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, changedDb))
                     return;
 
+                // 合并短时间内连续到达的多个会话变更通知，避免同一操作触发 2~3 次重复刷新（BUG-20）
+                _pendingRefreshReason = reason ?? string.Empty;
+                if (isStructuralChange || affectedPipeHandles == null || affectedPipeHandles.Count == 0)
+                {
+                    _pendingForceFullRefresh = true;
+                }
+                else
+                {
+                    foreach (string h in affectedPipeHandles)
+                    {
+                        if (!string.IsNullOrWhiteSpace(h))
+                            _pendingAffectedHandles.Add(h.Trim());
+                    }
+                }
+
                 if (_pendingSessionRefreshQueued)
                     return;
 
@@ -206,11 +231,20 @@ namespace process_pipeline.Forms
                 _control.Dispatcher.BeginInvoke(new Action(() =>
                 {
                     _pendingSessionRefreshQueued = false;
+                    bool forceFull = _pendingForceFullRefresh;
+                    string mergedReason = _pendingRefreshReason;
+                    System.Collections.Generic.List<string> mergedHandles = !forceFull && _pendingAffectedHandles.Count > 0
+                        ? new System.Collections.Generic.List<string>(_pendingAffectedHandles)
+                        : null;
+                    _pendingForceFullRefresh = false;
+                    _pendingAffectedHandles.Clear();
+                    _pendingRefreshReason = string.Empty;
+
                     try
                     {
                         if (IsVisible && _control != null && !changedDb.IsDisposed)
                         {
-                            _control.ViewModel?.HandleExternalSessionDataChanged(changedDb, reason);
+                            _control.ViewModel?.HandleExternalSessionDataChanged(changedDb, mergedReason, mergedHandles, forceFull);
                         }
                     }
                     catch (Exception ex)
@@ -236,6 +270,7 @@ namespace process_pipeline.Forms
                     return;
 
                 _listeningDoc = e.Document;
+                process_pipeline.Utils.PaletteRefreshManager.EnsureSharedListening(e.Document);
                 // 严禁在 DocumentActivated 同步回调（图纸 OPEN 中途）内执行重型数据库扫描与外部 ReadDwgFile，
                 // 统一推迟至 Application.Idle 空闲帧安全加载，彻底避免打开新 DWG 时与宿主 MDI 初始化死锁卡死
                 ScheduleDeferredLoadOnIdle(e.Document.Database);
@@ -345,7 +380,7 @@ namespace process_pipeline.Forms
                     AcadApp.Idle -= OnIdleLoadActivatedDocument;
                 }
                 _pendingActivatedDb = null;
-                DocumentSessionManager.SessionDataChanged -= OnSessionDataChanged;
+                DocumentSessionManager.SessionDataChangedDetailed -= OnSessionDataChangedDetailed;
                 if (AcadApp.DocumentManager != null)
                 {
                     AcadApp.DocumentManager.DocumentActivated -= OnDocumentActivated;

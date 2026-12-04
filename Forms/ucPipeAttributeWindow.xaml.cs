@@ -1533,6 +1533,36 @@ namespace process_pipeline.Forms
             private set => SetField(ref _selectedTreeNode, value);
         }
 
+        private NativeUndoTimelineState _subscribedTimeline;
+
+        private void EnsureTimelineSubscribed(DocumentCheckSession session)
+        {
+            var next = session?.NativeUndoTimeline;
+            if (ReferenceEquals(_subscribedTimeline, next))
+                return;
+
+            if (_subscribedTimeline != null)
+            {
+                _subscribedTimeline.StateChanged -= OnNativeTimelineStateChanged;
+            }
+            _subscribedTimeline = next;
+            if (_subscribedTimeline != null)
+            {
+                _subscribedTimeline.StateChanged += OnNativeTimelineStateChanged;
+            }
+        }
+
+        private void OnNativeTimelineStateChanged(object sender, EventArgs e)
+        {
+            var disp = System.Windows.Application.Current?.Dispatcher;
+            if (disp != null && !disp.CheckAccess())
+            {
+                disp.BeginInvoke(new Action(NotifyUndoRedoCommandsCanExecute));
+                return;
+            }
+            NotifyUndoRedoCommandsCanExecute();
+        }
+
         public void LoadFromDatabase(
             Database db,
             Database explicitTemplateDb = null,
@@ -1549,11 +1579,13 @@ namespace process_pipeline.Forms
             _explicitTemplateDwgPath = explicitTemplateDwgPath;
             if (db == null)
             {
+                EnsureTimelineSubscribed(null);
                 LoadSnapshot(new PipeAttributeSnapshot(), preserveSelectedHandle: false);
                 return;
             }
 
-            var session = DocumentSessionManager.TryGetSession(db);
+            var session = DocumentSessionManager.GetOrCreateSession(db);
+            EnsureTimelineSubscribed(session);
             var snapshot = PipeAttributeAggregator.BuildAggregatedSnapshot(
                 db,
                 session,
@@ -1969,10 +2001,16 @@ namespace process_pipeline.Forms
         }
 
         /// <summary>
-        /// 响应主核查窗口会话级变更事件（核查刷新、右键就地修复或 Undo/Redo）：
-        /// 重新按最新共享准备层汇总全部管线属性，同时保留用户当前已手工修改的字段值不被覆盖。
+        /// 响应主核查窗口会话级变更事件（核查刷新、右键就地修复或原生 CAD Undo/Redo）：
+        /// 1. 若仅涉及少量既有管线的非结构变更（如修改文字标注、关联/解除标注、流向翻转），走毫秒级原地热刷新，不重建整棵树；
+        /// 2. 涉及结构变更（新增/删除/撤销新建管线或 ws 块）或未知句柄时自动回退全量汇总，确保零漏检；
+        /// 3. 始终保留用户对未建块管线的手工编辑不被覆盖（BUG-20）。
         /// </summary>
-        public void HandleExternalSessionDataChanged(Database changedDb, string reason = null)
+        public void HandleExternalSessionDataChanged(
+            Database changedDb,
+            string reason = null,
+            IReadOnlyCollection<string> affectedPipeHandles = null,
+            bool forceFullReload = false)
         {
             if (changedDb == null || changedDb.IsDisposed || _isInternalSessionMutation)
                 return;
@@ -1980,7 +2018,54 @@ namespace process_pipeline.Forms
             if (_activeDatabase != null && !WorkbenchXrefManager.IsSameDatabase(_activeDatabase, changedDb))
                 return;
 
+            if (!forceFullReload &&
+                _snapshot != null &&
+                affectedPipeHandles != null &&
+                affectedPipeHandles.Count > 0 &&
+                PipeAttributeAggregator.TryRefreshRecordsInPlace(
+                    changedDb,
+                    _snapshot,
+                    affectedPipeHandles,
+                    DocumentSessionManager.TryGetSession(changedDb),
+                    _preservedManualEdits,
+                    out bool anyGroupChanged,
+                    out List<PipeAttributeRecord> refreshedRecords))
+            {
+                if (anyGroupChanged)
+                {
+                    RebuildFilteredTree(preserveSelectedHandle: true);
+                }
+                else
+                {
+                    // 原地同步左侧树节点后缀与右侧属性表（若当前正选中被改管线）
+                    var refreshedSet = new HashSet<string>(
+                        refreshedRecords.Select(r => r.PipeHandle),
+                        StringComparer.OrdinalIgnoreCase);
+                    bool selectedAffected = _selectedPipeNodes.Any(n =>
+                        n?.Record != null && refreshedSet.Contains(n.Record.PipeHandle));
+                    foreach (var grp in TreeNodes)
+                    {
+                        if (grp?.Children == null) continue;
+                        foreach (var child in grp.Children)
+                        {
+                            if (child?.Record != null && refreshedSet.Contains(child.Record.PipeHandle))
+                            {
+                                child.RefreshRecordMetadata();
+                            }
+                        }
+                    }
+                    if (selectedAffected)
+                    {
+                        RebuildAttributeRowsForSelection();
+                    }
+                    UpdateStatusSummaryText();
+                }
+                NotifyUndoRedoCommandsCanExecute();
+                return;
+            }
+
             LoadFromDatabase(changedDb, _explicitTemplateDb, _explicitTemplateDwgPath, preserveSelectedHandle: true);
+            NotifyUndoRedoCommandsCanExecute();
         }
 
         public void LoadSnapshot(PipeAttributeSnapshot snapshot, bool preserveSelectedHandle = false)
@@ -2424,7 +2509,7 @@ namespace process_pipeline.Forms
 
             if (affectedRecords.Count > 0)
             {
-                // 策略 A：对于图纸上已存在绑定 ws 块的管线，修改确认后立即实时同步写回图纸属性块（并纳入 Ctrl+Z 撤销栈）
+                // 策略 A：对于图纸上已存在绑定 ws 块的管线，修改确认后立即实时同步写回图纸属性块（并纳入原生 CAD Undo 单轨时间轴）
                 Database targetDb = _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
                 var boundRecords = affectedRecords.Where(r => r.HasBoundBlock).ToList();
                 string syncStatusMessage = null;
@@ -2432,8 +2517,6 @@ namespace process_pipeline.Forms
                 {
                     try
                     {
-                        _isInternalSessionMutation = true;
-                        var session = DocumentSessionManager.GetOrCreateSession(targetDb);
                         var op = new UpsertPipeAttributeBlockOperation(
                             targetDb,
                             boundRecords,
@@ -2442,8 +2525,26 @@ namespace process_pipeline.Forms
                                 : $"批量同步更新 {boundRecords.Count} 条管线属性 {tag}={displayVal}",
                             explicitTemplateDb: _explicitTemplateDb,
                             explicitTemplateDwgPath: _explicitTemplateDwgPath);
-                        session.UndoRedoManager.ExecuteOperation(op);
-                        syncStatusMessage = $"已实时更新 {boundRecords.Count} 个图纸 ws 属性块（{tag}={displayVal}）";
+
+                        _isInternalSessionMutation = true;
+                        bool dispatched = CadNativeUndoBridge.ExecuteOperation(
+                            targetDb,
+                            op,
+                            onAfterExecuted: () =>
+                            {
+                                // 已持久化写入图纸 ws 块（含 PIPE_ATTR_STATE），清除对应内存覆盖确保 CAD 原生 Undo/Redo 能准确回滚（BUG-20）
+                                foreach (var br in boundRecords)
+                                {
+                                    ClearManualEdit(br.PipeHandle);
+                                }
+                                StatusSummaryText = $"已实时更新 {boundRecords.Count} 个图纸 ws 属性块（{tag}={displayVal}）";
+                                NotifyUndoRedoCommandsCanExecute();
+                            },
+                            onBusyBlocked: msg => StatusSummaryText = msg);
+                        if (dispatched)
+                        {
+                            syncStatusMessage = $"已实时更新 {boundRecords.Count} 个图纸 ws 属性块（{tag}={displayVal}）";
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -2636,7 +2737,6 @@ namespace process_pipeline.Forms
             try
             {
                 _isInternalSessionMutation = true;
-                var session = DocumentSessionManager.GetOrCreateSession(targetDb);
                 var op = new UnlinkPipeTextAnnotationOperation(
                     new[] { rec.PipeId },
                     (touchedIds, isUndo) =>
@@ -2648,7 +2748,16 @@ namespace process_pipeline.Forms
                         }
                     },
                     targetDatabase: targetDb);
-                session.UndoRedoManager.ExecuteOperation(op);
+                CadNativeUndoBridge.ExecuteOperation(
+                    targetDb,
+                    op,
+                    onAfterExecuted: () =>
+                    {
+                        RefreshCurrentDatabase();
+                        StatusSummaryText = $"已解除管线 [{rec.PipeHandle}] 的关联标注";
+                        NotifyUndoRedoCommandsCanExecute();
+                    },
+                    onBusyBlocked: msg => StatusSummaryText = msg);
             }
             catch (Exception ex)
             {
@@ -2659,14 +2768,11 @@ namespace process_pipeline.Forms
             {
                 _isInternalSessionMutation = false;
             }
-
-            RefreshCurrentDatabase();
-            StatusSummaryText = $"已解除管线 [{rec.PipeHandle}] 的关联标注";
         }
 
         /// <summary>
         /// 解除当前选中管线的持久化流向箭头关联（清除 PIPE_FLOW_ARROW XData），
-        /// 纳入 Ctrl+Z 撤销栈并双向同步刷新属性面板与主核查面板（BUG-16）。
+        /// 纳入原生 CAD Undo 单轨时间轴并双向同步刷新属性面板与主核查面板（BUG-16 & BUG-20）。
         /// </summary>
         public void UnlinkSelectedPipeFlowArrow()
         {
@@ -2684,7 +2790,6 @@ namespace process_pipeline.Forms
             try
             {
                 _isInternalSessionMutation = true;
-                var session = DocumentSessionManager.GetOrCreateSession(targetDb);
                 var op = new UnlinkPipeFlowArrowOperation(
                     new[] { rec.PipeId },
                     (touchedIds, isUndo) =>
@@ -2696,7 +2801,16 @@ namespace process_pipeline.Forms
                         }
                     },
                     targetDatabase: targetDb);
-                session.UndoRedoManager.ExecuteOperation(op);
+                CadNativeUndoBridge.ExecuteOperation(
+                    targetDb,
+                    op,
+                    onAfterExecuted: () =>
+                    {
+                        RefreshCurrentDatabase();
+                        StatusSummaryText = $"已解除管线 [{rec.PipeHandle}] 的关联流向箭头";
+                        NotifyUndoRedoCommandsCanExecute();
+                    },
+                    onBusyBlocked: msg => StatusSummaryText = msg);
             }
             catch (Exception ex)
             {
@@ -2707,9 +2821,6 @@ namespace process_pipeline.Forms
             {
                 _isInternalSessionMutation = false;
             }
-
-            RefreshCurrentDatabase();
-            StatusSummaryText = $"已解除管线 [{rec.PipeHandle}] 的关联流向箭头";
         }
 
         private static string FormatOriginalAutoNote(string tag, string originalAutoValue, PipeAttributeFieldState originalAutoState)
@@ -2808,14 +2919,24 @@ namespace process_pipeline.Forms
             try
             {
                 _isInternalSessionMutation = true;
-                var session = DocumentSessionManager.GetOrCreateSession(targetDb);
                 var op = new UpsertPipeAttributeBlockOperation(
                     targetDb,
                     boundRecords,
                     description: $"{actionLabel} ({tag})",
                     explicitTemplateDb: _explicitTemplateDb,
                     explicitTemplateDwgPath: _explicitTemplateDwgPath);
-                session.UndoRedoManager.ExecuteOperation(op);
+                CadNativeUndoBridge.ExecuteOperation(
+                    targetDb,
+                    op,
+                    onAfterExecuted: () =>
+                    {
+                        foreach (var br in boundRecords)
+                        {
+                            ClearManualEdit(br.PipeHandle);
+                        }
+                        NotifyUndoRedoCommandsCanExecute();
+                    },
+                    onBusyBlocked: msg => StatusSummaryText = msg);
             }
             catch (Exception ex)
             {
@@ -2896,7 +3017,6 @@ namespace process_pipeline.Forms
             try
             {
                 _isInternalSessionMutation = true;
-                var session = DocumentSessionManager.GetOrCreateSession(targetDb);
                 var op = new UpsertPipeAttributeBlockOperation(
                     targetDb,
                     targets,
@@ -2909,10 +3029,24 @@ namespace process_pipeline.Forms
                             RecalculateRecordGroupState(rec);
                         }
                     });
-                session.UndoRedoManager.ExecuteOperation(op);
-                RebuildFilteredTree(preserveSelectedHandle: true);
-                StatusSummaryText = $"已生成/更新 {targets.Count} 条管线的 ws 属性块（支持 Ctrl+Z 撤销）";
-                return true;
+                bool dispatched = CadNativeUndoBridge.ExecuteOperation(
+                    targetDb,
+                    op,
+                    onAfterExecuted: () =>
+                    {
+                        foreach (var rec in targets)
+                        {
+                            if (rec.HasBoundBlock)
+                            {
+                                ClearManualEdit(rec.PipeHandle);
+                            }
+                        }
+                        RebuildFilteredTree(preserveSelectedHandle: true);
+                        StatusSummaryText = $"已生成/更新 {targets.Count} 条管线的 ws 属性块（支持 Ctrl+Z 撤销）";
+                        NotifyUndoRedoCommandsCanExecute();
+                    },
+                    onBusyBlocked: msg => StatusSummaryText = msg);
+                return dispatched;
             }
             catch (Exception ex)
             {
@@ -2964,11 +3098,16 @@ namespace process_pipeline.Forms
 
             try
             {
-                var session = DocumentSessionManager.GetOrCreateSession(targetDb);
                 var op = new ResetAttributeBlockColorsOperation(targetDb, blockIds, description);
-                session.UndoRedoManager.ExecuteOperation(op);
-                StatusSummaryText = $"已将 {blockIds.Count} 个 ws 属性块恢复为标准随层色 (ByLayer)（支持 Ctrl+Z 撤销）";
-                return true;
+                return CadNativeUndoBridge.ExecuteOperation(
+                    targetDb,
+                    op,
+                    onAfterExecuted: () =>
+                    {
+                        StatusSummaryText = $"已将 {blockIds.Count} 个 ws 属性块恢复为标准随层色 (ByLayer)（支持 Ctrl+Z 撤销）";
+                        NotifyUndoRedoCommandsCanExecute();
+                    },
+                    onBusyBlocked: msg => StatusSummaryText = msg);
             }
             catch (Exception ex)
             {
@@ -2980,35 +3119,60 @@ namespace process_pipeline.Forms
         private bool CanExecuteUndo()
         {
             Database targetDb = _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
-            return targetDb != null && DocumentSessionManager.TryGetSession(targetDb)?.UndoRedoManager?.CanUndo == true;
+            if (targetDb == null)
+                return false;
+
+            if (CadNativeUndoBridge.IsNativeUndoActive(targetDb))
+            {
+                var timeline = DocumentSessionManager.TryGetSession(targetDb)?.NativeUndoTimeline;
+                return timeline == null || timeline.CanNativeUndo || true;
+            }
+
+            return DocumentSessionManager.TryGetSession(targetDb)?.UndoRedoManager?.CanUndo == true;
         }
 
         private bool CanExecuteRedo()
         {
             Database targetDb = _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
-            return targetDb != null && DocumentSessionManager.TryGetSession(targetDb)?.UndoRedoManager?.CanRedo == true;
+            if (targetDb == null)
+                return false;
+
+            if (CadNativeUndoBridge.IsNativeUndoActive(targetDb))
+            {
+                return DocumentSessionManager.TryGetSession(targetDb)?.NativeUndoTimeline?.CanNativeRedo == true;
+            }
+
+            return DocumentSessionManager.TryGetSession(targetDb)?.UndoRedoManager?.CanRedo == true;
         }
 
         private void ExecuteUndo()
         {
             Database targetDb = _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
-            var mgr = targetDb != null ? DocumentSessionManager.TryGetSession(targetDb)?.UndoRedoManager : null;
-            if (mgr == null || !mgr.CanUndo)
+            if (targetDb == null)
                 return;
 
-            mgr.Undo();
-            RefreshCurrentDatabase();
+            CadNativeUndoBridge.RequestUndo(
+                targetDb,
+                onBusyBlocked: msg => StatusSummaryText = msg,
+                onLocalUndone: _ => RefreshCurrentDatabase());
         }
 
         private void ExecuteRedo()
         {
             Database targetDb = _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
-            var mgr = targetDb != null ? DocumentSessionManager.TryGetSession(targetDb)?.UndoRedoManager : null;
-            if (mgr == null || !mgr.CanRedo)
+            if (targetDb == null)
                 return;
 
-            mgr.Redo();
-            RefreshCurrentDatabase();
+            CadNativeUndoBridge.RequestRedo(
+                targetDb,
+                onBusyBlocked: msg => StatusSummaryText = msg,
+                onLocalRedone: _ => RefreshCurrentDatabase());
+        }
+
+        private void NotifyUndoRedoCommandsCanExecute()
+        {
+            (UndoCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (RedoCommand as RelayCommand)?.RaiseCanExecuteChanged();
         }
 
         private void UpdateStatusSummaryText()
@@ -3068,7 +3232,9 @@ namespace process_pipeline.Forms
             _isSyncingTreeToCad = true;
             try
             {
-                using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(doc.Database))
+                using (zoomToExtents
+                    ? WorkbenchXrefManager.AcquireDocumentLockIfNeeded(doc.Database)
+                    : WorkbenchXrefManager.AcquireReadDocumentLockIfNeeded(doc.Database))
                 {
                     // 1. 仅高亮主目标管线本体（不再给 ws 块叠加核查风绿色外框与 [句柄] 徽章，避免遮挡 ws 块自身四色文字）
                     var issuePreview = new CheckIssueItem
@@ -4027,6 +4193,20 @@ namespace process_pipeline.Forms
                 IndicatorVisibility = Visibility.Collapsed,
                 NodeToolTip = $"管线 [{record.PipeHandle}] · {record.LayerName}\n长度：{record.GeometryLengthMeters:0.00} m\n块状态：{blockDesc}"
             };
+        }
+
+        public void RefreshRecordMetadata()
+        {
+            if (Record == null)
+                return;
+
+            string blockDesc = Record.HasBoundBlock ? $"已绑定 ws 块 [{Record.BlockHandle}]" : "尚未生成 ws 属性块";
+            GroupState = Record.GroupState;
+            Title = Record.TreeNodeDisplayText;
+            NodeToolTip = $"管线 [{Record.PipeHandle}] · {Record.LayerName}\n长度：{Record.GeometryLengthMeters:0.00} m\n块状态：{blockDesc}";
+            OnPropertyChanged(nameof(GroupState));
+            OnPropertyChanged(nameof(Title));
+            OnPropertyChanged(nameof(NodeToolTip));
         }
 
         private static PipeAttrTreeNodeVm CreatePlaceholderNode(PipeAttrTreeNodeVm parentGroup)

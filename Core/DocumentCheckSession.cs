@@ -118,9 +118,14 @@ namespace process_pipeline.Core
         }
 
         /// <summary>
-        /// 当前文档专属的混合撤销/重做管理器（Commit 4.1）。
+        /// 当前文档专属的混合撤销/重做管理器（无头/离线库兜底，Commit 4.1）。
         /// </summary>
         public HybridUndoRedoManager UndoRedoManager { get; } = new HybridUndoRedoManager();
+
+        /// <summary>
+        /// 当前文档与 AutoCAD 原生 Undo/Redo 单轨融合的时间轴与非持久化序号状态（BUG-20）。
+        /// </summary>
+        public NativeUndoTimelineState NativeUndoTimeline { get; } = new NativeUndoTimelineState();
 
         /// <summary>
         /// 当前文档动态维护任务专属的角色血缘表、执行器、初始规划长度快照与全链路审计日志（Stage 8 Commit 8.9）。
@@ -584,6 +589,7 @@ namespace process_pipeline.Core
             LastSelectedIssueIds.Clear();
             LastPrimarySelectedIssueId = null;
             UndoRedoManager.Clear();
+            NativeUndoTimeline.Clear();
         }
     }
 
@@ -660,10 +666,35 @@ namespace process_pipeline.Core
         /// </summary>
         public static event Action<AcadDb.Database, string> SessionDataChanged;
 
-        internal static void RaiseSessionDataChanged(AcadDb.Database db, string reason)
+        /// <summary>
+        /// 带局部影响管线句柄集合与结构变更标识的精细会话变更事件（供侧边属性面板实现毫秒级原地热刷新，BUG-20）。
+        /// </summary>
+        public static event Action<AcadDb.Database, string, IReadOnlyCollection<string>, bool> SessionDataChangedDetailed;
+
+        /// <summary>
+        /// 单调递增广播计数（供 CadNativeUndoBridge 判断操作内部是否已广播过精细变更，避免重复通知）。
+        /// </summary>
+        internal static long BroadcastSequence { get; private set; }
+
+        internal static void RaiseSessionDataChanged(
+            AcadDb.Database db,
+            string reason,
+            IReadOnlyCollection<string> affectedPipeHandles = null,
+            bool isStructuralChange = false)
         {
             if (db == null)
                 return;
+
+            BroadcastSequence++;
+
+            try
+            {
+                SessionDataChangedDetailed?.Invoke(db, reason ?? string.Empty, affectedPipeHandles, isStructuralChange);
+            }
+            catch (Exception ex)
+            {
+                NLog.LogManager.GetCurrentClassLogger().Warn(ex, "DocumentSessionManager.SessionDataChangedDetailed 广播回调异常");
+            }
 
             try
             {

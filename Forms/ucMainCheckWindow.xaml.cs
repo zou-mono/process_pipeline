@@ -434,7 +434,7 @@ namespace process_pipeline.Forms
             {
                 if (e.Key == Key.Z)
                 {
-                    if (_vm.ActiveUndoRedoManager.CanUndo)
+                    if (_vm.CanUndo)
                     {
                         _vm.ExecuteUndo();
                     }
@@ -442,7 +442,7 @@ namespace process_pipeline.Forms
                 }
                 else if (e.Key == Key.Y)
                 {
-                    if (_vm.ActiveUndoRedoManager.CanRedo)
+                    if (_vm.CanRedo)
                     {
                         _vm.ExecuteRedo();
                     }
@@ -671,8 +671,10 @@ namespace process_pipeline.Forms
             _grid = grid;
         }
 
+        private NativeUndoTimelineState _subscribedNativeUndoTimeline;
+
         /// <summary>
-        /// 获取当前活动文档会话的混合撤销/重做管理器（若在非活动文档或示例模式下则回退至本地管理器）。
+        /// 获取当前活动文档会话的混合撤销/重做管理器（无头/离线库兜底，交互模式下由原生时间轴统一承载）。
         /// </summary>
         public HybridUndoRedoManager ActiveUndoRedoManager
         {
@@ -683,8 +685,112 @@ namespace process_pipeline.Forms
                     : DocumentSessionManager.GetActiveSession();
                 var mgr = session?.UndoRedoManager ?? _fallbackUndoRedoManager;
                 EnsureUndoRedoManagerSubscribed(mgr);
+                EnsureNativeTimelineSubscribed(session?.NativeUndoTimeline);
                 return mgr;
             }
+        }
+
+        private AcadDb.Database ResolveEffectiveDatabase()
+        {
+            return _activeDatabase ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+        }
+
+        private NativeUndoTimelineState ActiveNativeUndoTimeline
+        {
+            get
+            {
+                var db = ResolveEffectiveDatabase();
+                var session = db != null ? DocumentSessionManager.TryGetSession(db) : DocumentSessionManager.GetActiveSession();
+                var timeline = session?.NativeUndoTimeline;
+                EnsureNativeTimelineSubscribed(timeline);
+                return timeline;
+            }
+        }
+
+        public bool CanUndo
+        {
+            get
+            {
+                var db = ResolveEffectiveDatabase();
+                if (CadNativeUndoBridge.IsNativeUndoActive(db))
+                {
+                    var timeline = ActiveNativeUndoTimeline;
+                    return timeline == null || timeline.CanNativeUndo || true;
+                }
+                return ActiveUndoRedoManager.CanUndo;
+            }
+        }
+
+        public bool CanRedo
+        {
+            get
+            {
+                var db = ResolveEffectiveDatabase();
+                if (CadNativeUndoBridge.IsNativeUndoActive(db))
+                {
+                    return ActiveNativeUndoTimeline?.CanNativeRedo == true;
+                }
+                return ActiveUndoRedoManager.CanRedo;
+            }
+        }
+
+        private string NextUndoDisplayDescription
+        {
+            get
+            {
+                var db = ResolveEffectiveDatabase();
+                if (CadNativeUndoBridge.IsNativeUndoActive(db))
+                {
+                    string desc = ActiveNativeUndoTimeline?.NextNativeUndoDescription;
+                    return !string.IsNullOrWhiteSpace(desc) ? desc : "上一步 CAD / 核查操作";
+                }
+                return ActiveUndoRedoManager.NextUndoDescription;
+            }
+        }
+
+        private string NextRedoDisplayDescription
+        {
+            get
+            {
+                var db = ResolveEffectiveDatabase();
+                if (CadNativeUndoBridge.IsNativeUndoActive(db))
+                {
+                    return ActiveNativeUndoTimeline?.NextNativeRedoDescription ?? string.Empty;
+                }
+                return ActiveUndoRedoManager.NextRedoDescription;
+            }
+        }
+
+        private void EnsureNativeTimelineSubscribed(NativeUndoTimelineState timeline)
+        {
+            if (timeline == null || ReferenceEquals(_subscribedNativeUndoTimeline, timeline))
+                return;
+
+            if (_subscribedNativeUndoTimeline != null)
+            {
+                _subscribedNativeUndoTimeline.StateChanged -= OnUndoRedoManagerStateChanged;
+            }
+
+            _subscribedNativeUndoTimeline = timeline;
+            _subscribedNativeUndoTimeline.StateChanged += OnUndoRedoManagerStateChanged;
+        }
+
+        private bool DispatchUndoableOperation(
+            AcadDb.Database explicitDb,
+            IUserOperation op,
+            Action onAfterExecuted = null)
+        {
+            var targetDb = explicitDb ?? ResolveEffectiveDatabase();
+            _lastUndoRedoTimestampUtc = DateTime.UtcNow;
+            return CadNativeUndoBridge.ExecuteOperation(
+                targetDb,
+                op,
+                onAfterExecuted: () =>
+                {
+                    onAfterExecuted?.Invoke();
+                    NotifyUndoRedoStateChanged();
+                },
+                onBusyBlocked: msg => StatusText = msg);
         }
 
         private void EnsureUndoRedoManagerSubscribed(HybridUndoRedoManager mgr)
@@ -1040,8 +1146,8 @@ namespace process_pipeline.Forms
             ToggleSurveyXrefAttachCommand = new RelayCommand(_ => ExecuteToggleSingleReferenceXrefAttach(isPreviousData: false));
             TogglePreviousXrefVisibleCommand = new RelayCommand(_ => ExecuteToggleSingleReferenceXrefVisibility(isPreviousData: true));
             ToggleSurveyXrefVisibleCommand = new RelayCommand(_ => ExecuteToggleSingleReferenceXrefVisibility(isPreviousData: false));
-            UndoCommand = new RelayCommand(_ => ExecuteUndo(), _ => ActiveUndoRedoManager.CanUndo);
-            RedoCommand = new RelayCommand(_ => ExecuteRedo(), _ => ActiveUndoRedoManager.CanRedo);
+            UndoCommand = new RelayCommand(_ => ExecuteUndo(), _ => CanUndo);
+            RedoCommand = new RelayCommand(_ => ExecuteRedo(), _ => CanRedo);
             CadSelectionChangedCommand = new RelayCommand(_ => OnImpliedSelectionChanged());
             ShowAllRowsCommand = new RelayCommand(_ => SetShowSelectedOnlyMode(false));
             ShowSelectedRowsCommand = new RelayCommand(_ => SetShowSelectedOnlyMode(true));
@@ -1241,7 +1347,7 @@ namespace process_pipeline.Forms
                 if (!ConfigManager.IsHeadlessOrSuppressedUi && !string.IsNullOrEmpty(doc.CommandInProgress))
                     return;
 
-                using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(doc.Database))
+                using (WorkbenchXrefManager.AcquireReadDocumentLockIfNeeded(doc.Database))
                 using (CadSelectionSyncBehavior.SuppressSyncScope())
                 {
                     GraphicManager.ClearAuxiliaryGraphics(doc);
@@ -1915,33 +2021,33 @@ namespace process_pipeline.Forms
         /// 右键菜单“撤销”项的动态标题（显示下一步即将撤销的具体动作描述）。
         /// </summary>
         public string UndoMenuHeader =>
-            ActiveUndoRedoManager.CanUndo
-                ? $"撤销：{ActiveUndoRedoManager.NextUndoDescription}"
-                : "撤销核查操作";
+            CanUndo && !string.IsNullOrWhiteSpace(NextUndoDisplayDescription)
+                ? $"撤销：{NextUndoDisplayDescription}"
+                : "撤销操作";
 
         /// <summary>
         /// 右键菜单“重做”项的动态标题（显示下一步即将重做的具体动作描述）。
         /// </summary>
         public string RedoMenuHeader =>
-            ActiveUndoRedoManager.CanRedo
-                ? $"重做：{ActiveUndoRedoManager.NextRedoDescription}"
-                : "重做核查操作";
+            CanRedo && !string.IsNullOrWhiteSpace(NextRedoDisplayDescription)
+                ? $"重做：{NextRedoDisplayDescription}"
+                : "重做操作";
 
         /// <summary>
         /// 顶部工具栏“撤销”按钮的双层卡片悬停提示文本。
         /// </summary>
         public string UndoToolTipText =>
-            ActiveUndoRedoManager.CanUndo
-                ? $"撤销核查操作 (Ctrl+Z)\n下一步撤销：{ActiveUndoRedoManager.NextUndoDescription}"
-                : "撤销核查操作 (Ctrl+Z)\n当前没有可撤销的核查操作";
+            CanUndo
+                ? $"撤销操作 (Ctrl+Z)\n下一步撤销：{NextUndoDisplayDescription}"
+                : "撤销操作 (Ctrl+Z)\n当前没有可撤销的操作";
 
         /// <summary>
         /// 顶部工具栏“重做”按钮的双层卡片悬停提示文本。
         /// </summary>
         public string RedoToolTipText =>
-            ActiveUndoRedoManager.CanRedo
-                ? $"重做核查操作 (Ctrl+Y)\n下一步重做：{ActiveUndoRedoManager.NextRedoDescription}"
-                : "重做核查操作 (Ctrl+Y)\n当前没有可重做的核查操作";
+            CanRedo
+                ? $"重做操作 (Ctrl+Y)\n下一步重做：{NextRedoDisplayDescription}"
+                : "重做操作 (Ctrl+Y)\n当前没有可重做的操作";
 
         /// <summary>
         /// 判断当前上下文（左侧选中树节点 + 当前右键目标行集合）是否应显示“标记为指定核查状态”菜单项：
@@ -3572,19 +3678,19 @@ namespace process_pipeline.Forms
                     RefreshFilter();
                     NotifyUndoRedoStateChanged();
                 });
-            _lastUndoRedoTimestampUtc = DateTime.UtcNow;
-            ActiveUndoRedoManager.ExecuteOperation(op);
-            NotifyUndoRedoStateChanged();
 
-            PipeRowVm firstLiveRow = ResolveLiveRow(targetRows[0], targetRows[0].SourceIssue) ?? targetRows[0];
-            if (targetRows.Count == 1)
+            DispatchUndoableOperation(ResolveEffectiveDatabase(), op, () =>
             {
-                StatusText = $"已将管线 [{firstLiveRow.Id}] 标记为：{firstLiveRow.Status}";
-            }
-            else
-            {
-                StatusText = $"已批量将 {targetRows.Count} 条管线标记为：{firstLiveRow.Status}";
-            }
+                PipeRowVm firstLiveRow = ResolveLiveRow(targetRows[0], targetRows[0].SourceIssue) ?? targetRows[0];
+                if (targetRows.Count == 1)
+                {
+                    StatusText = $"已将管线 [{firstLiveRow.Id}] 标记为：{firstLiveRow.Status}";
+                }
+                else
+                {
+                    StatusText = $"已批量将 {targetRows.Count} 条管线标记为：{firstLiveRow.Status}";
+                }
+            });
         }
 
         /// <summary>
@@ -3819,17 +3925,17 @@ namespace process_pipeline.Forms
                     }
                 });
 
-            ActiveUndoRedoManager.ExecuteOperation(op);
-            NotifyUndoRedoStateChanged();
-
-            if (batchItems.Count == 1)
+            DispatchUndoableOperation(ResolveEffectiveDatabase(), op, () =>
             {
-                StatusText = $"已绑定管线 [{validRows[0].Id}] 的 Group 与 XData，并归档至【已修复】";
-            }
-            else
-            {
-                StatusText = $"已批量绑定 {batchItems.Count} 组管线 Group 与 XData，并归档至【已修复】";
-            }
+                if (batchItems.Count == 1)
+                {
+                    StatusText = $"已绑定管线 [{validRows[0].Id}] 的 Group 与 XData，并归档至【已修复】";
+                }
+                else
+                {
+                    StatusText = $"已批量绑定 {batchItems.Count} 组管线 Group 与 XData，并归档至【已修复】";
+                }
+            });
         }
 
         // ============================================================
@@ -4496,28 +4602,25 @@ namespace process_pipeline.Forms
                 },
                 targetDatabase: targetDb);
 
-            HybridUndoRedoManager undoMgr = targetDb != null
-                ? DocumentSessionManager.GetOrCreateSession(targetDb).UndoRedoManager
-                : ActiveUndoRedoManager;
-            undoMgr.ExecuteOperation(op);
-            NotifyUndoRedoStateChanged();
-
-            string textDesc = string.IsNullOrWhiteSpace(op.LinkedTextDisplay)
-                ? $"[{op.LinkedTextHandle}]"
-                : $"[{op.LinkedTextHandle}] '{op.LinkedTextDisplay}'";
-
-            if (triggeredFromMaintRule)
+            DispatchUndoableOperation(targetDb, op, () =>
             {
-                StatusText = batchItems.Count == 1
-                    ? $"已关联管线 [{targetRows[0].Id}] 至共享文字标注 {textDesc}，并自动重算业务规则"
-                    : $"已批量关联 {batchItems.Count} 条管线至共享文字标注 {textDesc}，并自动重算业务规则";
-            }
-            else
-            {
-                StatusText = batchItems.Count == 1
-                    ? $"已关联管线 [{targetRows[0].Id}] 至共享文字标注 {textDesc}，并归档至【已修复】"
-                    : $"已批量关联 {batchItems.Count} 条管线至共享文字标注 {textDesc}，并归档至【已修复】";
-            }
+                string textDesc = string.IsNullOrWhiteSpace(op.LinkedTextDisplay)
+                    ? $"[{op.LinkedTextHandle}]"
+                    : $"[{op.LinkedTextHandle}] '{op.LinkedTextDisplay}'";
+
+                if (triggeredFromMaintRule)
+                {
+                    StatusText = batchItems.Count == 1
+                        ? $"已关联管线 [{targetRows[0].Id}] 至共享文字标注 {textDesc}，并自动重算业务规则"
+                        : $"已批量关联 {batchItems.Count} 条管线至共享文字标注 {textDesc}，并自动重算业务规则";
+                }
+                else
+                {
+                    StatusText = batchItems.Count == 1
+                        ? $"已关联管线 [{targetRows[0].Id}] 至共享文字标注 {textDesc}，并归档至【已修复】"
+                        : $"已批量关联 {batchItems.Count} 条管线至共享文字标注 {textDesc}，并归档至【已修复】";
+                }
+            });
         }
 
         /// <summary>
@@ -4559,21 +4662,15 @@ namespace process_pipeline.Forms
                         SyncRelatedMaintenanceRowsAfterPlanEdit(targetDb, touchedIds);
                     }
                     GraphicManager.ClearAuxiliaryGraphics();
-                    UpdateTreeCounts();
-                    RefreshFilter();
-                    NotifyUndoRedoStateChanged();
                 },
                 targetDatabase: targetDb);
 
-            HybridUndoRedoManager undoMgr = targetDb != null
-                ? DocumentSessionManager.GetOrCreateSession(targetDb).UndoRedoManager
-                : ActiveUndoRedoManager;
-            undoMgr.ExecuteOperation(op);
-            NotifyUndoRedoStateChanged();
-
-            StatusText = pipeIds.Count == 1
-                ? $"已解除管线 [{targetRows[0].Id}] 的关联标注并重新核查"
-                : $"已批量解除 {pipeIds.Count} 条管线的关联标注并重新核查";
+            DispatchUndoableOperation(targetDb, op, () =>
+            {
+                StatusText = pipeIds.Count == 1
+                    ? $"已解除管线 [{targetRows[0].Id}] 的关联标注并重新核查"
+                    : $"已批量解除 {pipeIds.Count} 条管线的关联标注并重新核查";
+            });
         }
 
         /// <summary>
@@ -4703,17 +4800,13 @@ namespace process_pipeline.Forms
                         SyncRelatedMaintenanceRowsAfterPlanEdit(targetDb, touchedIds);
                     }
                     GraphicManager.ClearAuxiliaryGraphics();
-                    UpdateTreeCounts();
-                    RefreshFilter();
-                    NotifyUndoRedoStateChanged();
                 },
                 targetDatabase: targetDb);
 
-            HybridUndoRedoManager undoMgr = DocumentSessionManager.GetOrCreateSession(targetDb).UndoRedoManager;
-            undoMgr.ExecuteOperation(op);
-            NotifyUndoRedoStateChanged();
-
-            StatusText = $"已将文字标注 [{op.TextHandle}] 修改为 '{op.NewText}' 并自动重新核查";
+            DispatchUndoableOperation(targetDb, op, () =>
+            {
+                StatusText = $"已将文字标注 [{op.TextHandle}] 修改为 '{op.NewText}' 并自动重新核查";
+            });
             return op;
         }
 
@@ -4752,21 +4845,15 @@ namespace process_pipeline.Forms
                         UpdateFromIssueItems(session.GetAllIssueItems(), isIncremental: true);
                     }
                     GraphicManager.ClearAuxiliaryGraphics();
-                    UpdateTreeCounts();
-                    RefreshFilter();
-                    NotifyUndoRedoStateChanged();
                 },
                 targetDatabase: targetDb);
 
-            HybridUndoRedoManager undoMgr = targetDb != null
-                ? DocumentSessionManager.GetOrCreateSession(targetDb).UndoRedoManager
-                : ActiveUndoRedoManager;
-            undoMgr.ExecuteOperation(op);
-            NotifyUndoRedoStateChanged();
-
-            StatusText = pipeIds.Count == 1
-                ? $"已解除管线 [{targetRows[0].Id}] 的关联流向箭头并重新核查"
-                : $"已批量解除 {pipeIds.Count} 条管线的关联流向箭头并重新核查";
+            DispatchUndoableOperation(targetDb, op, () =>
+            {
+                StatusText = pipeIds.Count == 1
+                    ? $"已解除管线 [{targetRows[0].Id}] 的关联流向箭头并重新核查"
+                    : $"已批量解除 {pipeIds.Count} 条管线的关联流向箭头并重新核查";
+            });
         }
 
         /// <summary>
@@ -5597,19 +5684,16 @@ namespace process_pipeline.Forms
                 },
                 targetDatabase: targetDb);
 
-            HybridUndoRedoManager undoMgr = targetDb != null
-                ? DocumentSessionManager.GetOrCreateSession(targetDb).UndoRedoManager
-                : ActiveUndoRedoManager;
-            undoMgr.ExecuteOperation(op);
-            NotifyUndoRedoStateChanged();
-
-            StatusText = batchItems.Count == 1
-                ? (isPureColorFix
-                    ? $"已修正管线 [{targetRows[0].Id}] 颜色为随层 ByLayer（[{targetLayerName}]），并归档至【已修复】"
-                    : $"已将管线 [{targetRows[0].Id}] 移入标准图层 [{targetLayerName}] 并设为随层 ByLayer，可继续执行图属标注核查")
-                : (isPureColorFix
-                    ? $"已批量修正 {batchItems.Count} 条管线颜色为随层 ByLayer（[{targetLayerName}]），并归档至【已修复】"
-                    : $"已批量将 {batchItems.Count} 条管线移入标准图层 [{targetLayerName}] 并设为随层 ByLayer");
+            DispatchUndoableOperation(targetDb, op, () =>
+            {
+                StatusText = batchItems.Count == 1
+                    ? (isPureColorFix
+                        ? $"已修正管线 [{targetRows[0].Id}] 颜色为随层 ByLayer（[{targetLayerName}]），并归档至【已修复】"
+                        : $"已将管线 [{targetRows[0].Id}] 移入标准图层 [{targetLayerName}] 并设为随层 ByLayer，可继续执行图属标注核查")
+                    : (isPureColorFix
+                        ? $"已批量修正 {batchItems.Count} 条管线颜色为随层 ByLayer（[{targetLayerName}]），并归档至【已修复】"
+                        : $"已批量将 {batchItems.Count} 条管线移入标准图层 [{targetLayerName}] 并设为随层 ByLayer");
+            });
         }
 
         private void ExecuteEraseSelectedPlanEntities()
@@ -5720,15 +5804,12 @@ namespace process_pipeline.Forms
                 },
                 targetDatabase: targetDb);
 
-            HybridUndoRedoManager undoMgr = targetDb != null
-                ? DocumentSessionManager.GetOrCreateSession(targetDb).UndoRedoManager
-                : ActiveUndoRedoManager;
-            undoMgr.ExecuteOperation(op);
-            NotifyUndoRedoStateChanged();
-
-            StatusText = batchItems.Count == 1
-                ? $"已删除异常图元 [{targetRows[0].Id}] 并归档至【已修复】（可按 Ctrl+Z 撤销恢复）"
-                : $"已批量删除 {batchItems.Count} 个异常图元并归档至【已修复】（可按 Ctrl+Z 撤销恢复）";
+            DispatchUndoableOperation(targetDb, op, () =>
+            {
+                StatusText = batchItems.Count == 1
+                    ? $"已删除异常图元 [{targetRows[0].Id}] 并归档至【已修复】（可按 Ctrl+Z 撤销恢复）"
+                    : $"已批量删除 {batchItems.Count} 个异常图元并归档至【已修复】（可按 Ctrl+Z 撤销恢复）";
+            });
         }
 
         /// <summary>
@@ -5811,18 +5892,17 @@ namespace process_pipeline.Forms
                     }
                 });
 
-            _lastUndoRedoTimestampUtc = DateTime.UtcNow;
-            ActiveUndoRedoManager.ExecuteOperation(op);
-            NotifyUndoRedoStateChanged();
-
-            if (batchItems.Count == 1)
+            DispatchUndoableOperation(ResolveEffectiveDatabase(), op, () =>
             {
-                StatusText = $"已翻转管线 [{validRows[0].Id}] 流向，并归档至【已修复】";
-            }
-            else
-            {
-                StatusText = $"已批量翻转 {batchItems.Count} 条管线流向，并归档至【已修复】";
-            }
+                if (batchItems.Count == 1)
+                {
+                    StatusText = $"已翻转管线 [{validRows[0].Id}] 流向，并归档至【已修复】";
+                }
+                else
+                {
+                    StatusText = $"已批量翻转 {batchItems.Count} 条管线流向，并归档至【已修复】";
+                }
+            });
         }
 
         /// <summary>
@@ -5869,33 +5949,37 @@ namespace process_pipeline.Forms
                     NotifyUndoRedoStateChanged();
                 });
 
-            _lastUndoRedoTimestampUtc = DateTime.UtcNow;
-            ActiveUndoRedoManager.ExecuteOperation(op);
-            NotifyUndoRedoStateChanged();
-
-            string lxCode = GeometryHelper.ClassifyFlowDirectionCode(chosenArrow.ArrowRot);
-            string lxLabel = Core.AttributeEditor.PipeAttributeSchemaReader.FormatForUiDisplay("LX", lxCode);
-            StatusText = useReverseArrow
-                ? $"管线 [{targetRow.Id}] 已采用反向箭头 [{arrowHandle}]（{lxLabel}）并翻转流向，归档至【已修复】"
-                : $"管线 [{targetRow.Id}] 已确认采用同向箭头 [{arrowHandle}]（{lxLabel}），归档至【已修复】";
+            DispatchUndoableOperation(ResolveEffectiveDatabase(), op, () =>
+            {
+                string lxCode = GeometryHelper.ClassifyFlowDirectionCode(chosenArrow.ArrowRot);
+                string lxLabel = Core.AttributeEditor.PipeAttributeSchemaReader.FormatForUiDisplay("LX", lxCode);
+                StatusText = useReverseArrow
+                    ? $"管线 [{targetRow.Id}] 已采用反向箭头 [{arrowHandle}]（{lxLabel}）并翻转流向，归档至【已修复】"
+                    : $"管线 [{targetRow.Id}] 已确认采用同向箭头 [{arrowHandle}]（{lxLabel}），归档至【已修复】";
+            });
         }
 
         /// <summary>
-        /// 执行核查操作撤销（Ctrl+Z、顶部工具栏按钮或右键菜单触发）。
+        /// 执行统一单轨撤销（交互式 AutoCAD 直接驱动原生 `_.U`，无头/离线库走本地撤销栈，BUG-20）。
         /// </summary>
         public void ExecuteUndo()
         {
-            if (!ActiveUndoRedoManager.CanUndo) return;
+            if (!CanUndo) return;
 
             _lastUndoRedoTimestampUtc = DateTime.UtcNow;
             try
             {
                 GraphicManager.ClearAuxiliaryGraphics();
-                IUserOperation undoneOp = ActiveUndoRedoManager.Undo();
-                if (undoneOp != null)
-                {
-                    StatusText = $"已撤销：{undoneOp.Description}";
-                }
+                CadNativeUndoBridge.RequestUndo(
+                    ResolveEffectiveDatabase(),
+                    onBusyBlocked: msg => StatusText = msg,
+                    onLocalUndone: undoneOp =>
+                    {
+                        if (undoneOp != null)
+                        {
+                            StatusText = $"已撤销：{undoneOp.Description}";
+                        }
+                    });
             }
             catch (Exception ex)
             {
@@ -5909,21 +5993,26 @@ namespace process_pipeline.Forms
         }
 
         /// <summary>
-        /// 执行核查操作重做（Ctrl+Y、顶部工具栏按钮或右键菜单触发）。
+        /// 执行统一单轨重做（交互式 AutoCAD 直接驱动原生 `_.MREDO 1`，无头/离线库走本地重做栈，BUG-20）。
         /// </summary>
         public void ExecuteRedo()
         {
-            if (!ActiveUndoRedoManager.CanRedo) return;
+            if (!CanRedo) return;
 
             _lastUndoRedoTimestampUtc = DateTime.UtcNow;
             try
             {
                 GraphicManager.ClearAuxiliaryGraphics();
-                IUserOperation redoneOp = ActiveUndoRedoManager.Redo();
-                if (redoneOp != null)
-                {
-                    StatusText = $"已重做：{redoneOp.Description}";
-                }
+                CadNativeUndoBridge.RequestRedo(
+                    ResolveEffectiveDatabase(),
+                    onBusyBlocked: msg => StatusText = msg,
+                    onLocalRedone: redoneOp =>
+                    {
+                        if (redoneOp != null)
+                        {
+                            StatusText = $"已重做：{redoneOp.Description}";
+                        }
+                    });
             }
             catch (Exception ex)
             {
@@ -6484,23 +6573,22 @@ namespace process_pipeline.Forms
                     }
                 });
 
-            _lastUndoRedoTimestampUtc = DateTime.UtcNow;
-            ActiveUndoRedoManager.ExecuteOperation(op);
-            NotifyUndoRedoStateChanged();
-
-            int okCount = op.LastReceipts.Count(r => r.Succeeded);
-            int failCount = op.LastReceipts.Count - okCount;
-            if (failCount == 0)
+            DispatchUndoableOperation(planDb, op, () =>
             {
-                StatusText = okCount == 1
-                    ? $"已执行管线 [{execRows[0].Id}] 维护方案并同步更新 A/B 图纸（已归档至【已修复】）"
-                    : $"已批量执行 {okCount} 条动态维护方案并同步更新 A/B 图纸";
-            }
-            else
-            {
-                var firstErr = op.LastReceipts.FirstOrDefault(r => !r.Succeeded);
-                StatusText = $"执行完成：成功 {okCount} 条，拦截 {failCount} 条（{firstErr?.Message}）";
-            }
+                int okCount = op.LastReceipts.Count(r => r.Succeeded);
+                int failCount = op.LastReceipts.Count - okCount;
+                if (failCount == 0)
+                {
+                    StatusText = okCount == 1
+                        ? $"已执行管线 [{execRows[0].Id}] 维护方案并同步更新 A/B 图纸（已归档至【已修复】）"
+                        : $"已批量执行 {okCount} 条动态维护方案并同步更新 A/B 图纸";
+                }
+                else
+                {
+                    var firstErr = op.LastReceipts.FirstOrDefault(r => !r.Succeeded);
+                    StatusText = $"执行完成：成功 {okCount} 条，拦截 {failCount} 条（{firstErr?.Message}）";
+                }
+            });
 
             return op.LastReceipts;
         }
@@ -6980,7 +7068,9 @@ namespace process_pipeline.Forms
                     .Select(r => r?.SourceIssue)
                     .Where(i => i != null)
                     .ToList();
-                using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(activeDb))
+                using (isZoomTo
+                    ? WorkbenchXrefManager.AcquireDocumentLockIfNeeded(activeDb)
+                    : WorkbenchXrefManager.AcquireReadDocumentLockIfNeeded(activeDb))
                 {
                     if (selectedIssuesFallback.Count > 0)
                     {
@@ -7021,7 +7111,9 @@ namespace process_pipeline.Forms
             _isSyncingSelection = true;
             try
             {
-                using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(activeDb))
+                using (isZoomTo
+                    ? WorkbenchXrefManager.AcquireDocumentLockIfNeeded(activeDb)
+                    : WorkbenchXrefManager.AcquireReadDocumentLockIfNeeded(activeDb))
                 using (CadSelectionSyncBehavior.SuppressSyncScope())
                 {
                     var selector = new SelectByHandleService(activeDb, doc.Editor);
@@ -7071,7 +7163,7 @@ namespace process_pipeline.Forms
                 GraphicManager.ClearAuxiliaryGraphics(doc);
                 if (ConfigManager.IsHeadlessOrSuppressedUi || string.IsNullOrEmpty(doc.CommandInProgress))
                 {
-                    using (WorkbenchXrefManager.AcquireDocumentLockIfNeeded(doc.Database))
+                    using (WorkbenchXrefManager.AcquireReadDocumentLockIfNeeded(doc.Database))
                     using (CadSelectionSyncBehavior.SuppressSyncScope())
                     {
                         doc.Editor.SetImpliedSelection(Array.Empty<ObjectId>());
@@ -8487,6 +8579,7 @@ namespace process_pipeline.Forms
         // 子类单例（不变）
         private static readonly Lazy<palCheckPipe> _instance = new Lazy<palCheckPipe>(() => new palCheckPipe());
         public static palCheckPipe Instance => _instance.Value;
+        public static bool IsCreatedAndVisible => _instance.IsValueCreated && _instance.Value.IsVisible;
 
         /// <summary>
         /// 若主核查面板当前已实例化且加载了对应图纸，则从 DocumentCheckSession 增量同步最新核查结果（不主动触发面板创建，无界面安全）。
