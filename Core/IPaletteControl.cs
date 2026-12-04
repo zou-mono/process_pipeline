@@ -138,15 +138,19 @@ namespace process_pipeline.Core
                 _listeningDoc = currentDoc;
                 _refreshManager.StartListening(currentDoc);
             }
-            else if (_listeningDoc != currentDoc)
+            else if (_listeningDoc != currentDoc || !_refreshManager.IsListeningFor(currentDoc))
             {
+                bool docChanged = _listeningDoc != currentDoc;
                 if (_listeningDoc != null)
                 {
                     _refreshManager.StopListening(_listeningDoc);
                 }
                 _listeningDoc = currentDoc;
                 _refreshManager.StartListening(currentDoc);
-                OnActiveDocumentChanged(currentDoc);
+                if (docChanged)
+                {
+                    OnActiveDocumentChanged(currentDoc);
+                }
             }
 
             UpdateData(initialData != null ? initialData : GetInitialData());

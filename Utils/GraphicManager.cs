@@ -1784,6 +1784,7 @@ namespace process_pipeline.Utils
                 if (activeRules.Count == 0)
                     return;
 
+                bool anyRuleRefreshed = false;
                 bool hasRuleSpecificFilter = affectedIdsByRuleId != null && affectedIdsByRuleId.Count > 0;
                 foreach (ICheckRule activeRule in activeRules)
                 {
@@ -1806,27 +1807,13 @@ namespace process_pipeline.Utils
 
                     var service = new CheckPipeService(doc.Database, doc.Editor, activeRule);
                     service.Run(activeRule.RuleName ?? CadConfig.TaskNames.FlowArrow, true, ruleTargets);
+                    anyRuleRefreshed = true;
                 }
 
-                foreach (ObjectId oid in validIds)
+                // 通知侧边属性编辑面板（PIPEATTR）等跨面板订阅者同步刷新最新 CAD 编辑成果（BUG-18）
+                if (anyRuleRefreshed)
                 {
-                    var issuesForOid = session != null
-                        ? session.GetIssuesByObjectId(oid)
-                        : (palCheckPipe.Instance.CurrentIssues.TryGetValue(oid, out var singleIssue) && singleIssue != null
-                            ? (IReadOnlyList<CheckIssueItem>)new[] { singleIssue }
-                            : Array.Empty<CheckIssueItem>());
-
-                    foreach (CheckIssueItem issue in issuesForOid)
-                    {
-                        if (issue != null &&
-                            issue.Status != IssueReviewStatus.Resolved &&
-                            issue.PossibleMatches != null &&
-                            issue.PossibleMatches.Count > 0)
-                        {
-                            GraphicManager.DrawAuxiliaryLines(issue.PossibleMatches);
-                            break;
-                        }
-                    }
+                    DocumentSessionManager.RaiseSessionDataChanged(doc.Database, "CAD:IncrementalRefresh");
                 }
             }
         }

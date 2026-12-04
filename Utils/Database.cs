@@ -85,6 +85,20 @@ namespace process_pipeline.Utils
         private Document _currentDoc;
         private AcadDb.Database _currentDb;
         private ICheckRule _activeRule;
+        private bool _isListening;
+
+        /// <summary>
+        /// 当前是否正在监听指定文档的数据库与命令事件（避免面板隐藏期间切图导致漏挂监听，BUG-18）。
+        /// </summary>
+        public bool IsListeningFor(Document doc)
+        {
+            return _isListening &&
+                   doc != null &&
+                   _currentDoc != null &&
+                   doc.Database != null &&
+                   _currentDb != null &&
+                   Core.Maintenance.WorkbenchXrefManager.IsSameDatabase(doc.Database, _currentDb);
+        }
 
         /// <summary>
         /// 当前是否处于内部批量事务事件抑制作用域中。
@@ -137,13 +151,16 @@ namespace process_pipeline.Utils
                 _currentDb.ObjectErased += Db_ObjectErased;
             }
 
-            // 2. 监听命令结束（用于统一结算）
+            // 2. 监听命令结束与命令取消（如 TEXTEDIT 双击改字后按 ESC 退出会触发 CommandCancelled 而非 CommandEnded，BUG-18）
             doc.CommandEnded += Doc_CommandEnded;
+            doc.CommandCancelled += Doc_CommandEnded;
+            _isListening = true;
         }
 
         // 当 PaletteSet 关闭或切换文档时，注销事件，防止内存泄漏
         public void StopListening(Document doc)
         {
+            _isListening = false;
             if (_currentDb != null)
             {
                 try
@@ -163,6 +180,7 @@ namespace process_pipeline.Utils
                 try
                 {
                     targetDoc.CommandEnded -= Doc_CommandEnded;
+                    targetDoc.CommandCancelled -= Doc_CommandEnded;
                 }
                 catch
                 {
@@ -173,6 +191,7 @@ namespace process_pipeline.Utils
                 try
                 {
                     doc.CommandEnded -= Doc_CommandEnded;
+                    doc.CommandCancelled -= Doc_CommandEnded;
                 }
                 catch
                 {
@@ -239,6 +258,7 @@ namespace process_pipeline.Utils
                 }
                 ArrowCacheManager.UpdateArrow(e.DBObject);
                 RecordIfTargetObject(e.DBObject);
+                ScheduleIdleRefreshForNonCommandEdit();
             }
             catch (Exception ex)
             {
@@ -258,10 +278,35 @@ namespace process_pipeline.Utils
                 }
                 // e.Erased 为 true 表示对象被删除，为 false 表示对象被 UNDO 恢复
                 RecordIfTargetObject(e.DBObject);
+                ScheduleIdleRefreshForNonCommandEdit();
             }
             catch (Exception ex)
             {
                 Logger.Error(ex, "PaletteRefreshManager.Db_ObjectErased 回调执行异常");
+            }
+        }
+
+        /// <summary>
+        /// 兼容特性面板（Ctrl+1）、工具栏图层/颜色下拉等不触发 CommandEnded 的原生编辑：
+        /// 当当前无命令执行（CommandInProgress 为空）且已捕获到受影响图元时，直接调度 Application.Idle 结算重检（BUG-18）。
+        /// </summary>
+        private void ScheduleIdleRefreshForNonCommandEdit()
+        {
+            if (_changedObjectIds == null || _changedObjectIds.Count == 0)
+                return;
+
+            try
+            {
+                Document doc = _currentDoc ?? Application.DocumentManager?.MdiActiveDocument;
+                if (doc != null && !doc.IsDisposed && string.IsNullOrEmpty(doc.CommandInProgress))
+                {
+                    Application.Idle -= SafeRefreshPalette_Idle;
+                    Application.Idle += SafeRefreshPalette_Idle;
+                }
+            }
+            catch
+            {
+                // 忽略文档状态探测异常
             }
         }
 
@@ -332,6 +377,30 @@ namespace process_pipeline.Utils
                             }
                             ruleSet.Add(targetId);
                         }
+                    }
+                }
+            }
+
+            // 兜底追踪：若变更图元本身已登记在当前会话问题表中（例如用户把问题管线/文字移到了非监控图层如 0 层），
+            // 强制将对应规则加入待重检队列，防止跨图层移出后漏检（BUG-18）
+            if (session != null && !obj.ObjectId.IsNull)
+            {
+                var trackedIssues = session.GetIssuesByObjectId(obj.ObjectId);
+                if (trackedIssues != null && trackedIssues.Count > 0)
+                {
+                    foreach (var issue in trackedIssues)
+                    {
+                        if (issue == null || string.IsNullOrWhiteSpace(issue.RuleId))
+                            continue;
+
+                        ObjectId targetId = !issue.TargetObjectId.IsNull ? issue.TargetObjectId : obj.ObjectId;
+                        _changedObjectIds.Add(targetId);
+                        if (!_changedObjectIdsByRuleId.TryGetValue(issue.RuleId, out HashSet<ObjectId> ruleSet))
+                        {
+                            ruleSet = new HashSet<ObjectId>();
+                            _changedObjectIdsByRuleId[issue.RuleId] = ruleSet;
+                        }
+                        ruleSet.Add(targetId);
                     }
                 }
             }
@@ -415,6 +484,10 @@ namespace process_pipeline.Utils
 
                 if (_changedObjectIds == null || _changedObjectIds.Count == 0) return;
 
+                // 若此时仍有 CAD 命令正在执行（如 TEXTEDIT 连续编辑中途触发 Idle），保留队列等待命令结束/取消后再结算（BUG-18）
+                if (!string.IsNullOrEmpty(doc.CommandInProgress))
+                    return;
+
                 // 1. 把收集到的 ID 拿出来（仅保留属于当前活动文档 Database 的有效 ObjectId），并立刻清空集合
                 List<ObjectId> idsToProcess = _changedObjectIds
                     .Where(id => !id.IsNull && id.IsValid && Core.Maintenance.WorkbenchXrefManager.IsSameDatabase(id.Database, doc.Database))
@@ -444,8 +517,11 @@ namespace process_pipeline.Utils
 
                 if (idsToProcess.Count == 0) return;
 
-                // 2. 触发面板表格的局部增量重算与单行刷新（仅重算真正受图元变更影响的规则）
-                GraphicManager.RefreshDataGrid(doc, idsToProcess, affectedByRuleId);
+                // 2. 在文档锁保护下触发面板表格的局部增量重算与单行刷新（仅重算真正受图元变更影响的规则）
+                using (Core.Maintenance.WorkbenchXrefManager.AcquireDocumentLockIfNeeded(doc.Database))
+                {
+                    GraphicManager.RefreshDataGrid(doc, idsToProcess, affectedByRuleId);
+                }
             }
             catch (Exception ex)
             {

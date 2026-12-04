@@ -227,6 +227,25 @@ namespace process_pipeline.Commands
             }
 
             session?.DatasetContext.InvalidatePreviousData();
+            if (session?.DatasetContext != null)
+            {
+                if (targetIds != null)
+                {
+                    foreach (ObjectId tid in targetIds)
+                    {
+                        if (session.DatasetContext.PlanPipesById.TryGetValue(tid, out var pInfo) && pInfo != null)
+                        {
+                            pInfo.TextDiameter = null;
+                            pInfo.TextSlope = null;
+                            pInfo.TextLength = null;
+                            pInfo.RawLabelText = string.Empty;
+                            pInfo.MatchedTextHandle = string.Empty;
+                            pInfo.SyncToPolylineAttributes();
+                        }
+                    }
+                }
+                session.DatasetContext.LastPlanTextMatchSummary = null;
+            }
 
             ResolveTargetLayers(out HashSet<string> pipeLayers, out HashSet<string> attrLayers, out bool isPlanTextMode);
             IsPlanningTextMode = isPlanTextMode;
@@ -247,7 +266,7 @@ namespace process_pipeline.Commands
 
             var latestIssues = BuildIssuesFromSummary(latestSummary, mergedIssues, context);
 
-            // 1. 对已被擦除或已在最新核查中完成 1:1 Group 合法绑定的旧问题，自动标记为 Resolved（已修复）
+            // 1. 对已被擦除或已在最新核查中恢复合规的旧问题，自动标记为 Resolved（已修复）并同步更新描述（BUG-18）
             var existingRuleKeys = mergedIssues
                 .Where(kvp => kvp.Value != null && string.Equals(kvp.Value.RuleId, RuleId, StringComparison.OrdinalIgnoreCase))
                 .Select(kvp => kvp.Key)
@@ -258,27 +277,49 @@ namespace process_pipeline.Commands
                 if (keyId.IsNull || !keyId.IsValid || keyId.IsErased)
                 {
                     mergedIssues[keyId].Status = IssueReviewStatus.Resolved;
+                    mergedIssues[keyId].Description = "已修复：图元已删除";
                     mergedIssues[keyId].Remark = "图元已删除（已归档）";
+                    mergedIssues[keyId].PossibleMatches?.Clear();
                     continue;
                 }
 
                 if (!latestIssues.ContainsKey(keyId))
                 {
-                    // 该管线或属性块/文字在最新全图配对中已不再属于异常/未建Group项（即已完成 1:1 CAD Group 绑定）
                     CheckIssueItem resolvedItem = mergedIssues[keyId];
                     resolvedItem.Status = IssueReviewStatus.Resolved;
-                    if (latestSummary.MatchByPipeId.TryGetValue(keyId, out PipeAttachmentMatchItem matched) &&
-                        matched != null &&
-                        (matched.Channel == SpatialMatchChannel.CadGroup || matched.Channel == SpatialMatchChannel.XDataLink))
+                    if (latestSummary.MatchByPipeId.TryGetValue(keyId, out PipeAttachmentMatchItem matched) && matched != null)
                     {
-                        resolvedItem.Description = matched.Description;
-                        resolvedItem.Remark = $"{matched.Description}（已修复）";
+                        if (IsPlanningTextMode && matched.MatchedAttachment != null)
+                        {
+                            string lbl = !string.IsNullOrWhiteSpace(matched.MatchedAttachment.BlockNameOrText)
+                                ? $" '{matched.MatchedAttachment.BlockNameOrText}'"
+                                : string.Empty;
+                            resolvedItem.Description = $"已修复：与文字标注 [{matched.MatchedAttachment.Handle}]{lbl} 1:1 规范配对";
+                            resolvedItem.Remark = resolvedItem.Description;
+                            resolvedItem.RelatedObjectIds = new List<ObjectId> { matched.MatchedAttachment.AttachmentId };
+                            resolvedItem.PossibleMatches = matched.PossibleMatches ?? new List<MatchItem>();
+                        }
+                        else if (matched.Channel == SpatialMatchChannel.CadGroup || matched.Channel == SpatialMatchChannel.XDataLink)
+                        {
+                            resolvedItem.Description = matched.Description;
+                            resolvedItem.Remark = $"{matched.Description}（已修复）";
+                        }
+                        else
+                        {
+                            resolvedItem.Description = IsPlanningTextMode
+                                ? "已修复：文字标注核验已合规"
+                                : "已修复：已完成 1:1 图属 Group 绑定";
+                            resolvedItem.Remark = resolvedItem.Description;
+                            resolvedItem.PossibleMatches?.Clear();
+                        }
                     }
                     else
                     {
-                        resolvedItem.Remark = IsPlanningTextMode
-                            ? "已完成文字标注核验关联（已修复）"
-                            : "已完成 1:1 图属 Group 绑定（已修复）";
+                        resolvedItem.Description = IsPlanningTextMode
+                            ? "已修复：文字标注核验已合规"
+                            : "已修复：已完成 1:1 图属 Group 绑定";
+                        resolvedItem.Remark = resolvedItem.Description;
+                        resolvedItem.PossibleMatches?.Clear();
                     }
                 }
             }
