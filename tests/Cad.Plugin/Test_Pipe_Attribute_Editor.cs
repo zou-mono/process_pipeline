@@ -93,6 +93,7 @@ namespace Cad.Plugin
             RunCase("2.4 不规范标注标准写法悬停提示、右键修改标注文字与弹窗 WPF STA 冒烟校验", TestIrregularTextTooltipAndRightClickEditAnnotationWithUndoRedo);
             RunCase("BUG-19 CHKATTR 不规范标注(120)与多标冲突(259)在 PIPEATTR 严禁自动识别 WIDTH 必须归入待核查校验", TestBug19PipeAttrBlocksIrregularAndConflictWidthUntilResolved);
             RunCase("BUG-20 原生 Undo 序号树分支回放、增量缓存零重读与 PIPEATTR 原地热刷新等价性校验", TestBug20UnifiedUndoJournalAndFastIncrementalRefresh);
+            RunCase("BUG-21 CHKFLOW 已修复行与 CHKQUAL 行严格禁止误露翻转管线流向菜单校验", TestBug21ReverseFlowMenuPositiveWhitelist);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -4578,6 +4579,107 @@ namespace Cad.Plugin
                 AssertTrue(!unknownOk, "未知句柄时原地热刷新必须返回 false 以回退全量刷新");
 
                 process_pipeline.Core.DocumentSessionManager.RemoveSession(workDb);
+            }
+        }
+
+        private static void TestBug21ReverseFlowMenuPositiveWhitelist()
+        {
+            string newDwgPath = ResolveDataFilePath("新版数据.dwg");
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(newDwgPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                workDb.CloseInput(true);
+
+                var session = DocumentSessionManager.GetOrCreateSession(workDb);
+                session.ClearAll();
+
+                var flowSvc = new FlowArrowService(workDb, null, false)
+                {
+                    MaxBufferDistance = CadConfig.MaxBufferDistance,
+                    ArrowLayerName = CadConfig.ArrowLayers,
+                    AngleTolerance = CadConfig.AngleTolerance,
+                    PipeLayerName = CadConfig.PipeLayers,
+                    SuppressBlockingDialog = true
+                };
+                var flowIssues = flowSvc.CheckAll();
+                AssertTrue(flowIssues != null && flowIssues.Count > 0, "CHKFLOW 应检出流向问题");
+
+                var pendingDirIssue = flowIssues.Values.FirstOrDefault(i =>
+                    i.Status == process_pipeline.Models.IssueReviewStatus.Pending &&
+                    i.Type == process_pipeline.Utils.ProblemType.DirectionConflict);
+                AssertTrue(pendingDirIssue != null, "应存在待核查方向相反行（如 107/120）");
+
+                // 构造跨会话回显的 CHKFLOW 已修复行（模拟 25C 重开）以及 CHKQUAL 长度漂移 / 属性字段错误行（5.3 / 5.5）
+                var resolvedFlow25C = new process_pipeline.Models.CheckIssueItem
+                {
+                    IssueId = "FlowArrow:25C:0",
+                    RuleId = FlowArrowService.DefaultRuleId,
+                    RuleName = "流向箭头核查",
+                    Type = process_pipeline.Utils.ProblemType.DirectionConflict,
+                    Status = process_pipeline.Models.IssueReviewStatus.Resolved,
+                    TargetObjectId = pendingDirIssue.TargetObjectId,
+                    TargetHandle = "25C",
+                    LayerName = pendingDirIssue.LayerName,
+                    Description = "已关联流向箭头 [1A0]（流向一致，可右键解除）",
+                    Remark = "已关联流向箭头 [1A0]（流向一致，可右键解除）"
+                };
+
+                var qualLenDrift = new process_pipeline.Models.CheckIssueItem
+                {
+                    IssueId = "CheckQuality:13C:LEN",
+                    RuleId = "CheckQuality",
+                    RuleName = "成果质量核验",
+                    Type = process_pipeline.Utils.ProblemType.DirectionConflict,
+                    Status = process_pipeline.Models.IssueReviewStatus.Pending,
+                    TargetObjectId = pendingDirIssue.TargetObjectId,
+                    TargetHandle = "13C",
+                    LayerName = "0污水-已核实有调整",
+                    Description = "[E007] 已入库管线 [13C] 入库后几何长度发生变更",
+                    Remark = "[E007] 已入库管线 [13C] 入库后几何长度发生变更"
+                };
+
+                var qualFieldErr = new process_pipeline.Models.CheckIssueItem
+                {
+                    IssueId = "CheckQuality:13C:ATTR",
+                    RuleId = "CheckQuality",
+                    RuleName = "成果质量核验",
+                    Type = process_pipeline.Utils.ProblemType.DirectionConflict,
+                    Status = process_pipeline.Models.IssueReviewStatus.Pending,
+                    TargetObjectId = pendingDirIssue.TargetObjectId,
+                    TargetHandle = "13C",
+                    LayerName = "0污水-已核实有调整",
+                    Description = "结果图层管线 [13C] 关联 ws 属性块字段不合规：WIDTH=0",
+                    Remark = "结果图层管线 [13C] 关联 ws 属性块字段不合规：WIDTH=0"
+                };
+
+                var mainVm = new MainCheckWindowViewModel();
+                mainVm.UpdateFromIssueItems(new[] { pendingDirIssue, resolvedFlow25C, qualLenDrift, qualFieldErr }, isIncremental: false);
+
+                var rowPending = mainVm.Rows.First(r => r.SourceIssue.IssueId == pendingDirIssue.IssueId);
+                var rowResolved25C = mainVm.Rows.First(r => r.SourceIssue.IssueId == resolvedFlow25C.IssueId);
+                var rowQualLen = mainVm.Rows.First(r => r.SourceIssue.IssueId == qualLenDrift.IssueId);
+                var rowQualAttr = mainVm.Rows.First(r => r.SourceIssue.IssueId == qualFieldErr.IssueId);
+
+                // 1. CHKFLOW 待核查方向相反行必须正常露出翻转菜单
+                mainVm.SetSelectedRows(new[] { rowPending }, syncCadSelection: false);
+                AssertTrue(mainVm.ReversePipeMenuVisibility == System.Windows.Visibility.Visible && mainVm.GetReversibleTargetRows().Count == 1,
+                    "BUG-21: CHKFLOW 待核查方向相反行必须正常显示翻转管线流向菜单");
+
+                // 2. CHKFLOW 已修复回显行必须隐藏翻转菜单
+                mainVm.SetSelectedRows(new[] { rowResolved25C }, syncCadSelection: false);
+                AssertTrue(mainVm.ReversePipeMenuVisibility == System.Windows.Visibility.Collapsed && mainVm.GetReversibleTargetRows().Count == 0,
+                    "BUG-21: CHKFLOW 已修复回显行（25C）严禁误露翻转管线流向菜单");
+
+                // 3. CHKQUAL 5.3 长度漂移与 5.5 属性不合规行必须隐藏翻转菜单
+                mainVm.SetSelectedRows(new[] { rowQualLen }, syncCadSelection: false);
+                AssertTrue(mainVm.ReversePipeMenuVisibility == System.Windows.Visibility.Collapsed && mainVm.GetReversibleTargetRows().Count == 0,
+                    "BUG-21: CHKQUAL 5.3 长度漂移行严禁误露翻转管线流向菜单");
+
+                mainVm.SetSelectedRows(new[] { rowQualAttr }, syncCadSelection: false);
+                AssertTrue(mainVm.ReversePipeMenuVisibility == System.Windows.Visibility.Collapsed && mainVm.GetReversibleTargetRows().Count == 0,
+                    "BUG-21: CHKQUAL 5.5 属性不合规行严禁误露翻转管线流向菜单");
+
+                DocumentSessionManager.RemoveSession(workDb);
             }
         }
 

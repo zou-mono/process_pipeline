@@ -3694,7 +3694,9 @@ namespace process_pipeline.Forms
         }
 
         /// <summary>
-        /// 筛选当前目标行集合中所有适用于“翻转管线流向”的记录（属于流向核查且为 DirectionConflict 或 OneToMany）。
+        /// 筛选当前目标行集合中所有适用于“翻转管线流向”的记录：
+        /// 仅正向白名单放行 CHKFLOW（FlowArrow）未归档（非 Resolved）且为方向相反冲突的记录，
+        /// 严禁向 CHKFLOW 已修复回显行（如 25C）或 CHKQUAL（成果质量核验）等其他规则误露翻转菜单（BUG-21）。
         /// </summary>
         public IReadOnlyList<PipeRowVm> GetReversibleTargetRows()
         {
@@ -3706,9 +3708,8 @@ namespace process_pipeline.Forms
 
             _cachedReversibleTargetRows = targets
                 .Where(r => r?.SourceIssue != null &&
-                            !string.Equals(r.SourceIssue.RuleId, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
-                            !string.Equals(r.SourceIssue.RuleId, PlanDataCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
-                            !string.Equals(r.SourceIssue.RuleId, MaintainPipeService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(r.SourceIssue.RuleId, FlowArrowService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                            r.SourceIssue.Status != IssueReviewStatus.Resolved &&
                             (r.SourceIssue.Type == ProblemType.DirectionConflict ||
                              (r.SourceIssue.Type == ProblemType.OneToMany &&
                               (r.SourceIssue.Description == null || !r.SourceIssue.Description.Contains("多箭头方向冲突")))))
