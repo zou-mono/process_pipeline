@@ -48,7 +48,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                 TargetRole = PipeSourceRole.PlanA,
                 TargetHandle = planA?.Handle ?? string.Empty,
                 TargetLayer = targetLayer,
-                SummaryText = $"A[{planA?.Handle}] 移入 [{targetLayer}]（{resultCategoryName}）"
+                SummaryText = $"新版管线 [{planA?.Handle}] 移入 [{targetLayer}]（{resultCategoryName}）"
             };
         }
 
@@ -63,7 +63,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                 TargetRole = PipeSourceRole.PlanA,
                 TargetHandle = planA?.Handle ?? string.Empty,
                 TargetLayer = implementedLayer,
-                SummaryText = $"A[{planA?.Handle}] 移入 [{implementedLayer}]（规划已实施，不新建属性块，C 保持只读）"
+                SummaryText = $"新版管线 [{planA?.Handle}] 移入 [{implementedLayer}]（规划已实施，不新建属性块，勘测数据保持只读）"
             };
         }
 
@@ -82,8 +82,8 @@ namespace process_pipeline.Core.Maintenance.Rules
 
             bool widthChanged = Math.Abs(newWidthMm - oldW) > 1e-3;
             string summary = widthChanged
-                ? $"更新 B[{prevB?.Handle}] 原属性块[{prevB?.AttributeBlockHandle}] WIDTH: {oldW:0}->{newWidthMm:0}, SJLY={sjlyCode}"
-                : $"更新 B[{prevB?.Handle}] 原属性块[{prevB?.AttributeBlockHandle}] SJLY={sjlyCode}（WIDTH={oldW:0} 保持不变）";
+                ? $"更新上版管线 [{prevB?.Handle}] 关联属性块 [{prevB?.AttributeBlockHandle}]（管径 WIDTH: {oldW:0}->{newWidthMm:0}，数据来源 SJLY={sjlyCode}）"
+                : $"更新上版管线 [{prevB?.Handle}] 关联属性块 [{prevB?.AttributeBlockHandle}]（数据来源 SJLY={sjlyCode}，管径 WIDTH={oldW:0} 保持不变）";
 
             return new MaintenanceActionItem
             {
@@ -173,7 +173,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                 TargetHandle = planA?.Handle ?? string.Empty,
                 TargetLayer = profile.AttributeLayer,
                 AttributeUpdates = attrs,
-                SummaryText = $"为 A[{planA?.Handle}] 新建关联 [{profile.AttributeBlockName}] 属性块（{sizeDesc}{ywDesc}, GHZT={ghztChinese}, SJLY={sjlyNumericCode}）"
+                SummaryText = $"为新版管线 [{planA?.Handle}] 新建关联 [{profile.AttributeBlockName}] 属性块（{sizeDesc}{ywDesc}, 规划状态={ghztChinese}, 数据来源={sjlyNumericCode}）"
             };
         }
     }
@@ -187,7 +187,7 @@ namespace process_pipeline.Core.Maintenance.Rules
     public sealed class Case01Rule : IMaintenanceCaseRule
     {
         public string CaseId => "CASE-01";
-        public string CaseTitle => "现状管且勘测管径≥规划管径";
+        public string CaseTitle => "现状管且勘测管径≥新版管径（无调整）";
 
         public ReviewCaseCandidate Evaluate(
             RouteMatchContext context,
@@ -228,7 +228,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                 else
                 {
                     candidate.Warnings.Add(
-                        $"B/A 冲突提示：同路由上版 B[{context.MatchedB.Handle}]({context.MatchedB.Diameter.FormatDisplayText()}) 与现状 A({a.Diameter.FormatDisplayText()}) 不一致，本规则不自动覆盖 B");
+                        $"新版与上版管径冲突提示：同路由上版管线 [{context.MatchedB.Handle}]({context.MatchedB.Diameter.FormatDisplayText()}) 与新版现状管 ({a.Diameter.FormatDisplayText()}) 不一致，本规则不自动覆盖上版管线");
                 }
             }
 
@@ -245,7 +245,7 @@ namespace process_pipeline.Core.Maintenance.Rules
     public sealed class Case02Rule : IMaintenanceCaseRule
     {
         public string CaseId => "CASE-02";
-        public string CaseTitle => "现状管管径大于勘测管";
+        public string CaseTitle => "现状管且新版管径大于勘测管径（需新增）";
 
         public ReviewCaseCandidate Evaluate(
             RouteMatchContext context,
@@ -284,7 +284,7 @@ namespace process_pipeline.Core.Maintenance.Rules
             if (context.HasResolvedSingleB && context.MatchedB != null)
             {
                 candidate.Warnings.Add(
-                    $"同路由存在上版 B[{context.MatchedB.Handle}]({context.MatchedB.Diameter.FormatDisplayText()})，CASE-02 保持 B 原状，如需修改 B 请人工另行核对");
+                    $"同路由存在上版管线 [{context.MatchedB.Handle}]({context.MatchedB.Diameter.FormatDisplayText()})，CASE-02 保持上版管线原状，如需修改请人工核对");
             }
 
             return candidate;
@@ -300,7 +300,7 @@ namespace process_pipeline.Core.Maintenance.Rules
     public sealed class Case03Rule : IMaintenanceCaseRule
     {
         public string CaseId => "CASE-03";
-        public string CaseTitle => "规划改建管管径大于勘测管";
+        public string CaseTitle => "规划改建管且新版管径大于勘测管径（需新增）";
 
         public ReviewCaseCandidate Evaluate(
             RouteMatchContext context,
@@ -343,7 +343,7 @@ namespace process_pipeline.Core.Maintenance.Rules
             if (context.HasResolvedSingleB && context.MatchedB != null)
             {
                 candidate.Warnings.Add(
-                    $"同路由存在上版 B[{context.MatchedB.Handle}]({context.MatchedB.Diameter.FormatDisplayText()})，请核实是否存在重复规划，本规则不自动覆盖 B");
+                    $"同路由存在上版管线 [{context.MatchedB.Handle}]({context.MatchedB.Diameter.FormatDisplayText()})，请核实是否存在重复规划，本规则不自动覆盖上版管线");
             }
 
             return candidate;
@@ -359,7 +359,7 @@ namespace process_pipeline.Core.Maintenance.Rules
     public sealed class Case09Rule : IMaintenanceCaseRule
     {
         public string CaseId => "CASE-09";
-        public string CaseTitle => "勘测管径已达规划规格（候选已实施）";
+        public string CaseTitle => "勘测管径已达规划规格（规划已实施）";
 
         public ReviewCaseCandidate Evaluate(
             RouteMatchContext context,
@@ -390,7 +390,7 @@ namespace process_pipeline.Core.Maintenance.Rules
             if (context.HasResolvedSingleB && context.MatchedB != null)
             {
                 candidate.Warnings.Add(
-                    $"同路由存在上版 B[{context.MatchedB.Handle}]({context.MatchedB.Diameter.FormatDisplayText()})，请人工核对旧规划记录是否保留，本规则不自动删除 B");
+                    $"同路由存在上版管线 [{context.MatchedB.Handle}]({context.MatchedB.Diameter.FormatDisplayText()})，请人工核对旧规划记录是否保留，本规则不自动删除上版管线");
             }
 
             return candidate;

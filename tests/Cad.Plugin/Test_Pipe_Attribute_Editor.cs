@@ -2281,8 +2281,8 @@ namespace Cad.Plugin
                     ctrl.UpdateLayout();
 
                     var searchBox = ctrl.FindName("txtSearchBox") as process_pipeline.Forms.Controls.SearchHistoryBox;
-                    AssertTrue(searchBox != null && searchBox.PlaceholderText == "搜索句柄 / 属性...",
-                        "属性面板应复用 SearchHistoryBox 控件并保留原占位文案 '搜索句柄 / 属性...'");
+                    AssertTrue(searchBox != null && searchBox.PlaceholderText == "搜索 ID / 属性...",
+                        "属性面板应复用 SearchHistoryBox 控件并使用统一占位文案 '搜索 ID / 属性...'");
 
                     // 使用错别字字段表达式检索并选中命中管线，验证右侧仅命中字段带高亮边框
                     ctrl.ViewModel.SearchKeyword = "管经=600";

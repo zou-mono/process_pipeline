@@ -309,8 +309,11 @@ namespace process_pipeline.Models
                 if (desc.Contains("孤立/超距标注"))
                     return "点击行可查看最近参考管线连线；可在右键菜单【关联至最近管线】、【图面拾取管线关联...】或【删除该多余标注】（支持 Ctrl+Z 撤销），亦可先右键【修改标注文字...】或在图面移动/旋转标注";
 
-                if (desc.Contains("一管多标多余") || desc.Contains("属性要素"))
-                    return "点击行可查看该多余要素与邻近管线的连线；确认冗余后可右键一键删除，或右键关联/绑定至最近管线或图面拾取管线（支持 Ctrl+Z 撤销）";
+                if (desc.Contains("孤立/超距属性块") || desc.Contains("多余属性块") || desc.Contains("属性要素"))
+                    return "点击行可查看该属性块与邻近管线的连线；确认冗余后可右键【删除该多余属性块】，或右键【绑定至最近管线】/【图面拾取管线绑定...】（支持 Ctrl+Z 撤销）";
+
+                if (desc.Contains("一管多标多余"))
+                    return "点击行可查看该多余文字标注与邻近管线的连线；确认冗余后可右键【删除该多余标注】，或右键【关联至最近管线】/【图面拾取管线关联...】（支持 Ctrl+Z 撤销）";
 
                 if (desc.Contains("一管多标"))
                     return "点击行可查看关联标注连线，可在右键菜单指定关联标注，或按需打断管线、清理重复标注";
@@ -343,17 +346,22 @@ namespace process_pipeline.Models
 
             if (string.Equals(RuleId, "CheckPlan", StringComparison.OrdinalIgnoreCase))
             {
+                var stdLayers = process_pipeline.Core.CadConfig.PlanningData?.GetAllPipeLayers();
+                string stdLayerHint = (stdLayers != null && stdLayers.Count > 0)
+                    ? $"\n新版数据标准管线图层：{string.Join("、", stdLayers)}"
+                    : string.Empty;
+
                 if (desc.Contains("退化") || desc.Contains("零长度"))
-                    return "双击行可定位到该退化图元，确认后可在右键菜单一键删除清理（支持 Ctrl+Z 撤销）";
+                    return "双击行可定位到该退化管线，确认后可在右键菜单一键删除清理（支持 Ctrl+Z 撤销）";
 
                 if (desc.Contains("缺少已入库标记") || desc.Contains("未标记入库"))
-                    return "双击行可定位到该图元；若为待核查新版数据管线可在右键菜单一键移入标准图层，若为旧版残留图元可确认后右键一键删除清理（支持 Ctrl+Z 撤销）";
+                    return $"双击行可定位到该图元；若为待核查新版管线可右键一键移入标准图层，若为上版残留图元可确认后右键一键删除清理（支持 Ctrl+Z 撤销）{stdLayerHint}";
 
                 if (desc.Contains("图层名称不合规") || desc.Contains("非标准专业图层"))
-                    return "双击行可定位到该管段，确认属于本专业管线后可在右键菜单一键移入标准图层（支持 Ctrl+Z 撤销）";
+                    return $"双击行可定位到该管线，确认属于本专业管线后可在右键菜单一键移入标准图层（支持 Ctrl+Z 撤销）{stdLayerHint}";
 
                 if (desc.Contains("颜色与图层不一致"))
-                    return "双击行可定位到该管段，可在右键菜单一键修正颜色为随层 ByLayer，或一键移入对应标准图层（支持 Ctrl+Z 撤销）";
+                    return "双击行可定位到该管线，可在右键菜单一键修正颜色为随层 ByLayer，或一键移入对应标准图层（支持 Ctrl+Z 撤销）";
 
                 return "双击行可定位到该图元，可在右键菜单一键修正图层/颜色或清理异常图元";
             }

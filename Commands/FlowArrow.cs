@@ -414,7 +414,7 @@ namespace process_pipeline.Commands
                     IsFixed = false,
                     Location = GeometryHelper.RepresentativePoint(pipe_ent),
                     PossibleMatches = new List<MatchItem> { pinnedMatch },
-                    Description = $"管线和指定流向箭头 [{pinnedArrowHandle}] 方向不一致"
+                    Description = $"管线与指定流向箭头 [{pinnedArrowHandle}] 方向相反"
                 };
                 SyncFlowDirectionToDatasetContext(
                     pipeId, pipe_ent, pinnedMatch, pSegAngle, pinnedArrowInfo.Rotation, lxCode,
@@ -581,7 +581,9 @@ namespace process_pipeline.Commands
                 else if (sameCount == 0 && reverseCount > 0)
                 {
                     string desc = reverseCount == 1
-                        ? "管线和箭头方向不一致"
+                        ? (closestArrow != null && !closestArrow.Id.IsNull
+                            ? $"管线与流向箭头 [{closestArrow.Id.Handle}] 方向相反"
+                            : "管线与流向箭头方向相反")
                         : $"管线与关联的 {reverseCount} 个流向箭头方向均相反（[{string.Join("],[", reverseItems.Select(x => x.Id.Handle))}]）";
 
                     problems[pipeId] = new ProblemItem

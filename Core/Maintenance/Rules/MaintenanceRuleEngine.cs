@@ -70,21 +70,21 @@ namespace process_pipeline.Core.Maintenance.Rules
                 return BuildPendingIssue(
                     context,
                     ErrorRuleConflictOrUncovered,
-                    $"实体 [{a.Handle}] 来源角色为 [{a.Role}]，不属于待维护规划管线(A)，禁止自动执行规则",
-                    "需人工核查数据来源登记是否正确，仅角色为 A 的最新规划管线可参与本轮维护");
+                    $"管线 [{a.Handle}] 来源角色为 [{a.Role}]，不属于待维护新版管线，禁止自动执行规则",
+                    "需人工核查数据来源登记是否正确，仅新版数据管线可参与本轮维护");
             }
 
             SpecialtyMaintenanceProfile profile = _settings.GetSpecialtyProfile(specialtyCode);
 
-            // 1. 校验已修复管线上版 B 占用锁、配对歧义与多条 A 争用同一 B（E002）
+            // 1. 校验已修复管线上版管线占用锁、配对歧义与多条新版管线争用同一上版管线（E002）
             if (context.IsBClaimedByResolvedPlan)
             {
                 string lockedBHandle = context.MatchedB?.Handle ?? context.CandidatesB?.FirstOrDefault()?.Handle ?? string.Empty;
                 return BuildPendingIssue(
                     context,
                     ErrorMatchReviewRequired,
-                    $"[{ErrorMatchReviewRequired}] 规划管 [{a.Handle}] 匹配的上版管 B[{lockedBHandle}] 已被已修复管线 A[{context.ClaimedByResolvedPlanHandleOnB}] 关联处置，禁止重复覆盖",
-                    $"点击行查看关联高亮；若本管线确不对应 B，可在右键菜单点击‘确认无对应上版 B’，或先撤销 A[{context.ClaimedByResolvedPlanHandleOnB}] 的维护操作后重新配对");
+                    $"[{ErrorMatchReviewRequired}] 新版管线 [{a.Handle}] 匹配的上版管线 [{lockedBHandle}] 已被已修复的新版管线 [{context.ClaimedByResolvedPlanHandleOnB}] 关联处置，禁止重复覆盖",
+                    $"点击行查看关联高亮；若本管线确不对应上版管线，可在右键菜单点击【确认无对应上版管线】，或先撤销新版管线 [{context.ClaimedByResolvedPlanHandleOnB}] 的维护操作后重新配对");
             }
 
             if (context.MatchModeB == MatchConfirmationMode.AmbiguousMultipleCandidates ||
@@ -92,24 +92,24 @@ namespace process_pipeline.Core.Maintenance.Rules
                 context.HasMultiPlanContentionOnB)
             {
                 string reason = context.HasMultiPlanContentionOnB
-                    ? $"多条规划管线争用同一上版管线 B[{context.MatchedB?.Handle}]"
-                    : $"同路由存在一对多候选歧义（候选B={context.CandidatesB?.Count ?? 0}条，候选C={context.CandidatesC?.Count ?? 0}条）";
+                    ? $"多条新版管线争用同一上版管线 [{context.MatchedB?.Handle}]"
+                    : $"同路由存在一对多候选歧义（候选上版={context.CandidatesB?.Count ?? 0}条，候选勘测={context.CandidatesC?.Count ?? 0}条）";
                 return BuildPendingIssue(
                     context,
                     ErrorMatchReviewRequired,
-                    $"[{ErrorMatchReviewRequired}] 规划管 [{a.Handle}] {reason}",
-                    "点击行查看 A/B/C 候选高亮，在右键菜单中指定唯一同路由 B/C 对象或确认无对应对象");
+                    $"[{ErrorMatchReviewRequired}] 新版管线 [{a.Handle}] {reason}",
+                    "点击行查看新版/上版/勘测候选高亮，在右键菜单中指定唯一同路由上版/勘测管线，或确认无对应管线");
             }
 
-            // 2. 校验 A 及已关联 B / C 的管径是否为可比较的单一圆管毫米值（E001 / T11）
+            // 2. 校验新版及已关联上版/勘测管线的管径是否为可比较的单一圆管毫米值（E001 / T11）
             if (a.Diameter == null || !a.Diameter.IsComparableCircular || !a.Diameter.WidthMm.HasValue)
             {
-                string diag = a.Diameter?.DiagnosticMessage ?? "规划管径缺失或不可比";
+                string diag = a.Diameter?.DiagnosticMessage ?? "新版管径缺失或不可比";
                 return BuildPendingIssue(
                     context,
                     ErrorUncomparableDiameter,
-                    $"[{ErrorUncomparableDiameter}] 规划管 [{a.Handle}] 管径无法自动比较：{diag}",
-                    "需人工核实规格（矩形渠箱等非圆管可右键【指定维护方案】直接选定入库方式；若为缺标或不规范标注请先关联/修正标注）");
+                    $"[{ErrorUncomparableDiameter}] 新版管线 [{a.Handle}] 管径无法自动比较：{diag}",
+                    "需人工核实规格（矩形渠箱等非圆管可右键【指定维护方案】直接选定入库方式；若为缺标或不规范标注请先关联/修正文字标注）");
             }
 
             if (context.HasResolvedSingleB && context.MatchedB != null)
@@ -119,8 +119,8 @@ namespace process_pipeline.Core.Maintenance.Rules
                     return BuildPendingIssue(
                         context,
                         ErrorUncomparableDiameter,
-                        $"[{ErrorUncomparableDiameter}] 同路由上版管 B[{context.MatchedB.Handle}] 管径无法比较：{context.MatchedB.Diameter?.DiagnosticMessage}",
-                        "矩形渠箱或特殊断面不自动比大小；可在右键菜单【指定维护方案】中选定入库方式，或核对上版属性块 WIDTH/HEITH 字段后重新核查");
+                        $"[{ErrorUncomparableDiameter}] 同路由上版管线 [{context.MatchedB.Handle}] 管径无法自动比较：{context.MatchedB.Diameter?.DiagnosticMessage}",
+                        "矩形渠箱或特殊断面不自动比大小；可在右键菜单【指定维护方案】中选定入库方式，或核对上版 ws 属性块管径 (WIDTH)/断面高度 (HEITH) 后重新核查");
                 }
             }
 
@@ -131,19 +131,19 @@ namespace process_pipeline.Core.Maintenance.Rules
                     return BuildPendingIssue(
                         context,
                         ErrorUncomparableDiameter,
-                        $"[{ErrorUncomparableDiameter}] 同路由勘测管 C[{context.MatchedC.Handle}] 规格无法按单圆管比较：{context.MatchedC.Diameter?.DiagnosticMessage}",
+                        $"[{ErrorUncomparableDiameter}] 同路由勘测管线 [{context.MatchedC.Handle}] 规格无法按单圆管比较：{context.MatchedC.Diameter?.DiagnosticMessage}",
                         "矩形渠箱或特殊勘测断面不自动比大小；请在右键菜单【指定维护方案】中人工核实后选定入库方案");
                 }
             }
 
-            // 3. 校验 A 的规划状态映射合法性
+            // 3. 校验新版管线的规划状态映射合法性
             if (a.PlanCategory == PlanPipeCategory.Unknown)
             {
                 return BuildPendingIssue(
                     context,
                     ErrorRuleConflictOrUncovered,
-                    $"[{ErrorRuleConflictOrUncovered}] 规划管 [{a.Handle}](图层={a.LayerName}) 无法明确映射为现状/规划新建/规划改建",
-                    "需人工核查和编辑（将管线移至标准规划图层或明确指定规划状态后再核查）");
+                    $"[{ErrorRuleConflictOrUncovered}] 新版管线 [{a.Handle}](图层={a.LayerName}) 无法明确映射为现状/规划新建/规划改建",
+                    "请右键将管线移入标准规划图层或明确指定规划状态后再核查");
             }
 
             // 4. 逐条评估已注册的 CASE 规则
@@ -170,8 +170,8 @@ namespace process_pipeline.Core.Maintenance.Rules
                     return BuildPendingIssue(
                         context,
                         ErrorInvalidPreviousBlock,
-                        $"[{ErrorInvalidPreviousBlock}] 同路由上版管 B[{context.MatchedB.Handle}] 缺失唯一关联属性块或关联异常",
-                        "禁止仅修改图层或重复创建块充当 B 原块；请先修复上版 B 的图属 Group/XData 关联后再执行",
+                        $"[{ErrorInvalidPreviousBlock}] 同路由上版管线 [{context.MatchedB.Handle}] 缺失唯一关联 ws 属性块或关联异常",
+                        "禁止仅修改图层或重复创建属性块；请先打开上版数据修复该管线的图属 Group/XData 关联后再执行",
                         matchedCandidates);
                 }
 
@@ -180,7 +180,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                     return BuildPendingIssue(
                         context,
                         ErrorReadOnlyTarget,
-                        $"[{ErrorReadOnlyTarget}] 同路由上版管 B[{context.MatchedB.Handle}] 所在数据源处于只读状态，无法写回修改",
+                        $"[{ErrorReadOnlyTarget}] 同路由上版管线 [{context.MatchedB.Handle}] 所在上版数据文件处于只读状态，无法写回修改",
                         "请解除上版数据 DWG 文件的只读属性或切换至可写副本后再执行维护操作",
                         matchedCandidates);
                 }
@@ -210,8 +210,8 @@ namespace process_pipeline.Core.Maintenance.Rules
                 : string.Empty;
 
             string confirmNote = primary.RequiresSecondaryConfirmation
-                ? "执行时需二次确认旧 B 转层操作"
-                : "右键可一键确认并同步更新 A/B 图纸";
+                ? "执行时需二次确认上版管线转层操作"
+                : "右键可一键确认并同步更新新版与上版图纸";
 
             return new RuleEvaluationResult
             {
@@ -389,7 +389,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                     {
                         ["_PRESERVE_WIDTH"] = $"{oldBWidth:0}"
                     },
-                    SummaryText = $"将旧 B[{context.MatchedB.Handle}] 及原属性块[{context.MatchedB.AttributeBlockHandle}] 转入 [{profile.PreviousPendingSurveyLayer}]（保留原 WIDTH={oldBWidth:0} 不覆盖）"
+                    SummaryText = $"将上版管线 [{context.MatchedB.Handle}] 及关联属性块 [{context.MatchedB.AttributeBlockHandle}] 转入 [{profile.PreviousPendingSurveyLayer}]（保留原管径 WIDTH={oldBWidth:0} 不覆盖）"
                 });
                 result.Add(c07);
             }
@@ -426,7 +426,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                     {
                         ["_OLD_WIDTH"] = $"{oldBWidth:0}"
                     },
-                    SummaryText = $"将旧 B[{context.MatchedB.Handle}](DN{oldBWidth:0}) 及原属性块[{context.MatchedB.AttributeBlockHandle}] 转入 [{profile.PreviousDeletedMarkLayer}]（严禁物理删图）"
+                    SummaryText = $"将上版管线 [{context.MatchedB.Handle}](DN{oldBWidth:0}) 及关联属性块 [{context.MatchedB.AttributeBlockHandle}] 转入 [{profile.PreviousDeletedMarkLayer}]（严禁物理删图）"
                 });
                 result.Add(c08);
             }
@@ -465,16 +465,16 @@ namespace process_pipeline.Core.Maintenance.Rules
                 a.Attributes.TryGetValue("DIAMETER_SOURCE", out string dSrc) &&
                 string.Equals(dSrc, "INHERITED_B", StringComparison.OrdinalIgnoreCase);
             string aDiamText = isInheritedFromB
-                ? $"继承B:{a.Diameter?.FormatDisplayText()}"
+                ? $"继承上版:{a.Diameter?.FormatDisplayText()}"
                 : $"{a.Diameter?.FormatDisplayText()}";
             string bPart = ctx.HasResolvedSingleB && ctx.MatchedB != null
-                ? $"B[{ctx.MatchedB.Handle}]={ctx.MatchedB.Diameter?.FormatDisplayText()}"
-                : (ctx.IsConfirmedNoB ? "B=确认无" : "B=未配对");
+                ? $"上版[{ctx.MatchedB.Handle}]={ctx.MatchedB.Diameter?.FormatDisplayText()}"
+                : (ctx.IsConfirmedNoB ? "上版=确认无" : "上版=未配对");
             string cPart = ctx.HasResolvedSingleC && ctx.MatchedC != null
-                ? $"C[{ctx.MatchedC.Handle}]={ctx.MatchedC.Diameter?.FormatDisplayText()}"
-                : (ctx.IsConfirmedNoC ? "C=确认无" : "C=未配对");
+                ? $"勘测[{ctx.MatchedC.Handle}]={ctx.MatchedC.Diameter?.FormatDisplayText()}"
+                : (ctx.IsConfirmedNoC ? "勘测=确认无" : "勘测=未配对");
 
-            return $"A[{a.Handle}]({catText} {aDiamText}) | {bPart} | {cPart}";
+            return $"新版[{a.Handle}]({catText} {aDiamText}) | {bPart} | {cPart}";
         }
 
         private static RuleEvaluationResult BuildPendingIssue(

@@ -234,7 +234,7 @@ namespace process_pipeline.Core.Maintenance
             ObjectId planPipeId = TryResolveObjectIdByHandle(planDb, planA.Handle);
             if (planPipeId.IsNull || !planPipeId.IsValid || planPipeId.IsErased)
             {
-                return FailReceipt(ErrorTransactionFailed, $"[{ErrorTransactionFailed}] 主图 A.dwg 中未找到句柄为 [{planA.Handle}] 的有效管线实体（可能已被删除）。");
+                return FailReceipt(ErrorTransactionFailed, $"[{ErrorTransactionFailed}] 新版数据中未找到 ID 为 [{planA.Handle}] 的有效管线（可能已被删除）。");
             }
 
             if (EnableOptimisticLockCheck && !ValidatePlanAOptimisticLock(planDb, planPipeId, planA, out string planLockErr))
@@ -260,7 +260,7 @@ namespace process_pipeline.Core.Maintenance
                 {
                     return FailReceipt(
                         MaintenanceRuleEngine.ErrorMatchReviewRequired,
-                        $"[{MaintenanceRuleEngine.ErrorMatchReviewRequired}] 目标上版管 B[{context.MatchedB.Handle}] 已被已修复管线 A[{existingOwnerA}] 关联处置，禁止重复覆盖。");
+                        $"[{MaintenanceRuleEngine.ErrorMatchReviewRequired}] 目标上版管线 [{context.MatchedB.Handle}] 已被已修复的新版管线 [{existingOwnerA}] 关联处置，禁止重复覆盖。");
                 }
             }
 
@@ -269,7 +269,7 @@ namespace process_pipeline.Core.Maintenance
             {
                 if (string.IsNullOrWhiteSpace(resolvedPrevPath) || !File.Exists(resolvedPrevPath))
                 {
-                    return FailReceipt(ErrorTransactionFailed, $"需同步修改上版 B[{context.MatchedB?.Handle}]，但未找到有效的上版 DWG 文件路径。");
+                    return FailReceipt(ErrorTransactionFailed, $"需同步修改上版管线 [{context.MatchedB?.Handle}]，但未找到有效的上版数据 DWG 文件路径。");
                 }
 
                 FileAttributes fileAttr = File.GetAttributes(resolvedPrevPath);
@@ -304,7 +304,7 @@ namespace process_pipeline.Core.Maintenance
                 PipeFeature targetB = context.MatchedB;
                 if (targetB == null)
                 {
-                    return FailReceipt(ErrorTransactionFailed, "规则动作要求修改上版 B，但上下文中 MatchedB 为空。");
+                    return FailReceipt(ErrorTransactionFailed, "规则动作要求修改上版管线，但上下文中缺少匹配的上版管线。");
                 }
 
                 try
@@ -341,7 +341,7 @@ namespace process_pipeline.Core.Maintenance
                 }
                 catch (Exception ex)
                 {
-                    return FailReceipt(ErrorTransactionFailed, $"写回上版 B.dwg 失败：{ex.Message}");
+                    return FailReceipt(ErrorTransactionFailed, $"写回上版数据失败：{ex.Message}");
                 }
             }
 
@@ -374,7 +374,7 @@ namespace process_pipeline.Core.Maintenance
                     // 尽力回滚双库状态
                 }
 
-                return FailReceipt(ErrorTransactionFailed, $"[{ErrorTransactionFailed}] 更新主图 A.dwg 失败，已同步回滚 A/B 双图修改：{ex.Message}");
+                return FailReceipt(ErrorTransactionFailed, $"[{ErrorTransactionFailed}] 更新新版数据失败，已同步回滚新版与上版图纸修改：{ex.Message}");
             }
 
             receipt.Succeeded = true;
@@ -673,7 +673,7 @@ namespace process_pipeline.Core.Maintenance
             ObjectId bPipeId = TryResolveObjectIdByHandle(prevDb, targetB.Handle);
             if (bPipeId.IsNull || !bPipeId.IsValid || bPipeId.IsErased)
             {
-                throw new InvalidOperationException($"上版 B.dwg 中未找到管线实体 [{targetB.Handle}]。");
+                throw new InvalidOperationException($"上版数据中未找到管线 [{targetB.Handle}]。");
             }
 
             string blockHandle = targetB.AttributeBlockHandle;
@@ -687,7 +687,7 @@ namespace process_pipeline.Core.Maintenance
                     new[] { profile.AttributeLayer });
                 if (!resolved.IsValidUniqueLink || resolved.BlockId.IsNull)
                 {
-                    throw new InvalidOperationException($"[E003] 上版管线 B[{targetB.Handle}] 缺失唯一有效的关联属性块。");
+                    throw new InvalidOperationException($"[E003] 上版管线 [{targetB.Handle}] 缺失唯一有效的关联 ws 属性块。");
                 }
                 bBlockId = resolved.BlockId;
                 blockHandle = resolved.BlockHandle;
@@ -700,7 +700,7 @@ namespace process_pipeline.Core.Maintenance
                 BlockReference bBlockRef = tr.GetObject(bBlockId, OpenMode.ForWrite) as BlockReference;
                 if (bBlockRef == null)
                 {
-                    throw new InvalidOperationException($"[E003] 句柄 [{blockHandle}] 不是有效的属性块参照。");
+                    throw new InvalidOperationException($"[E003] ID [{blockHandle}] 不是有效的 ws 属性块。");
                 }
 
                 receipt.TouchedPreviousB = true;
@@ -719,7 +719,7 @@ namespace process_pipeline.Core.Maintenance
                         !string.Equals(bPipeEnt.Layer, targetB.LayerName, StringComparison.OrdinalIgnoreCase))
                     {
                         throw new InvalidOperationException(
-                            $"上版管线 B[{targetB.Handle}] 当前图层 [{bPipeEnt.Layer}] 与核查快照 [{targetB.LayerName}] 不一致。");
+                            $"上版管线 [{targetB.Handle}] 当前图层 [{bPipeEnt.Layer}] 与核查快照 [{targetB.LayerName}] 不一致。");
                     }
 
                     if (targetB.Diameter != null && targetB.Diameter.WidthMm.HasValue &&
@@ -730,7 +730,7 @@ namespace process_pipeline.Core.Maintenance
                         if (DiameterNormalizer.Compare(curNorm, targetB.Diameter, _settings.DiameterToleranceMm) != DiameterCompareOutcome.Equal)
                         {
                             throw new InvalidOperationException(
-                                $"上版管线 B[{targetB.Handle}] 属性块当前 WIDTH='{curWidthStr}' 与核查快照 '{targetB.Diameter.WidthMm.Value:0}' 不一致。");
+                                $"上版管线 [{targetB.Handle}] 属性块当前管径 WIDTH='{curWidthStr}' 与核查快照 '{targetB.Diameter.WidthMm.Value:0}' 不一致。");
                         }
                     }
                 }

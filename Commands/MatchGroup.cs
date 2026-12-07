@@ -881,7 +881,7 @@ namespace process_pipeline.Commands
                     ExtractDiameterAndHeight(unique.MatchedAttachment.Attributes, out double diam, out double height);
 
                     string channelText = unique.Channel == SpatialMatchChannel.XDataLink
-                        ? $"XData({PipeSpatialMatcher.XDataRegAppName})句柄匹配"
+                        ? "持久化 ID 匹配"
                         : (unique.Channel == SpatialMatchChannel.ExtentsCenterMatch ? "外包框中心+管长匹配" : "曲线邻近+平行角匹配");
 
                     string desc;
@@ -899,7 +899,7 @@ namespace process_pipeline.Commands
                     else
                     {
                         string blockChannelText = unique.Channel == SpatialMatchChannel.XDataLink
-                            ? $"XData({PipeSpatialMatcher.XDataRegAppName})句柄匹配"
+                            ? "持久化 ID 匹配"
                             : (unique.Channel == SpatialMatchChannel.ExtentsCenterMatch ? "外包框中心+管长匹配" : "曲线邻近匹配");
                         desc = $"未建 Group：已通过[{blockChannelText}]唯一配对属性块 [{unique.MatchedAttachment.Handle}]" +
                                $"（距曲线={unique.DistanceToCurve:F2}m, 距外包框中心={unique.DistanceToExtentsCenter:F2}m）";

@@ -245,7 +245,7 @@ namespace process_pipeline.Core.Maintenance
                 {
                     IsValidUniqueLink = false,
                     ErrorCode = ErrorInvalidAttributeLink,
-                    DiagnosticMessage = "待查管线句柄为空"
+                    DiagnosticMessage = "待查管线 ID 为空"
                 };
             }
 

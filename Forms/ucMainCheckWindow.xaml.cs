@@ -1277,7 +1277,7 @@ namespace process_pipeline.Forms
         {
             return new FieldSearchSchema(new[]
             {
-                new FieldSearchFieldDefinition("ID", "编号", new[] { "句柄", "HANDLE", "管线编号" }, matchMode: FieldMatchMode.ExactIdentifier),
+                new FieldSearchFieldDefinition("ID", "ID", new[] { "编号", "管线ID", "句柄", "HANDLE", "管线编号" }, matchMode: FieldMatchMode.ExactIdentifier),
                 new FieldSearchFieldDefinition("RULE", "核查类型", new[] { "规则", "核查规则", "类型", "类别" }),
                 new FieldSearchFieldDefinition("SOURCE", "数据源", new[] { "数据文件", "来源" }),
                 new FieldSearchFieldDefinition("LAYER", "图层", new[] { "管线图层", "图层名" }),
@@ -7775,15 +7775,15 @@ namespace process_pipeline.Forms
             {
                 var rows = GetExecutableMaintenanceRows();
                 if (rows.Count == 0)
-                    return "确认并执行推荐方案";
+                    return "确认并执行方案";
                 if (rows.Count == 1)
                 {
                     var cand = (rows[0].SourceIssue.RulePayload as MaintenanceIssuePayload)?.ResolveSelectedCandidate();
                     return cand != null
-                        ? $"确认并执行推荐方案 ({cand.CaseId} -> {cand.PlanResultCategory})"
-                        : "确认并执行推荐方案";
+                        ? $"确认并执行方案：归为【{cand.PlanResultCategory}】（{cand.CaseId}）"
+                        : "确认并执行方案";
                 }
-                return $"批量确认并执行推荐方案 (共 {rows.Count} 条)";
+                return $"批量确认并执行方案 (共 {rows.Count} 条)";
             }
         }
 
@@ -7849,12 +7849,12 @@ namespace process_pipeline.Forms
                 foreach (ReviewCaseCandidate cand in mp.Evaluation.Candidates.Take(3))
                 {
                     string cid = cand.CaseId;
-                    opts.Add(($"选定处置方案：{cand.CaseId}（{cand.CaseTitle}）", () => SelectConflictCase(cid, singleRow)));
+                    opts.Add(($"采用方案：{cand.CaseTitle}（{cand.CaseId}）", () => SelectConflictCase(cid, singleRow)));
                 }
                 return opts;
             }
 
-            // 2. E002 一对多候选 B 时，展示未被其他已修复管线占用的具体 B 句柄与管径供人工指定
+            // 2. E002 一对多候选上版管线时，展示未被其他已修复管线占用的具体上版管线句柄与管径供人工指定
             if ((mp.MatchContext.CandidatesB?.Count > 1 || mp.MatchContext.HasMultiPlanContentionOnB) &&
                 mp.MatchContext.CandidatesB != null)
             {
@@ -7872,20 +7872,20 @@ namespace process_pipeline.Forms
                     }
 
                     string bh = bCand.Handle;
-                    opts.Add(($"指定唯一同路由 B[{bh}] ({bCand.Diameter?.FormatDisplayText()})", () => SelectSpecificPreviousB(bh, singleRow)));
+                    opts.Add(($"指定同路由上版管线 [{bh}] ({bCand.Diameter?.FormatDisplayText()})", () => SelectSpecificPreviousB(bh, singleRow)));
                     if (opts.Count >= 3)
                         break;
                 }
                 return opts;
             }
 
-            // 3. E002 一对多候选 C 时，展示具体 C 句柄与管径供人工指定
+            // 3. E002 一对多候选勘测管线时，展示具体勘测管线句柄与管径供人工指定
             if (mp.MatchContext.CandidatesC != null && mp.MatchContext.CandidatesC.Count > 1)
             {
                 foreach (PipeFeature cCand in mp.MatchContext.CandidatesC.Take(3))
                 {
                     string ch = cCand.Handle;
-                    opts.Add(($"指定唯一同路由 C[{ch}] ({cCand.Diameter?.FormatDisplayText()})", () => SelectSpecificSurveyC(ch, singleRow)));
+                    opts.Add(($"指定同路由勘测管线 [{ch}] ({cCand.Diameter?.FormatDisplayText()})", () => SelectSpecificSurveyC(ch, singleRow)));
                 }
             }
 
@@ -8162,10 +8162,10 @@ namespace process_pipeline.Forms
             RefreshFilter();
             NotifyUndoRedoStateChanged();
 
-            string targetDesc = confirmNoB && confirmNoC ? "无对应 B 与 C" : (confirmNoB ? "无对应上版 B" : "无对应勘测 C");
+            string targetDesc = confirmNoB && confirmNoC ? "无对应上版与勘测管线" : (confirmNoB ? "无对应上版管线" : "无对应勘测管线");
             StatusText = targetRows.Count == 1
                 ? $"管线 [{targetRows[0].Id}] 已确认{targetDesc}，状态更新为：{targetRows[0].Status}"
-                : $"已批量为 {targetRows.Count} 条记录确认{targetDesc}";
+                : $"已批量为 {targetRows.Count} 条管线确认{targetDesc}";
         }
 
         public void SelectSpecificPreviousB(string bHandle, PipeRowVm explicitRow = null)
@@ -8181,7 +8181,7 @@ namespace process_pipeline.Forms
             UpdateTreeCounts();
             RefreshFilter();
             NotifyUndoRedoStateChanged();
-            StatusText = $"管线 [{row.Id}] 已指定同路由上版 B[{bHandle}]，当前状态：{row.Status}";
+            StatusText = $"管线 [{row.Id}] 已指定同路由上版管线 [{bHandle}]，当前状态：{row.Status}";
         }
 
         public void SelectSpecificSurveyC(string cHandle, PipeRowVm explicitRow = null)
@@ -8197,7 +8197,7 @@ namespace process_pipeline.Forms
             UpdateTreeCounts();
             RefreshFilter();
             NotifyUndoRedoStateChanged();
-            StatusText = $"管线 [{row.Id}] 已指定同路由勘测 C[{cHandle}]，当前状态：{row.Status}";
+            StatusText = $"管线 [{row.Id}] 已指定同路由勘测管线 [{cHandle}]，当前状态：{row.Status}";
         }
 
         public void SelectConflictCase(string caseId, PipeRowVm explicitRow = null)
@@ -8212,7 +8212,7 @@ namespace process_pipeline.Forms
             UpdateTreeCounts();
             RefreshFilter();
             NotifyUndoRedoStateChanged();
-            StatusText = $"管线 [{row.Id}] 已人工选定处置方案 [{caseId}]，进入【待复核】";
+            StatusText = $"管线 [{row.Id}] 已指定维护方案 [{caseId}]，进入【待复核】";
         }
 
         /// <summary>
@@ -8247,12 +8247,12 @@ namespace process_pipeline.Forms
                     {
                         var mp = (MaintenanceIssuePayload)r.SourceIssue.RulePayload;
                         var cand = mp.ResolveSelectedCandidate();
-                        return $"• 管线 A[{r.Id}] -> {cand.CaseId}：{cand.CaseTitle}（上版 B[{mp.MatchContext?.MatchedB?.Handle}]）";
+                        return $"• 新版管线 [{r.Id}] -> {cand.CaseTitle}（上版管线 [{mp.MatchContext?.MatchedB?.Handle}]）";
                     });
 
-                string confirmTitle = "动态维护上版管线转层二次确认";
+                string confirmTitle = "上版管线转层二次确认";
                 string confirmMsg =
-                    $"[Title]即将执行 {secondaryConfirmRows.Count} 项涉及上版数据(B.dwg)转待补测或删除标记的操作\n" +
+                    $"[Title]即将执行 {secondaryConfirmRows.Count} 项涉及上版数据转待补测或删除标记的操作\n" +
                     $"{string.Join("\n", previews)}\n" +
                     "[Hint]上版管线不会物理删除，将转入待补测或已入库管线删除图层并支持 Ctrl+Z 同步撤销。是否确认继续？";
 
@@ -8324,8 +8324,8 @@ namespace process_pipeline.Forms
                 if (failCount == 0)
                 {
                     StatusText = okCount == 1
-                        ? $"已执行管线 [{execRows[0].Id}] 维护方案并同步更新 A/B 图纸（已归档至【已修复】）"
-                        : $"已批量执行 {okCount} 条动态维护方案并同步更新 A/B 图纸";
+                        ? $"已执行管线 [{execRows[0].Id}] 维护方案并同步更新新版与上版图纸（已归档至【已修复】）"
+                        : $"已批量执行 {okCount} 条维护方案并同步更新新版与上版图纸";
                 }
                 else
                 {
@@ -10185,7 +10185,7 @@ namespace process_pipeline.Forms
         /// 编号单元格双层卡片悬停提示文本。
         /// </summary>
         public string IdToolTipText =>
-            string.IsNullOrWhiteSpace(_id) ? null : $"图元编号\n{_id}";
+            string.IsNullOrWhiteSpace(_id) ? null : $"图元 ID\n{_id}";
 
         /// <summary>
         /// 核查类型单元格双层卡片悬停提示文本。

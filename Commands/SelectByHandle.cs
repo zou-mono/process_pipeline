@@ -59,15 +59,15 @@ namespace process_pipeline.Commands
         {
             try
             {
-                // 1. 提示用户输入句柄值
-                PromptStringOptions pso = new PromptStringOptions("\n请输入要素的句柄值: ");
-                pso.AllowSpaces = false; // 句柄无空格，禁止输入空格
+                // 1. 提示用户输入图元 ID
+                PromptStringOptions pso = new PromptStringOptions("\n请输入图元的 ID: ");
+                pso.AllowSpaces = false; // ID 无空格，禁止输入空格
                 pso.AppendKeywordsToMessage = false; 
                 PromptResult pr = Ed.GetString(pso);
 
                 if (pr.Status != PromptStatus.OK || string.IsNullOrEmpty(pr.StringResult))
                 {
-                    Ed.WriteMessage("\n错误：句柄值不能为空！");
+                    Ed.WriteMessage("\n错误：ID 不能为空！");
                     return;
                 }
                 string handleStr = pr.StringResult.Trim();
@@ -75,7 +75,7 @@ namespace process_pipeline.Commands
                 if (!long.TryParse(handleStr, NumberStyles.HexNumber,
                     CultureInfo.InvariantCulture, out long handleValue) || handleValue == 0)
                 {
-                    Ed.WriteMessage("\n错误：输入的句柄格式无效！（必须是有效的十六进制数，不能为 0）");
+                    Ed.WriteMessage("\n错误：输入的 ID 格式无效！（必须是有效的十六进制数，不能为 0）");
                     return;
                 }
 
@@ -88,7 +88,7 @@ namespace process_pipeline.Commands
                 }
                 catch
                 {
-                    Ed.WriteMessage($"\n错误：未找到句柄为 [{handleStr}] 的要素！");
+                    Ed.WriteMessage($"\n错误：未找到 ID 为 [{handleStr}] 的图元！");
                     return;
                 }
             }

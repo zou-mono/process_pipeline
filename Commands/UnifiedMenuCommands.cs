@@ -169,7 +169,7 @@ namespace process_pipeline.Commands
             };
 
             pko.Keywords.Add(KeyFlip,   "F", "反转管线(F)");
-            pko.Keywords.Add(KeyHandle, "H", "句柄定位(H)");
+            pko.Keywords.Add(KeyHandle, "H", "按ID定位(H)");
             pko.Keywords.Add(KeyClear,  "C", "清空图层(C)");
             pko.Keywords.Default = validDefault;
 

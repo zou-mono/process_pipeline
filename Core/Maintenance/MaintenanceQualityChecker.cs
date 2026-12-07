@@ -324,8 +324,8 @@ namespace process_pipeline.Core.Maintenance
                     TargetHandle = up.Handle,
                     LayerName = up.Layer,
                     Location = up.MidPt,
-                    Description = $"规划管 [{up.Handle}] (图层={up.Layer}, L={up.Length:F2}m) 尚未完成业务规则入库维护，仍停留在原规划图层",
-                    Remark = $"规划管 [{up.Handle}] (图层={up.Layer}, L={up.Length:F2}m) 尚未完成业务规则入库维护，仍停留在原规划图层",
+                    Description = $"新版管线 [{up.Handle}] (图层={up.Layer}, L={up.Length:F2}m) 尚未完成业务规则入库维护，仍停留在原规划图层",
+                    Remark = $"新版管线 [{up.Handle}] (图层={up.Layer}, L={up.Length:F2}m) 尚未完成业务规则入库维护，仍停留在原规划图层",
                     Solution = "双击定位该管线，回到【业务规则核查】完成确认并执行入库，或人工判定为已忽略后重新核验"
                 });
             }
@@ -550,7 +550,7 @@ namespace process_pipeline.Core.Maintenance
             {
                 attrIssueCount++;
                 string bh = conflictB.Split('(')[0].Trim();
-                string desc = $"上版管线 B[{conflictB}] 在本次维护中被多条规则执行了冲突修改";
+                string desc = $"上版管线 [{conflictB}] 在本次维护中被多条规则执行了冲突修改";
                 report.StructuredIssues.Add(new CheckIssueItem
                 {
                     IssueId = $"{qualRuleId}:B_{bh}:PREV_CONFLICT",
@@ -566,7 +566,7 @@ namespace process_pipeline.Core.Maintenance
                     Location = Point3d.Origin,
                     Description = desc,
                     Remark = desc,
-                    Solution = "请核实对应上版管线 B 的修改历史，必要时按 Ctrl+Z 撤销重复执行的规则后重新配对"
+                    Solution = "请核实对应上版管线的修改历史，必要时按 Ctrl+Z 撤销重复执行的规则后重新配对"
                 });
             }
 

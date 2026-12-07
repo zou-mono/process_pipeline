@@ -60,7 +60,7 @@ namespace process_pipeline.Utils
         private static readonly string[] SheetColumnHeaders =
         {
             "序号",
-            "编号",
+            "ID",
             "核查类型",
             "核查状态",
             "数据来源",
@@ -74,7 +74,7 @@ namespace process_pipeline.Utils
         {
             "序号",
             "核查类型",
-            "编号",
+            "ID",
             "核查状态",
             "数据来源",
             "所属图层",

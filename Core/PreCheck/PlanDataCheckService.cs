@@ -208,7 +208,6 @@ namespace process_pipeline.Core.PreCheck
             var rgbToRule = new Dictionary<string, PlanPipeCategoryRule>(StringComparer.OrdinalIgnoreCase);
             HashSet<string> whitelistedKnownLayers = BuildWhitelistedKnownLayers(cfg);
             List<string> specialtyKeywords = ResolveSpecialtyKeywords(cfg);
-            string allowedPipeLayerHint = string.Join("、", cfg.GetAllPipeLayers());
 
             if (cfg.Categories != null)
             {
@@ -321,7 +320,7 @@ namespace process_pipeline.Core.PreCheck
                                         Severity = PreCheckSeverity.Reviewable,
                                         PlanIssueKind = PlanIssueKind.DegenerateGeometry,
                                         Title = "退化零长度管线",
-                                        Description = $"图层 [{layerName}] 存在退化零长度图元 (Handle={handle}, 顶点数={vCount}, 闭合={isClosed}, 长度={curveLength:F4}m)。",
+                                        Description = $"退化零长度管线：管线 [{handle}] 位于图层 [{layerName}]（顶点数={vCount}, 闭合={(isClosed ? "是" : "否")}, 长度={curveLength:F4}m）。",
                                         TargetObjectId = objId,
                                         TargetHandle = handle,
                                         LayerName = layerName,
@@ -362,8 +361,8 @@ namespace process_pipeline.Core.PreCheck
                                     string colorDesc = FormatAciColorDescription(effectiveAci, colorRule);
                                     string expectedDesc = FormatAciColorDescription(layerRule.ColorAci, layerRule);
                                     string issueDesc = colorRule == null
-                                        ? $"管线颜色与图层不一致：图元实际颜色为 [{colorDesc}]，不属于标准三类管线颜色，且与所在图层 [{layerName}] 要求的 [{expectedDesc}] 冲突。"
-                                        : $"管线颜色与图层不一致：图元颜色为 [{colorDesc}]，但位于图层 [{layerName}]（要求 [{expectedDesc}]），已按颜色优先归为 [{colorRule.CategoryName}]。";
+                                        ? $"管线颜色与图层不一致：管线实际颜色为 [{colorDesc}]，不属于标准三类管线颜色，且与所在图层 [{layerName}] 要求的 [{expectedDesc}] 冲突。"
+                                        : $"管线颜色与图层不一致：管线颜色为 [{colorDesc}]，但位于图层 [{layerName}]（要求 [{expectedDesc}]），已按颜色优先归为 [{colorRule.CategoryName}]。";
 
                                     var mismatchItem = new PreCheckItem
                                     {
@@ -423,15 +422,15 @@ namespace process_pipeline.Core.PreCheck
                                     if (ent is Curve uncommCurve)
                                     {
                                         PreCheckService.TryGetCurveLength(uncommCurve, out double uncommLen);
-                                        uncommDesc = $"未标记入库的管线位于维护成果图层：曲线图元 [{handle}] (L={uncommLen:F2}m) 位于 [{layerName}]，缺少已入库标记（PIPE_MAINT_ROLE），疑为手工误置或残留旧版管线（新版数据标准管线图层要求：{allowedPipeLayerHint}）。";
+                                        uncommDesc = $"未标记入库的管线位于维护成果图层：管线 [{handle}] (L={uncommLen:F2}m) 位于 [{layerName}]，缺少已入库标记，疑为手工误置或残留上版管线。";
                                     }
                                     else if (ent is BlockReference uncommBr)
                                     {
-                                        uncommDesc = $"未标记入库的属性块位于维护成果图层：块图元 [{handle}]（块名：{uncommBr.Name}）位于 [{layerName}]，缺少已入库标记（PIPE_MAINT_ROLE），疑为手工误置或残留旧版属性块。";
+                                        uncommDesc = $"未标记入库的属性块位于维护成果图层：属性块 [{handle}]（块名：{uncommBr.Name}）位于 [{layerName}]，缺少已入库标记，疑为手工误置或残留上版属性块。";
                                     }
                                     else
                                     {
-                                        uncommDesc = $"未标记入库的图元位于维护成果图层：{ent.GetType().Name} [{handle}] 位于 [{layerName}]，缺少已入库标记（PIPE_MAINT_ROLE），疑为手工误置或残留旧版要素。";
+                                        uncommDesc = $"未标记入库的图元位于维护成果图层：{ent.GetType().Name} [{handle}] 位于 [{layerName}]，缺少已入库标记，疑为手工误置或残留上版图元。";
                                     }
 
                                     var uncommItem = new PreCheckItem
@@ -465,7 +464,7 @@ namespace process_pipeline.Core.PreCheck
                                     Severity = PreCheckSeverity.Reviewable,
                                     PlanIssueKind = PlanIssueKind.NonStandardLayer,
                                     Title = "图层名称不合规",
-                                    Description = $"管线图层名称不合规：曲线图元 [{handle}] (L={nonStdLen:F2}m) 位于非标准专业图层 [{layerName}]（新版数据标准管线图层要求：{allowedPipeLayerHint}）。",
+                                    Description = $"管线图层名称不合规：管线 [{handle}] (L={nonStdLen:F2}m) 位于非标准专业图层 [{layerName}]。",
                                     TargetObjectId = objId,
                                     TargetHandle = handle,
                                     LayerName = layerName,

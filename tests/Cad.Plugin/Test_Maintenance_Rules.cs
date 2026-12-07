@@ -92,8 +92,8 @@ namespace Cad.Plugin
                     c01Cand != null &&
                     c01Cand.Actions.Count == 1 &&
                     !c01Cand.Actions.Any(a => a.TargetRole == PipeSourceRole.PreviousB) &&
-                    c01Cand.Warnings.Any(w => w.Contains("B/A 冲突"));
-                AssertTrue(diffBSafe, "[CASE-01 边界] A现状400 < C500 且 B=600 不一致时，拦截为 E005 且候选 CASE-01 仅移动 A、提示 B/A 冲突、严禁覆盖 B");
+                    c01Cand.Warnings.Any(w => w.Contains("新版与上版管径冲突"));
+                AssertTrue(diffBSafe, "[CASE-01 边界] A现状400 < C500 且 B=600 不一致时，拦截为 E005 且候选 CASE-01 仅移动 A、提示新版与上版管径冲突、严禁覆盖 B");
             }
 
             // =========================================================================
@@ -623,14 +623,14 @@ namespace Cad.Plugin
                                         item1 != null &&
                                         item1.Status == IssueReviewStatus.ToRecheck &&
                                         p1?.SelectedCandidate?.CaseId == "CASE-01" &&
-                                        item1.Description.Contains("继承B:DN400"),
+                                        item1.Description.Contains("继承上版:DN400"),
                                         $"[CHKRULE 无标字同源现状管] A1 自动继承 B1(DN400) 进入待复核(ToRecheck, CASE-01)，描述={item1?.Description}");
 
                                     AssertTrue(
                                         item2 != null &&
                                         item2.Status == IssueReviewStatus.ToRecheck &&
                                         p2?.SelectedCandidate?.CaseId == "CASE-04" &&
-                                        item2.Description.Contains("继承B:DN500"),
+                                        item2.Description.Contains("继承上版:DN500"),
                                         $"[CHKRULE 无标字存量规划管] A2 自动继承 B2(DN500) 进入待复核(ToRecheck, CASE-04)，描述={item2?.Description}");
 
                                     AssertTrue(
@@ -644,7 +644,7 @@ namespace Cad.Plugin
                                         item4 != null &&
                                         item4.Status == IssueReviewStatus.ToRecheck &&
                                         p4?.SelectedCandidate?.CaseId == "CASE-06" &&
-                                        !item4.Description.Contains("继承B:"),
+                                        !item4.Description.Contains("继承上版:"),
                                         $"[CHKRULE 本图显式标注优先] A4 显式标注 'DN800' 优先于 B4(DN500)，准确命中 CASE-06(待复核)");
                                 }
                             }

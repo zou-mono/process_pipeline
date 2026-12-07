@@ -615,7 +615,7 @@ namespace Cad.Plugin
                             var rowHomoCase04 = mainVm.Rows.First(r =>
                                 r.SourceIssue.Status == IssueReviewStatus.ToRecheck &&
                                 r.SourceIssue.Description.Contains("CASE-04") &&
-                                r.SourceIssue.Description.Contains("继承B:DN600"));
+                                r.SourceIssue.Description.Contains("继承上版:DN600"));
                             var rowUpgradedE001 = mainVm.Rows.First(r =>
                                 r.SourceIssue.Status == IssueReviewStatus.Pending &&
                                 r.SourceIssue.Description.Contains("[E001]"));
@@ -746,7 +746,7 @@ namespace Cad.Plugin
                                 ptOpts.Keywords.Count == 3 &&
                                 ptOpts.Keywords.Default == "Flip" &&
                                 ptDisplay.Contains("反转管线(F)") &&
-                                ptDisplay.Contains("句柄定位(H)") &&
+                                ptDisplay.Contains("按ID定位(H)") &&
                                 ptDisplay.Contains("清空图层(C)"),
                                 $"[PT 统一工具菜单] 成功构建 3 项原生关键字菜单且记忆默认项 'Flip' ({ptDisplay})");
 
@@ -1224,7 +1224,7 @@ namespace Cad.Plugin
                                     mpA2?.Evaluation?.ErrorCode == "E002" &&
                                     mpA2.MatchContext.IsBClaimedByResolvedPlan &&
                                     string.Equals(mpA2.MatchContext.ClaimedByResolvedPlanHandleOnB, hA1, StringComparison.OrdinalIgnoreCase) &&
-                                    rowA2AfterMove.Remark.Contains($"已被已修复管线 A[{hA1}] 关联处置");
+                                    rowA2AfterMove.Remark.Contains($"已被已修复的新版管线 [{hA1}] 关联处置");
 
                                 // 验证右键确认无对应上版 B（及无对应 C）后可安全解除与 B1 的抢占并按 CASE-05 新增，绝不覆盖 B1
                                 s11Vm.SetSelectedRows(new[] { rowA2AfterMove }, syncCadSelection: false);
@@ -2039,6 +2039,7 @@ namespace Cad.Plugin
                                                             using (Transaction trBreak = planDb13.TransactionManager.StartTransaction())
                                                             {
                                                                 var ent105Break = trBreak.GetObject(attr105AfterRefresh.TargetObjectId, OpenMode.ForWrite);
+                                                                process_pipeline.Geometry.PipeSpatialMatcher.ClearTextLinkedHandleFromXData(ent105Break, planDb13, trBreak);
                                                                 process_pipeline.Geometry.PipeSpatialMatcher.ClearLinkedHandleFromXData(ent105Break);
                                                                 trBreak.Commit();
                                                             }

@@ -110,7 +110,7 @@ namespace process_pipeline.Forms
 
             var metaParts = new List<string>();
             if (!string.IsNullOrWhiteSpace(TargetHandle))
-                metaParts.Add($"标注句柄：[{TargetHandle}]");
+                metaParts.Add($"标注 ID：[{TargetHandle}]");
             if (!string.IsNullOrWhiteSpace(TargetLayer))
                 metaParts.Add($"图层：{TargetLayer}");
             if (!string.IsNullOrWhiteSpace(AssociatedPipeHandle))

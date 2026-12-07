@@ -169,7 +169,7 @@ namespace process_pipeline.Core.Config
         public string CompareSegment { get; set; } = "上版数据核查";
         public string MaintainPipe { get; set; } = "业务规则核查";
         public string CheckQuality { get; set; } = "成果质量核验";
-        public string SelectByHandle { get; set; } = "句柄定位选择";
+        public string SelectByHandle { get; set; } = "按 ID 定位选择";
     }
 
     /// <summary>

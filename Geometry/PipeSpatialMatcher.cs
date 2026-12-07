@@ -1582,7 +1582,7 @@ namespace process_pipeline.Geometry
                     }
                     else if (hasIrregularLabel)
                     {
-                        description = $"不规范文字标注待核查：管线 [{pipe.Handle}] 配对标注 [{best.Attachment.Handle}] '{best.Attachment.BlockNameOrText}' 含{irregularReason}（距曲线={best.DistanceToCurve:F2}m）";
+                        description = $"不规范文字标注待核查：管线 [{pipe.Handle}] 配对文字标注 [{best.Attachment.Handle}] '{best.Attachment.BlockNameOrText}' 含{irregularReason}（距曲线={best.DistanceToCurve:F2}m）";
                     }
                     else if (hasOnePipeMultiLabel)
                     {
@@ -1596,7 +1596,8 @@ namespace process_pipeline.Geometry
                     }
                     else if (hasSpatialAmbiguity)
                     {
-                        description = $"空间邻近歧义待核查：管线 [{pipe.Handle}] 附近存在 {pipeCands.Count} 个距离相近的候选属性要素，已暂取最优 [{best.Attachment.Handle}]（距曲线={best.DistanceToCurve:F2}m, 距外包框中心={best.DistanceToCenter:F2}m）";
+                        string candKindText = options.IsTextAnnotationMode ? "候选文字标注" : "候选属性块";
+                        description = $"空间邻近歧义待核查：管线 [{pipe.Handle}] 附近存在 {pipeCands.Count} 个距离相近的{candKindText}，已暂取最优 [{best.Attachment.Handle}]（距曲线={best.DistanceToCurve:F2}m, 距外包框中心={best.DistanceToCenter:F2}m）";
                     }
                     else
                     {
@@ -1688,13 +1689,16 @@ namespace process_pipeline.Geometry
                     }
                     else
                     {
+                        string noMatchDesc = options.IsTextAnnotationMode
+                            ? $"无配对文字标注待核查：管线 [{pipe.Handle}] (图层: {pipe.LayerName}, L={pipe.Length:F2}m) 在搜索半径内未找到匹配的文字标注"
+                            : $"无配对属性块待核查：管线 [{pipe.Handle}] (图层: {pipe.LayerName}, L={pipe.Length:F2}m) 在搜索半径内未找到匹配的 ws 属性块";
                         var noMatchItem = new PipeAttachmentMatchItem
                         {
                             Status = SpatialMatchStatus.NoMatchPipe,
                             Channel = SpatialMatchChannel.None,
                             Pipe = pipe,
                             ClosestPointOnPipe = pipe.MidPoint,
-                            Description = $"无配对标注待核查：管线 [{pipe.Handle}] (图层: {pipe.LayerName}, 长度: {pipe.Length:F2}m) 在搜索半径内未找到匹配的属性块/文字标注"
+                            Description = noMatchDesc
                         };
                         summary.UnmatchedPipes.Add(noMatchItem);
                         if (!pipe.PipeId.IsNull)
@@ -1755,7 +1759,9 @@ namespace process_pipeline.Geometry
                                     true)
                             },
                             PeerReferenceObjectIds = orphanPeerIds,
-                            Description = $"一管多标多余标注待核查{irregTag}：标注 [{att.Handle}] '{att.BlockNameOrText}' 紧邻管线 [{nearestPipeCand.Pipe.Handle}]（距曲线={nearestPipeCand.DistanceToCurve:F2}m），该管线已配对 {ownerLabelInfo}"
+                            Description = options.IsTextAnnotationMode
+                                ? $"一管多标多余标注待核查{irregTag}：文字标注 [{att.Handle}] '{att.BlockNameOrText}' 紧邻管线 [{nearestPipeCand.Pipe.Handle}]（距曲线={nearestPipeCand.DistanceToCurve:F2}m），该管线已配对 {ownerLabelInfo}"
+                                : $"一管多标多余属性块待核查{irregTag}：属性块 [{att.Handle}] '{att.BlockNameOrText}' 紧邻管线 [{nearestPipeCand.Pipe.Handle}]（距曲线={nearestPipeCand.DistanceToCurve:F2}m），该管线已配对 {ownerLabelInfo}"
                         });
                     }
                     else
@@ -1798,7 +1804,7 @@ namespace process_pipeline.Geometry
 
                         string orphanPrefix = options.ConsolidateSameDiameterMultiLabels
                             ? $"孤立/超距标注待核查{irregTag}：文字标注 [{att.Handle}] '{att.BlockNameOrText}' (图层: {att.LayerName}) 在常规半径与平行角容差内未配对管线{distHint}"
-                            : $"一管多标多余/超距标注待核查{irregTag}：属性要素 [{att.Handle}] '{att.BlockNameOrText}' (图层: {att.LayerName}) 在常规半径内未配对管线{distHint}";
+                            : $"孤立/超距属性块待核查{irregTag}：属性块 [{att.Handle}] '{att.BlockNameOrText}' (图层: {att.LayerName}) 在常规半径内未配对管线{distHint}";
 
                         summary.OrphanAttachments.Add(new PipeAttachmentMatchItem
                         {

@@ -965,7 +965,7 @@ namespace process_pipeline.Forms
 
         private string _pipeListHeaderText = "管线列表 (0)";
         private string _statusSummaryText = "暂未加载管线数据";
-        private string _emptyDetailHintText = "请展开左侧分类点击管线编号，或在图面点选管线查看属性";
+        private string _emptyDetailHintText = "请展开左侧分类点击管线 ID，或在图面点选管线查看属性";
         private Visibility _emptyDetailHintVisibility = Visibility.Visible;
 
         public event Action<PipeAttrTreeNodeVm> RequestBringNodeIntoView;
@@ -1444,9 +1444,9 @@ namespace process_pipeline.Forms
         {
             var defs = new List<FieldSearchFieldDefinition>
             {
-                new FieldSearchFieldDefinition("__HANDLE__", "句柄", new[] { "HANDLE", "编号", "ID", "管线句柄" }, includeInFreeText: true, isHighlightable: false, matchMode: FieldMatchMode.ExactIdentifier),
+                new FieldSearchFieldDefinition("__HANDLE__", "ID", new[] { "编号", "管线ID", "HANDLE", "句柄", "管线句柄" }, includeInFreeText: true, isHighlightable: false, matchMode: FieldMatchMode.ExactIdentifier),
                 new FieldSearchFieldDefinition("__LAYER__", "图层", new[] { "LAYER", "图层名" }, includeInFreeText: true, isHighlightable: false),
-                new FieldSearchFieldDefinition("__BLOCK__", "块句柄", new[] { "BLOCK", "属性块句柄" }, includeInFreeText: true, isHighlightable: false, matchMode: FieldMatchMode.ExactIdentifier),
+                new FieldSearchFieldDefinition("__BLOCK__", "属性块ID", new[] { "BLOCK", "块ID", "块句柄", "属性块句柄" }, includeInFreeText: true, isHighlightable: false, matchMode: FieldMatchMode.ExactIdentifier),
                 new FieldSearchFieldDefinition("__GROUP__", "状态", new[] { "GROUP", "分组", "状态分类" }, includeInFreeText: false, isHighlightable: false),
                 new FieldSearchFieldDefinition("__SUMMARY__", "状态摘要", new[] { "SUMMARY", "缺项", "冲突" }, includeInFreeText: true, isHighlightable: false)
             };
@@ -2382,13 +2382,13 @@ namespace process_pipeline.Forms
             {
                 if (_selectedTreeNode == null)
                 {
-                    EmptyDetailHintText = "请展开左侧分类点击管线编号，或在图面点选管线查看属性";
+                    EmptyDetailHintText = "请展开左侧分类点击管线 ID，或在图面点选管线查看属性";
                 }
                 else if (_selectedTreeNode.IsGroupHeader)
                 {
                     EmptyDetailHintText = _selectedTreeNode.TotalRecordCount == 0
                         ? $"【{_selectedTreeNode.Title}】当前无管线记录"
-                        : $"【{_selectedTreeNode.Title}】共 {_selectedTreeNode.TotalRecordCount} 条管线\n请展开并点击具体管线编号查看全部 19 项属性";
+                        : $"【{_selectedTreeNode.Title}】共 {_selectedTreeNode.TotalRecordCount} 条管线\n请展开并点击具体管线 ID 查看全部 19 项属性";
                 }
                 EmptyDetailHintVisibility = Visibility.Visible;
                 return;
@@ -3738,7 +3738,7 @@ namespace process_pipeline.Forms
                 }
                 else
                 {
-                    EmptyDetailHintText = "请展开左侧分类点击管线编号，或在图面点选管线查看属性";
+                    EmptyDetailHintText = "请展开左侧分类点击管线 ID，或在图面点选管线查看属性";
                 }
                 EmptyDetailHintVisibility = Visibility.Visible;
             }

@@ -64,8 +64,8 @@ namespace process_pipeline.Core.Maintenance.Rules
                     HasBlockingGate = true,
                     ErrorCode = MaintenanceRuleEngine.ErrorMatchReviewRequired,
                     ObjectiveReason =
-                        $"[{MaintenanceRuleEngine.ErrorMatchReviewRequired} 待确认无对应B/C] {MaintenanceRuleEngine.FormatFactSummary(context)}：自动检索未匹配到同路由对象，需人工确认后方可按 CASE-05 新增",
-                    HelpSolution = "双击定位核实周边是否存在漏配对的上版 B 或勘测 C；若确无对应管线，右键点击‘确认无对应 B 与 C’即可进入待复核执行 CASE-05",
+                        $"[{MaintenanceRuleEngine.ErrorMatchReviewRequired} 待确认无对应上版与勘测管线] {MaintenanceRuleEngine.FormatFactSummary(context)}：自动检索未匹配到同路由对象，需人工确认后方可按需新增入库",
+                    HelpSolution = "双击定位核实周边是否存在漏配对的上版管线或勘测管线；若确无对应管线，右键点击【确认无对应上版与勘测管线】即可进入待复核（CASE-05）",
                     EffectiveCandidates = previewList
                 };
             }
@@ -86,8 +86,8 @@ namespace process_pipeline.Core.Maintenance.Rules
                     HasBlockingGate = true,
                     ErrorCode = MaintenanceRuleEngine.ErrorMatchReviewRequired,
                     ObjectiveReason =
-                        $"[{MaintenanceRuleEngine.ErrorMatchReviewRequired} 待确认无对应C] {MaintenanceRuleEngine.FormatFactSummary(context)}：dA < dB 且未搜到勘测管，需人工确认无对应 C 后方可按 CASE-07 将旧 B 转待补测",
-                    HelpSolution = "核实图面确无同路由勘测管 C 后，右键点击‘确认无对应 C’以启用 CASE-07（旧 B 保留原管径转入待补测图层）",
+                        $"[{MaintenanceRuleEngine.ErrorMatchReviewRequired} 待确认无对应勘测管线] {MaintenanceRuleEngine.FormatFactSummary(context)}：新版管径小于上版管径且未搜到勘测管线，需人工确认无对应勘测管线后方可按 CASE-07 将上版管线转待补测",
+                    HelpSolution = "核实图面确无同路由勘测管线后，右键点击【确认无对应勘测管线】以启用 CASE-07（上版管线保留原管径转入待补测图层）",
                     EffectiveCandidates = previewList
                 };
             }
@@ -106,7 +106,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                         HasBlockingGate = true,
                         ErrorCode = MaintenanceRuleEngine.ErrorRuleConflictOrUncovered,
                         ObjectiveReason =
-                            $"[{MaintenanceRuleEngine.ErrorRuleConflictOrUncovered} 三方管径冲突] {MaintenanceRuleEngine.FormatFactSummary(context)}：A < B 且勘测 C 存在但与 A 不相等，不满足 CASE-08 替换条件",
+                            $"[{MaintenanceRuleEngine.ErrorRuleConflictOrUncovered} 三方管径冲突] {MaintenanceRuleEngine.FormatFactSummary(context)}：新版管径小于上版管径，且勘测管径与新版不一致，不满足 CASE-08 替代新增条件",
                         HelpSolution = "三方管径互不吻合，禁止自动更改或转移上版管线；请人工核实规划依据与现场勘测后，在右键菜单【指定维护方案】中选定入库方案",
                         EffectiveCandidates = candidates
                     };
@@ -141,7 +141,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                     HasBlockingGate = true,
                     ErrorCode = MaintenanceRuleEngine.ErrorRuleConflictOrUncovered,
                     ObjectiveReason =
-                        $"[{MaintenanceRuleEngine.ErrorRuleConflictOrUncovered}] 规划新建管 A[{a.Handle}]({a.Diameter.FormatDisplayText()}) > 同路由勘测 C[{context.MatchedC.Handle}]({context.MatchedC.Diameter.FormatDisplayText()})：规划未实施或未完全实施",
+                        $"[{MaintenanceRuleEngine.ErrorRuleConflictOrUncovered}] 新版规划新建管 [{a.Handle}]({a.Diameter.FormatDisplayText()}) 管径大于同路由勘测管线 [{context.MatchedC.Handle}]({context.MatchedC.Diameter.FormatDisplayText()})：规划未实施或未完全实施",
                     HelpSolution = "系统不自动将其改写为规划改建；请人工核实该新建管与现状勘测管关系，在右键菜单【指定维护方案】中选定入库方案",
                     EffectiveCandidates = candidates
                 };

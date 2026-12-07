@@ -43,7 +43,7 @@
             </ResourceDictionary.MergedDictionaries>
           </ResourceDictionary>
         </ContextMenu.Resources>
-        <MenuItem Header="编号"
+        <MenuItem Header="ID"
                   Command="{Binding ToggleGridColumnCommand}"
                   CommandParameter="Id"
                   IsEnabled="{Binding CanToggleIdColumn}"
@@ -1093,11 +1093,11 @@
                                      Width="196"
                                      VerticalAlignment="Center"
                                      Text="{Binding Keyword, Mode=TwoWay}"
-                                     PlaceholderText="搜索编号 / 类型 / 备注..."
+                                     PlaceholderText="搜索 ID / 类型 / 备注..."
                                      HistoryItems="{Binding SearchHistoryItems}"
                                      CommitCommand="{Binding CommitSearchHistoryCommand}"
                                      ClearCommand="{Binding ClearSearchCommand}"
-                                     ToolTip="关键字筛选&#x0a;输入管线编号、核查类型、图层、状态、坐标或备注关键字，支持 字段=值 表达式（如 状态=待核查 图层~现状）与容错匹配。"/>
+                                     ToolTip="关键字筛选&#x0a;输入管线 ID、核查类型、图层、状态、坐标或备注关键字，支持 字段=值 表达式（如 状态=待核查 图层~现状）与容错匹配。"/>
     </ToolBar>
 
     <!-- 中部 -->
@@ -1383,13 +1383,13 @@
                 <MenuItem Header="{Binding ExecuteMaintenanceMenuHeader}"
                           Command="{Binding ExecuteSelectedMaintenanceCommand}"
                           Visibility="{Binding ExecuteMaintenanceMenuVisibility}"/>
-                <MenuItem Header="动态维护配对：确认无对应 B 与 C"
+                <MenuItem Header="确认无对应上版与勘测管线"
                           Command="{Binding ConfirmNoBAndNoCCommand}"
                           Visibility="{Binding ConfirmNoBAndNoCMenuVisibility}"/>
-                <MenuItem Header="动态维护配对：确认无对应上版 B"
+                <MenuItem Header="确认无对应上版管线"
                           Command="{Binding ConfirmNoPreviousBCommand}"
                           Visibility="{Binding ConfirmNoPreviousBMenuVisibility}"/>
-                <MenuItem Header="动态维护配对：确认无对应勘测 C"
+                <MenuItem Header="确认无对应勘测管线"
                           Command="{Binding ConfirmNoSurveyCCommand}"
                           Visibility="{Binding ConfirmNoSurveyCMenuVisibility}"/>
                 <MenuItem Header="{Binding MaintOption1Header}"
@@ -1450,7 +1450,7 @@
             </DataGrid.ContextMenu>
 
             <DataGrid.Columns>
-              <DataGridTextColumn Header="编号"
+              <DataGridTextColumn Header="ID"
                                   Binding="{Binding Id}"
                                   Width="64"
                                   MinWidth="50"

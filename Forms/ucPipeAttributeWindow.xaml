@@ -523,11 +523,11 @@
                                    Grid.Column="9"
                                    VerticalAlignment="Center"
                                    Text="{Binding SearchKeyword, Mode=TwoWay}"
-                                   PlaceholderText="搜索句柄 / 属性..."
+                                   PlaceholderText="搜索 ID / 属性..."
                                    HistoryItems="{Binding SearchHistoryItems}"
                                    CommitCommand="{Binding CommitSearchHistoryCommand}"
                                    ClearCommand="{Binding ClearSearchCommand}"
-                                   ToolTip="关键字筛选&#x0a;输入管线句柄、图层名或任意属性值关键字，实时过滤左侧管线树。"/>
+                                   ToolTip="关键字筛选&#x0a;输入管线 ID、图层名或任意属性值关键字，实时过滤左侧管线树。"/>
       </Grid>
     </Border>
 

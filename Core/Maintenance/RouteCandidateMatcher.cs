@@ -952,7 +952,7 @@ namespace process_pipeline.Core.Maintenance
                 eval.ObjectiveDescription =
                     $"[{chosen.CaseId} 人工选定->{chosen.PlanResultCategory}] {MaintenanceRuleEngine.FormatFactSummary(eval.MatchContext)}";
                 eval.HelpSolution =
-                    $"已人工选定执行 {chosen.FormatActionPreview()}；右键点击‘确认并执行推荐方案’完成双图落盘";
+                    $"已人工选定执行 {chosen.FormatActionPreview()}；右键点击【确认并执行方案】完成新版与上版图纸同步更新";
             }
         }
 

@@ -14,7 +14,7 @@ namespace process_pipeline.Core.Maintenance.Rules
     public sealed class Case04Rule : IMaintenanceCaseRule
     {
         public string CaseId => "CASE-04";
-        public string CaseTitle => "规划与上版管径一致";
+        public string CaseTitle => "新版与上版管径一致（无调整）";
 
         public ReviewCaseCandidate Evaluate(
             RouteMatchContext context,
@@ -56,7 +56,7 @@ namespace process_pipeline.Core.Maintenance.Rules
     public sealed class Case05Rule : IMaintenanceCaseRule
     {
         public string CaseId => "CASE-05";
-        public string CaseTitle => "仅存在最新规划管线（已确认无对应B与C）";
+        public string CaseTitle => "仅存在新版管线（已确认无对应上版与勘测管线，需新增）";
 
         public ReviewCaseCandidate Evaluate(
             RouteMatchContext context,
@@ -104,7 +104,7 @@ namespace process_pipeline.Core.Maintenance.Rules
     public sealed class Case06Rule : IMaintenanceCaseRule
     {
         public string CaseId => "CASE-06";
-        public string CaseTitle => "规划管径大于上版管径（更新B管径）";
+        public string CaseTitle => "新版管径大于上版管径（有调整，更新上版管径）";
 
         public ReviewCaseCandidate Evaluate(
             RouteMatchContext context,
@@ -146,7 +146,7 @@ namespace process_pipeline.Core.Maintenance.Rules
     public sealed class Case07Rule : IMaintenanceCaseRule
     {
         public string CaseId => "CASE-07";
-        public string CaseTitle => "规划管径小于上版且无勘测（旧B转待补测）";
+        public string CaseTitle => "新版管径小于上版且无勘测管线（有调整，上版管转待补测）";
 
         public ReviewCaseCandidate Evaluate(
             RouteMatchContext context,
@@ -197,10 +197,10 @@ namespace process_pipeline.Core.Maintenance.Rules
                 {
                     ["_PRESERVE_WIDTH"] = $"{oldBWidth:0}"
                 },
-                SummaryText = $"将旧 B[{context.MatchedB.Handle}] 及原属性块[{context.MatchedB.AttributeBlockHandle}] 转入 [{profile.PreviousPendingSurveyLayer}]（保留原 WIDTH={oldBWidth:0} 不覆盖）"
+                SummaryText = $"将上版管线 [{context.MatchedB.Handle}] 及关联属性块 [{context.MatchedB.AttributeBlockHandle}] 转入 [{profile.PreviousPendingSurveyLayer}]（保留原管径 WIDTH={oldBWidth:0} 不覆盖）"
             });
 
-            candidate.Warnings.Add("缺少同路由勘测 C 证据，旧 B 转入待补测图层留待现场核实");
+            candidate.Warnings.Add("缺少同路由勘测管线证据，上版管线转入待补测图层留待现场核实");
             return candidate;
         }
     }
@@ -214,7 +214,7 @@ namespace process_pipeline.Core.Maintenance.Rules
     public sealed class Case08Rule : IMaintenanceCaseRule
     {
         public string CaseId => "CASE-08";
-        public string CaseTitle => "规划小于上版且与勘测一致（旧B转删除标记）";
+        public string CaseTitle => "新版管径小于上版且与勘测一致（替代新增，上版管转删除标记）";
 
         public ReviewCaseCandidate Evaluate(
             RouteMatchContext context,
@@ -268,7 +268,7 @@ namespace process_pipeline.Core.Maintenance.Rules
                 {
                     ["_OLD_WIDTH"] = $"{oldBWidth:0}"
                 },
-                SummaryText = $"将旧 B[{context.MatchedB.Handle}](DN{oldBWidth:0}) 及原属性块[{context.MatchedB.AttributeBlockHandle}] 转入 [{profile.PreviousDeletedMarkLayer}]（严禁物理删图）"
+                SummaryText = $"将上版管线 [{context.MatchedB.Handle}](DN{oldBWidth:0}) 及关联属性块 [{context.MatchedB.AttributeBlockHandle}] 转入 [{profile.PreviousDeletedMarkLayer}]（严禁物理删图）"
             });
 
             return candidate;
