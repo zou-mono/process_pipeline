@@ -703,6 +703,232 @@ namespace process_pipeline.Core
     }
 
     /// <summary>
+    /// 图面拾取流向箭头并持久化关联至一条或多条管线的可逆操作（CHKFLOW 3.4）：
+    /// 1. 向管线写入 PIPE_FLOW_ARROW XData 指向所选流向箭头句柄；
+    /// 2. 当管线与所选箭头反向且允许自动翻转时，在同一事务内同步翻转管线走向，使流向立即一致；
+    /// 3. 联动刷新 CHKFLOW 核查会话与 PIPEATTR（LX 字段），完整融入 AutoCAD 原生 Ctrl+Z / Ctrl+Y。
+    /// </summary>
+    public class LinkPipeFlowArrowOperation : IUserOperation
+    {
+        private sealed class PipeArrowLinkRecord
+        {
+            public ObjectId PipeId { get; set; }
+            public string PipeHandle { get; set; } = string.Empty;
+            public string PreviousPinnedArrowHandle { get; set; } = string.Empty;
+            public bool HasCaptured { get; set; }
+            public bool ReversedByOp { get; set; }
+            public bool Linked { get; set; }
+        }
+
+        private readonly List<PipeArrowLinkRecord> _records;
+        private readonly ObjectId _targetArrowId;
+        private readonly string _targetArrowHandle;
+        private readonly Autodesk.AutoCAD.Geometry.Point3d _targetArrowPosition;
+        private readonly double _targetArrowAngle;
+        private readonly bool _autoReverseIfOpposite;
+        private readonly Database _targetDatabase;
+        private readonly Action<IReadOnlyList<ObjectId>, bool> _onAfterExecuteOrUndo;
+
+        public string Description { get; }
+        public bool TouchesCadDatabase => true;
+        public ObjectId TargetObjectId => _records.Count > 0 ? _records[0].PipeId : ObjectId.Null;
+        public string LinkedArrowHandle => _targetArrowHandle;
+        public int LastLinkedCount => _records.Count(r => r.Linked);
+        public int LastReversedCount => _records.Count(r => r.ReversedByOp);
+
+        public LinkPipeFlowArrowOperation(
+            IEnumerable<ObjectId> pipeIds,
+            ObjectId targetArrowId,
+            Autodesk.AutoCAD.Geometry.Point3d targetArrowPosition,
+            double targetArrowAngle,
+            bool autoReverseIfOpposite = true,
+            Action<IReadOnlyList<ObjectId>, bool> onAfterExecuteOrUndo = null,
+            Database targetDatabase = null)
+        {
+            if (pipeIds == null)
+                throw new ArgumentNullException(nameof(pipeIds));
+            if (targetArrowId.IsNull)
+                throw new ArgumentException("目标流向箭头 ObjectId 不能为空", nameof(targetArrowId));
+
+            _targetArrowId = targetArrowId;
+            _targetArrowHandle = targetArrowId.IsValid ? targetArrowId.Handle.ToString() : string.Empty;
+            _targetArrowPosition = targetArrowPosition;
+            _targetArrowAngle = targetArrowAngle;
+            _autoReverseIfOpposite = autoReverseIfOpposite;
+            _onAfterExecuteOrUndo = onAfterExecuteOrUndo;
+            _targetDatabase = targetDatabase;
+
+            var seen = new HashSet<ObjectId>();
+            _records = new List<PipeArrowLinkRecord>();
+            foreach (ObjectId pid in pipeIds)
+            {
+                if (!pid.IsNull && pid != targetArrowId && seen.Add(pid))
+                {
+                    _records.Add(new PipeArrowLinkRecord
+                    {
+                        PipeId = pid,
+                        PipeHandle = pid.IsValid ? pid.Handle.ToString() : string.Empty
+                    });
+                }
+            }
+
+            if (_records.Count == 0)
+                throw new ArgumentException("待关联流向箭头的管线集合不能为空", nameof(pipeIds));
+
+            string lxCode = Geometry.GeometryHelper.ClassifyFlowDirectionCode(_targetArrowAngle);
+            string lxLabel = AttributeEditor.PipeAttributeSchemaReader.FormatForUiDisplay("LX", lxCode);
+            Description = _records.Count == 1
+                ? $"关联管线 [{_records[0].PipeHandle}] 至流向箭头 [{_targetArrowHandle}]（{lxLabel}）"
+                : $"批量关联 {_records.Count} 条管线至流向箭头 [{_targetArrowHandle}]（{lxLabel}）";
+        }
+
+        public void Execute()
+        {
+            Apply(isUndo: false);
+        }
+
+        public void Undo()
+        {
+            Apply(isUndo: true);
+        }
+
+        private void Apply(bool isUndo)
+        {
+            Database db = ResolveTargetDatabase();
+            if (db == null)
+                return;
+
+            Document activeDoc = null;
+            try { activeDoc = AcadApp.DocumentManager?.MdiActiveDocument; } catch { activeDoc = null; }
+            bool isActiveDoc = activeDoc != null && !activeDoc.IsDisposed && WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, db);
+
+            DocumentLock docLock = WorkbenchXrefManager.AcquireDocumentLockIfNeeded(db);
+            Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
+            var touchedPipeIds = new List<ObjectId>(_records.Count);
+
+            try
+            {
+                if (prevWorkingDb != db)
+                {
+                    HostApplicationServices.WorkingDatabase = db;
+                }
+
+                if (isActiveDoc)
+                {
+                    try
+                    {
+                        process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphics(activeDoc);
+                        activeDoc.Editor?.SetImpliedSelection(Array.Empty<ObjectId>());
+                    }
+                    catch { }
+                }
+
+                using (process_pipeline.Utils.PaletteRefreshManager.SuppressEventsScope())
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    Commands.FlowArrowService.EnsureFlowArrowRegAppRegistered(db, tr);
+
+                    foreach (PipeArrowLinkRecord rec in _records)
+                    {
+                        if (!rec.PipeId.IsValid || rec.PipeId.IsErased)
+                            continue;
+
+                        Curve cv = tr.GetObject(rec.PipeId, OpenMode.ForWrite, false) as Curve;
+                        if (cv == null || cv.IsErased)
+                            continue;
+
+                        if (!isUndo)
+                        {
+                            rec.Linked = false;
+                            rec.ReversedByOp = false;
+                            if (!rec.HasCaptured)
+                            {
+                                rec.PipeHandle = cv.Handle.ToString();
+                                rec.PreviousPinnedArrowHandle = Commands.FlowArrowService.ReadLinkedArrowHandleFromXData(cv);
+                                rec.HasCaptured = true;
+                            }
+
+                            if (_autoReverseIfOpposite &&
+                                Commands.FlowArrowService.IsPipeOppositeToPinnedArrow(cv, _targetArrowPosition, _targetArrowAngle, out _, out _, out _))
+                            {
+                                cv.ReverseCurve();
+                                rec.ReversedByOp = true;
+                            }
+
+                            Commands.FlowArrowService.WriteLinkedArrowHandleToXData(cv, _targetArrowHandle);
+                            cv.RecordGraphicsModified(true);
+                            rec.Linked = true;
+                            touchedPipeIds.Add(rec.PipeId);
+                        }
+                        else
+                        {
+                            if (rec.ReversedByOp)
+                            {
+                                cv.ReverseCurve();
+                                rec.ReversedByOp = false;
+                            }
+
+                            if (!string.IsNullOrWhiteSpace(rec.PreviousPinnedArrowHandle))
+                            {
+                                Commands.FlowArrowService.WriteLinkedArrowHandleToXData(cv, rec.PreviousPinnedArrowHandle);
+                            }
+                            else
+                            {
+                                Commands.FlowArrowService.ClearLinkedArrowHandleFromXData(cv);
+                            }
+
+                            cv.RecordGraphicsModified(true);
+                            touchedPipeIds.Add(rec.PipeId);
+                        }
+                    }
+
+                    tr.Commit();
+                }
+
+                if (isActiveDoc && touchedPipeIds.Count > 0)
+                {
+                    try
+                    {
+                        db.TransactionManager?.QueueForGraphicsFlush();
+                        activeDoc.TransactionManager?.FlushGraphics();
+                        activeDoc.Editor?.UpdateScreen();
+                    }
+                    catch { }
+                }
+
+                if (touchedPipeIds.Count > 0)
+                {
+                    ResolveFlowArrowConflictOperation.SyncPipesFlowContext(
+                        db,
+                        touchedPipeIds,
+                        isUndo ? "CHKFLOW:UndoLinkArrow" : "CHKFLOW:LinkArrow");
+                    _onAfterExecuteOrUndo?.Invoke(touchedPipeIds, isUndo);
+                }
+            }
+            finally
+            {
+                if (prevWorkingDb != null)
+                {
+                    try { HostApplicationServices.WorkingDatabase = prevWorkingDb; } catch { }
+                }
+                docLock?.Dispose();
+            }
+        }
+
+        private Database ResolveTargetDatabase()
+        {
+            if (_targetDatabase != null)
+                return _targetDatabase;
+            foreach (var rec in _records)
+            {
+                if (!rec.PipeId.IsNull && rec.PipeId.Database != null)
+                    return rec.PipeId.Database;
+            }
+            try { return AcadApp.DocumentManager?.MdiActiveDocument?.Database; } catch { return null; }
+        }
+    }
+
+    /// <summary>
     /// 解除管线流向箭头持久化关联（清除 PIPE_FLOW_ARROW XData）可逆操作（支持单条与批量，BUG-16）：
     /// 1. 清除管线上的 PIPE_FLOW_ARROW 扩展数据并局部重跑 CHKFLOW 恢复待核查冲突项与 PipeDatasetContext；
     /// 2. 广播会话变更事件实时同步属性编辑面板（PIPEATTR）与核查面板；

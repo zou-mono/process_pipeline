@@ -906,6 +906,7 @@ namespace process_pipeline.Forms
         public ICommand ReverseSelectedPipeCommand { get; }
         public ICommand ResolveFlowWithSameArrowCommand { get; }
         public ICommand ResolveFlowWithReverseArrowCommand { get; }
+        public ICommand PickFlowArrowToLinkCommand { get; }
         public ICommand UnlinkFlowArrowCommand { get; }
         public ICommand BindSelectedGroupCommand { get; }
         public ICommand LinkSingleDirectTextCommand { get; }
@@ -1127,6 +1128,7 @@ namespace process_pipeline.Forms
             ReverseSelectedPipeCommand = new RelayCommand(_ => ReverseSelectedPipe(), _ => CanReverseSelectedPipe());
             ResolveFlowWithSameArrowCommand = new RelayCommand(_ => ResolveSelectedFlowArrowConflict(useReverseArrow: false), _ => CanResolveSelectedFlowConflict());
             ResolveFlowWithReverseArrowCommand = new RelayCommand(_ => ResolveSelectedFlowArrowConflict(useReverseArrow: true), _ => CanResolveSelectedFlowConflict());
+            PickFlowArrowToLinkCommand = new RelayCommand(_ => RunInCadCommandContext(() => ExecutePickFlowArrowToLink()), _ => CanPickFlowArrowToLink());
             UnlinkFlowArrowCommand = new RelayCommand(_ => UnlinkSelectedPipesFlowArrow(), _ => CanUnlinkSelectedFlowArrow());
             BindSelectedGroupCommand = new RelayCommand(_ => BindSelectedPipeGroups(), _ => CanBindSelectedGroup());
             LinkSingleDirectTextCommand = new RelayCommand(_ => ExecuteLinkSingleDirectText(), _ => GetSingleRowTextAnnotationCandidates().Count == 1);
@@ -1940,6 +1942,22 @@ namespace process_pipeline.Forms
         public System.Windows.Visibility ResolveFlowConflictMenuVisibility =>
             CanResolveSelectedFlowConflict() ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
 
+        public System.Windows.Visibility PickFlowArrowMenuVisibility =>
+            CanPickFlowArrowToLink() ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+
+        public string PickFlowArrowMenuHeader
+        {
+            get
+            {
+                int count = GetPickableFlowArrowPipeRows().Count;
+                if (count > 1)
+                    return $"图面拾取流向箭头批量关联 (共 {count} 条)...";
+                return CanUnlinkSelectedFlowArrow()
+                    ? "图面拾取其他流向箭头改绑..."
+                    : "图面拾取流向箭头关联...";
+            }
+        }
+
         public System.Windows.Visibility UnlinkFlowArrowMenuVisibility =>
             CanUnlinkSelectedFlowArrow() ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
 
@@ -1953,7 +1971,7 @@ namespace process_pipeline.Forms
         }
 
         public System.Windows.Visibility FlowArrowFixSeparatorVisibility =>
-            (CanReverseSelectedPipe() || CanResolveSelectedFlowConflict() || CanUnlinkSelectedFlowArrow())
+            (CanReverseSelectedPipe() || CanResolveSelectedFlowConflict() || CanPickFlowArrowToLink() || CanUnlinkSelectedFlowArrow())
                 ? System.Windows.Visibility.Visible
                 : System.Windows.Visibility.Collapsed;
 
@@ -4553,6 +4571,22 @@ namespace process_pipeline.Forms
 
         public bool CanUnlinkSelectedFlowArrow() => GetUnlinkableFlowArrowPipeRows().Count > 0;
 
+        /// <summary>
+        /// 获取当前右键目标行中支持“图面拾取流向箭头关联 / 改绑”的 CHKFLOW 管线行（覆盖 3.4 无匹配/超距超角箭头及已关联改绑）。
+        /// </summary>
+        public IReadOnlyList<PipeRowVm> GetPickableFlowArrowPipeRows()
+        {
+            return GetActionTargetRows()
+                .Where(r => r?.SourceIssue != null &&
+                            string.Equals(r.SourceIssue.RuleId, FlowArrowService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                            !r.TargetObjectId.IsNull &&
+                            r.TargetObjectId.IsValid &&
+                            !r.TargetObjectId.IsErased)
+                .ToList();
+        }
+
+        public bool CanPickFlowArrowToLink() => GetPickableFlowArrowPipeRows().Count > 0;
+
         private static string FormatTextCandidateSummary(TextAnnotationCandidate cand, bool includeDistance)
         {
             if (cand == null)
@@ -5308,6 +5342,169 @@ namespace process_pipeline.Forms
                 StatusText = pipeIds.Count == 1
                     ? $"已解除管线 [{targetRows[0].Id}] 的关联流向箭头并重新核查"
                     : $"已批量解除 {pipeIds.Count} 条管线的关联流向箭头并重新核查";
+            });
+        }
+
+        private void ExecutePickFlowArrowToLink()
+        {
+            var rows = GetPickableFlowArrowPipeRows();
+            if (rows.Count == 0 || ConfigManager.IsHeadlessOrSuppressedUi)
+                return;
+
+            var doc = AcadApp.DocumentManager?.MdiActiveDocument;
+            if (doc?.Editor == null)
+                return;
+
+            ClearCadSelection();
+
+            try
+            {
+                try { AcadApp.MainWindow?.Focus(); } catch { }
+                string prompt = rows.Count == 1
+                    ? $"\n请选择要关联至管线 [{rows[0].Id}] 的流向箭头图元: "
+                    : $"\n请选择要批量关联至所选 {rows.Count} 条管线的流向箭头图元: ";
+
+                var peo = new Autodesk.AutoCAD.EditorInput.PromptEntityOptions(prompt);
+                peo.SetRejectMessage("\n请选择有效的流向箭头（块参照、多段线或直线）。");
+                peo.AddAllowedClass(typeof(BlockReference), exactMatch: false);
+                peo.AddAllowedClass(typeof(Curve), exactMatch: false);
+                peo.AllowNone = false;
+
+                var res = doc.Editor.GetEntity(peo);
+                if (res.Status != Autodesk.AutoCAD.EditorInput.PromptStatus.OK || res.ObjectId.IsNull)
+                {
+                    StatusText = "已取消图面拾取流向箭头";
+                    return;
+                }
+
+                if (!FlowArrowService.TryGetArrowDirectionInfo(doc.Database, res.ObjectId, out Autodesk.AutoCAD.Geometry.Point3d arrowPos, out double arrowAngle))
+                {
+                    StatusText = "所选图元无法解析流向角度，请重新拾取有效的流向箭头";
+                    return;
+                }
+
+                // 探测是否存在与所选箭头反向的管线，交互模式下提示用户是否同步翻转
+                int oppositeCount = CountOppositePipesForArrow(doc.Database, rows.Select(r => r.TargetObjectId), arrowPos, arrowAngle);
+                bool autoReverse = true;
+                if (oppositeCount > 0)
+                {
+                    string lxCode = GeometryHelper.ClassifyFlowDirectionCode(arrowAngle);
+                    string lxLabel = Core.AttributeEditor.PipeAttributeSchemaReader.FormatForUiDisplay("LX", lxCode);
+                    autoReverse = CadDialogService.ShowConfirmation(
+                        $"所选流向箭头 [{res.ObjectId.Handle}] 朝向为「{lxLabel}」，其中 {oppositeCount} 条选中管线走向与之相反。\n是否同时自动翻转反向管线，使其流向立即一致？（可按 Ctrl+Z 一键撤销）",
+                        "流向箭头关联确认",
+                        MessageBoxType.Info);
+                }
+
+                LinkSelectedPipesToFlowArrow(res.ObjectId, autoReverseIfOpposite: autoReverse, explicitDb: doc.Database);
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"图面拾取流向箭头失败：{ex.Message}";
+            }
+        }
+
+        private static int CountOppositePipesForArrow(
+            AcadDb.Database db,
+            IEnumerable<ObjectId> pipeIds,
+            Autodesk.AutoCAD.Geometry.Point3d arrowPos,
+            double arrowAngle)
+        {
+            if (db == null || pipeIds == null)
+                return 0;
+
+            int count = 0;
+            try
+            {
+                using (var tr = db.TransactionManager.StartOpenCloseTransaction())
+                {
+                    foreach (ObjectId pid in pipeIds)
+                    {
+                        if (pid.IsNull || !pid.IsValid || pid.IsErased)
+                            continue;
+                        if (!(tr.GetObject(pid, OpenMode.ForRead, false) is Curve cv) || cv.IsErased)
+                            continue;
+
+                        if (FlowArrowService.IsPipeOppositeToPinnedArrow(cv, arrowPos, arrowAngle, out _, out _, out _))
+                            count++;
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略只读探测异常
+            }
+            return count;
+        }
+
+        /// <summary>
+        /// 将当前选中 CHKFLOW 管线（单条或批量）关联至指定流向箭头（写入 PIPE_FLOW_ARROW，按需自动翻转反向管线，
+        /// 联动刷新 CHKFLOW 与 PIPEATTR LX 字段，完整支持原生 Ctrl+Z / Ctrl+Y）。
+        /// </summary>
+        public void LinkSelectedPipesToFlowArrow(
+            ObjectId targetArrowId,
+            bool autoReverseIfOpposite = true,
+            AcadDb.Database explicitDb = null)
+        {
+            if (targetArrowId.IsNull || !targetArrowId.IsValid || targetArrowId.IsErased)
+            {
+                StatusText = "目标流向箭头已失效或被删除，无法关联";
+                return;
+            }
+
+            var targetRows = GetPickableFlowArrowPipeRows();
+            if (targetRows.Count == 0)
+                return;
+
+            var pipeIds = targetRows
+                .Select(r => r.TargetObjectId)
+                .Where(id => !id.IsNull && id.IsValid && !id.IsErased && id != targetArrowId)
+                .Distinct()
+                .ToList();
+            if (pipeIds.Count == 0)
+                return;
+
+            AcadDb.Database targetDb = explicitDb
+                ?? _activeDatabase
+                ?? targetArrowId.Database
+                ?? pipeIds[0].Database
+                ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+
+            if (!FlowArrowService.TryGetArrowDirectionInfo(targetDb, targetArrowId, out Autodesk.AutoCAD.Geometry.Point3d arrowPos, out double arrowAngle))
+            {
+                StatusText = "无法解析所选流向箭头的方向角度，关联取消";
+                return;
+            }
+
+            ClearCadSelection();
+
+            var op = new LinkPipeFlowArrowOperation(
+                pipeIds,
+                targetArrowId,
+                arrowPos,
+                arrowAngle,
+                autoReverseIfOpposite: autoReverseIfOpposite,
+                onAfterExecuteOrUndo: (touchedIds, isUndo) =>
+                {
+                    var session = targetDb != null
+                        ? DocumentSessionManager.TryGetSession(targetDb)
+                        : DocumentSessionManager.GetActiveSession();
+                    if (session != null)
+                    {
+                        UpdateFromIssueItems(session.GetAllIssueItems(), isIncremental: true);
+                    }
+                    GraphicManager.ClearAuxiliaryGraphics();
+                },
+                targetDatabase: targetDb);
+
+            DispatchUndoableOperation(targetDb, op, () =>
+            {
+                string lxCode = GeometryHelper.ClassifyFlowDirectionCode(arrowAngle);
+                string lxLabel = Core.AttributeEditor.PipeAttributeSchemaReader.FormatForUiDisplay("LX", lxCode);
+                string flipNote = op.LastReversedCount > 0 ? $"（已自动翻转 {op.LastReversedCount} 条反向管线）" : string.Empty;
+                StatusText = pipeIds.Count == 1
+                    ? $"已关联管线 [{targetRows[0].Id}] 至流向箭头 [{op.LinkedArrowHandle}]（{lxLabel}）{flipNote}"
+                    : $"已批量关联 {pipeIds.Count} 条管线至流向箭头 [{op.LinkedArrowHandle}]（{lxLabel}）{flipNote}";
             });
         }
 
@@ -6598,6 +6795,8 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(RedoToolTipText));
             OnPropertyChanged(nameof(ReversePipeMenuVisibility));
             OnPropertyChanged(nameof(ResolveFlowConflictMenuVisibility));
+            OnPropertyChanged(nameof(PickFlowArrowMenuVisibility));
+            OnPropertyChanged(nameof(PickFlowArrowMenuHeader));
             OnPropertyChanged(nameof(UnlinkFlowArrowMenuVisibility));
             OnPropertyChanged(nameof(UnlinkFlowArrowMenuHeader));
             OnPropertyChanged(nameof(FlowArrowFixSeparatorVisibility));
@@ -6605,6 +6804,7 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(ResolveFlowReverseArrowMenuHeader));
             (ResolveFlowWithSameArrowCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (ResolveFlowWithReverseArrowCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (PickFlowArrowToLinkCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (UnlinkFlowArrowCommand as RelayCommand)?.RaiseCanExecuteChanged();
             OnPropertyChanged(nameof(EditInAttributePaletteVisibility));
             (EditSelectedInAttributePaletteCommand as RelayCommand)?.RaiseCanExecuteChanged();

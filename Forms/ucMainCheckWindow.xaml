@@ -1309,6 +1309,9 @@
                 <MenuItem Header="{Binding ResolveFlowReverseArrowMenuHeader}"
                           Command="{Binding ResolveFlowWithReverseArrowCommand}"
                           Visibility="{Binding ResolveFlowConflictMenuVisibility}"/>
+                <MenuItem Header="{Binding PickFlowArrowMenuHeader}"
+                          Command="{Binding PickFlowArrowToLinkCommand}"
+                          Visibility="{Binding PickFlowArrowMenuVisibility}"/>
                 <MenuItem Header="{Binding UnlinkFlowArrowMenuHeader}"
                           Command="{Binding UnlinkFlowArrowCommand}"
                           Visibility="{Binding UnlinkFlowArrowMenuVisibility}"/>

@@ -96,6 +96,7 @@ namespace Cad.Plugin
             RunCase("BUG-21 CHKFLOW 已修复行与 CHKQUAL 行严格禁止误露翻转管线流向菜单校验", TestBug21ReverseFlowMenuPositiveWhitelist);
             RunCase("BUG-22 孤立/超距文字标注(13E/AD)一键删除、关联最近管线与完整 Undo/Redo 校验", TestBug22OrphanTextDeleteAndLinkWithUndoRedo);
             RunCase("BUG-23 CHKRULE E001 非圆管(1D1)与 E005 零候选三方冲突手工指定处置方案执行及 Undo/Redo 校验", TestBug23ManualMaintCaseForNonCircularE001AndZeroCandE005);
+            RunCase("CHKFLOW 3.4 无匹配及超距超角管线(134/126)右键拾取流向箭头关联、自动翻转与 Undo/Redo 校验", TestChkFlowPickArrowLinkForNoMatchAndOutOfTolWithUndoRedo);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -4948,6 +4949,127 @@ namespace Cad.Plugin
                 AssertTrue(synthRow.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.ToRecheck &&
                            synthPayload.ResolveSelectedCandidate()?.CaseId == "CASE-05",
                     $"E005 零候选人工选定 CASE-05 后应进入 ToRecheck，实际={synthRow.SourceIssue.Status}");
+
+                DocumentSessionManager.RemoveSession(workDb);
+            }
+        }
+
+        private static void TestChkFlowPickArrowLinkForNoMatchAndOutOfTolWithUndoRedo()
+        {
+            string newDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(newDwgPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                workDb.CloseInput(true);
+
+                var session = DocumentSessionManager.GetOrCreateSession(workDb);
+                session.ClearAll();
+
+                var mainVm = new MainCheckWindowViewModel();
+                var flowRuleOpt = mainVm.AvailableSingleRules.First(r => r.RuleId == FlowArrowService.DefaultRuleId);
+                mainVm.SelectedSingleRule = flowRuleOpt;
+                var issues = mainVm.ExecuteRunSingleCheck(workDb, null, showPalette: false);
+                AssertTrue(issues != null && issues.Count > 0, "CHKFLOW 应检出流向问题");
+
+                // 3.4b 超角超距管线 134 与 3.4a 附近无箭头管线 126
+                var issue134 = issues.FirstOrDefault(i => string.Equals(i.TargetHandle, "134", StringComparison.OrdinalIgnoreCase));
+                var issue126 = issues.FirstOrDefault(i => string.Equals(i.TargetHandle, "126", StringComparison.OrdinalIgnoreCase));
+                AssertTrue(issue134 != null && issue134.Type == process_pipeline.Utils.ProblemType.NoAdjacentItems,
+                    "新版数据.dwg CHKFLOW 应检出 134 为无匹配箭头(超角超距)");
+                AssertTrue(issue126 != null && issue126.Type == process_pipeline.Utils.ProblemType.NoAdjacentItems,
+                    "新版数据.dwg CHKFLOW 应检出 126 为无匹配箭头(附近无箭头)");
+
+                AssertTrue(issue134.GetEffectiveSolution().Contains("图面拾取流向箭头关联"),
+                    $"3.4 悬停解决方案应包含拾取箭头关联指引，实际='{issue134.GetEffectiveSolution()}'");
+
+                var row134 = mainVm.Rows.First(r => r.TargetObjectId == issue134.TargetObjectId);
+                var row126 = mainVm.Rows.First(r => r.TargetObjectId == issue126.TargetObjectId);
+
+                // 1. 验证单选与多选右键菜单显隐及文案
+                mainVm.SetSelectedRows(new[] { row134 }, syncCadSelection: false);
+                AssertTrue(mainVm.PickFlowArrowMenuVisibility == System.Windows.Visibility.Visible &&
+                           mainVm.PickFlowArrowMenuHeader == "图面拾取流向箭头关联..." &&
+                           mainVm.FlowArrowFixSeparatorVisibility == System.Windows.Visibility.Visible,
+                    $"单选 134 应显示图面拾取流向箭头关联菜单，实际={mainVm.PickFlowArrowMenuVisibility}/'{mainVm.PickFlowArrowMenuHeader}'");
+
+                mainVm.SetSelectedRows(new[] { row134, row126 }, syncCadSelection: false);
+                AssertTrue(mainVm.PickFlowArrowMenuHeader == "图面拾取流向箭头批量关联 (共 2 条)...",
+                    $"多选 134+126 应显示批量关联文案，实际='{mainVm.PickFlowArrowMenuHeader}'");
+
+                // 取图中一个真实流向箭头作为目标箭头
+                var arrowCache = process_pipeline.Commands.ArrowCacheManager.GetOrBuildCache(workDb);
+                AssertTrue(arrowCache != null && arrowCache.Count > 0, "新版数据.dwg 应包含流向箭头缓存");
+                var firstArrowKvp = arrowCache.First();
+                ObjectId targetArrowId = firstArrowKvp.Key;
+                string targetArrowHandle = targetArrowId.Handle.ToString();
+                string expectedLx = process_pipeline.Geometry.GeometryHelper.ClassifyFlowDirectionCode(firstArrowKvp.Value.Rotation);
+
+                // 记录 134 原始端点坐标
+                Point3d origStart134, origEnd134;
+                using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                {
+                    var cv = (Curve)tr.GetObject(issue134.TargetObjectId, OpenMode.ForRead);
+                    origStart134 = cv.StartPoint;
+                    origEnd134 = cv.EndPoint;
+                    tr.Commit();
+                }
+
+                // 2. 单选 134 关联目标箭头（开启自动翻转）-> 验证 PIPE_FLOW_ARROW 写入 + 重检通过为 Resolved + PIPEATTR LX 同步
+                mainVm.SetSelectedRows(new[] { row134 }, syncCadSelection: false);
+                mainVm.LinkSelectedPipesToFlowArrow(targetArrowId, autoReverseIfOpposite: true, explicitDb: workDb);
+
+                using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                {
+                    var cv = (Curve)tr.GetObject(issue134.TargetObjectId, OpenMode.ForRead);
+                    string pinned = FlowArrowService.ReadLinkedArrowHandleFromXData(cv);
+                    AssertTrue(string.Equals(pinned, targetArrowHandle, StringComparison.OrdinalIgnoreCase),
+                        $"关联后 134 应写入 PIPE_FLOW_ARROW=[{targetArrowHandle}]，实际='{pinned}'");
+                    tr.Commit();
+                }
+
+                var updatedRow134 = mainVm.Rows.First(r => r.TargetObjectId == issue134.TargetObjectId);
+                AssertTrue(updatedRow134.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Resolved,
+                    $"134 关联流向箭头后应转为 Resolved（即便原属超距/超角），实际={updatedRow134.SourceIssue.Status} / '{updatedRow134.SourceIssue.Description}'");
+
+                // 验证 PIPEATTR 同步识别出目标箭头的四象限 LX
+                var attrSnap = PipeAttributeAggregator.BuildAggregatedSnapshot(workDb, session, explicitPreviousDwgPath: prevDwgPath);
+                var rec134 = attrSnap.Records.First(r => string.Equals(r.PipeHandle, "134", StringComparison.OrdinalIgnoreCase));
+                AssertTrue(rec134.GetField("LX").Value == expectedLx &&
+                           rec134.GetField("LX").State != PipeAttributeFieldState.MissingOrConflict,
+                    $"关联流向箭头后 PIPEATTR 134 的 LX 应更新为 '{expectedLx}'，实际='{rec134.GetField("LX").Value}'");
+
+                // 3. Undo 回滚 -> XData 清除、起终点复原、134 恢复 Pending
+                mainVm.ExecuteUndo();
+                using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                {
+                    var cv = (Curve)tr.GetObject(issue134.TargetObjectId, OpenMode.ForRead);
+                    AssertTrue(string.IsNullOrEmpty(FlowArrowService.ReadLinkedArrowHandleFromXData(cv)),
+                        "Undo 后 134 的 PIPE_FLOW_ARROW XData 应被清除");
+                    AssertTrue(cv.StartPoint.DistanceTo(origStart134) < 1e-4 && cv.EndPoint.DistanceTo(origEnd134) < 1e-4,
+                        "Undo 后 134 管线起终点应精确还原");
+                    tr.Commit();
+                }
+                var revertedRow134 = mainVm.Rows.First(r => r.TargetObjectId == issue134.TargetObjectId);
+                AssertTrue(revertedRow134.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Pending,
+                    $"Undo 后 134 应恢复 Pending，实际={revertedRow134.SourceIssue.Status}");
+
+                // 4. 批量关联 134 + 126 -> 两条全部 Resolved -> Undo 全部恢复 Pending
+                mainVm.SetSelectedRows(new[] { revertedRow134, row126 }, syncCadSelection: false);
+                mainVm.LinkSelectedPipesToFlowArrow(targetArrowId, autoReverseIfOpposite: true, explicitDb: workDb);
+
+                var postBatch134 = mainVm.Rows.First(r => r.TargetObjectId == issue134.TargetObjectId);
+                var postBatch126 = mainVm.Rows.First(r => r.TargetObjectId == issue126.TargetObjectId);
+                AssertTrue(postBatch134.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Resolved &&
+                           postBatch126.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Resolved,
+                    $"批量关联后 134 与 126 均应为 Resolved，实际 134={postBatch134.SourceIssue.Status}, 126={postBatch126.SourceIssue.Status}");
+
+                mainVm.ExecuteUndo();
+                var undoBatch134 = mainVm.Rows.First(r => r.TargetObjectId == issue134.TargetObjectId);
+                var undoBatch126 = mainVm.Rows.First(r => r.TargetObjectId == issue126.TargetObjectId);
+                AssertTrue(undoBatch134.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Pending &&
+                           undoBatch126.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Pending,
+                    $"批量 Undo 后 134 与 126 应恢复 Pending，实际 134={undoBatch134.SourceIssue.Status}, 126={undoBatch126.SourceIssue.Status}");
 
                 DocumentSessionManager.RemoveSession(workDb);
             }

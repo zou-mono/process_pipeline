@@ -367,60 +367,59 @@ namespace process_pipeline.Commands
         {
             if (problems == null) return;
 
-            // 0. 优先采信人工通过 XData (PIPE_FLOW_ARROW) 明确指定的流向箭头句柄，防止解决一管多箭头冲突后反复复发或死循环
+            // 0. 优先采信人工通过 XData (PIPE_FLOW_ARROW) 明确指定的流向箭头句柄，防止解决一管多箭头冲突或超距/超角人工绑定后反复复发
             string pinnedArrowHandle = ReadLinkedArrowHandleFromXData(pipe_ent);
             if (!string.IsNullOrWhiteSpace(pinnedArrowHandle) &&
                 TryFindArrowInCacheByHandle(_db, arrowData, pinnedArrowHandle, out ObjectId pinnedArrowId, out ArrowCacheInfo pinnedArrowInfo))
             {
-                (double pDist, double pSegAngle, Point3d pClosePoint) = GeometryHelper.GetClosestSegmentInfo(pipe_ent, pinnedArrowInfo.Position);
-                double pDiff = Math.Abs(pinnedArrowInfo.Rotation - pSegAngle);
-                pDiff = Math.Min(pDiff, 360.0 - pDiff);
-                bool pNearSame = pDiff <= AngleTolerance;
-                bool pNearReverse = Math.Abs(pDiff - 180.0) <= AngleTolerance;
+                bool pIsReverse = IsPipeOppositeToPinnedArrow(
+                    pipe_ent,
+                    pinnedArrowInfo.Position,
+                    pinnedArrowInfo.Rotation,
+                    out double pDist,
+                    out double pSegAngle,
+                    out Point3d pClosePoint);
 
-                if (pDist <= MaxBufferDistance && (pNearSame || pNearReverse))
+                var pinnedMatch = new MatchItem(pinnedArrowId, pinnedArrowInfo.Position, pDist, pClosePoint, pSegAngle, pinnedArrowInfo.Rotation, pIsReverse);
+                UpdatePipeRelation(pipeId, new[] { pinnedArrowId });
+                string lxCode = GeometryHelper.ClassifyFlowDirectionCode(pinnedArrowInfo.Rotation);
+
+                if (!pIsReverse)
                 {
-                    var pinnedMatch = new MatchItem(pinnedArrowId, pinnedArrowInfo.Position, pDist, pClosePoint, pSegAngle, pinnedArrowInfo.Rotation, pNearReverse);
-                    UpdatePipeRelation(pipeId, new[] { pinnedArrowId });
-                    string lxCode = GeometryHelper.ClassifyFlowDirectionCode(pinnedArrowInfo.Rotation);
-
-                    if (pNearSame)
-                    {
-                        // 无论当次会话还是保存重开图纸，均将通过 PIPE_FLOW_ARROW 持久化的关联项回显为【已修复】，
-                        // 便于复核高亮连线并随时右键“解除关联流向箭头”（BUG-16）
-                        problems[pipeId] = new ProblemItem
-                        {
-                            PipeId = pipeId,
-                            ArrowId = pinnedArrowId,
-                            Type = ProblemType.DirectionConflict,
-                            Level = ProblemLevel.Warning,
-                            IsFixed = true,
-                            Location = GeometryHelper.RepresentativePoint(pipe_ent),
-                            PossibleMatches = new List<MatchItem> { pinnedMatch },
-                            Description = $"已关联流向箭头 [{pinnedArrowHandle}]（流向一致，可右键解除）"
-                        };
-                        SyncFlowDirectionToDatasetContext(
-                            pipeId, pipe_ent, pinnedMatch, pSegAngle, pinnedArrowInfo.Rotation, lxCode,
-                            isConsistent: true, hasConflict: false, statusText: $"流向一致（指定箭头[{pinnedArrowHandle}]）");
-                        return;
-                    }
-
+                    // 无论当次会话还是保存重开图纸，均将通过 PIPE_FLOW_ARROW 持久化的关联项回显为【已修复】，
+                    // 便于复核高亮连线并随时右键“解除关联流向箭头”（BUG-16）
                     problems[pipeId] = new ProblemItem
                     {
                         PipeId = pipeId,
                         ArrowId = pinnedArrowId,
                         Type = ProblemType.DirectionConflict,
                         Level = ProblemLevel.Warning,
-                        IsFixed = false,
+                        IsFixed = true,
                         Location = GeometryHelper.RepresentativePoint(pipe_ent),
                         PossibleMatches = new List<MatchItem> { pinnedMatch },
-                        Description = $"管线和指定流向箭头 [{pinnedArrowHandle}] 方向不一致"
+                        Description = $"已关联流向箭头 [{pinnedArrowHandle}]（流向一致，可右键解除）"
                     };
                     SyncFlowDirectionToDatasetContext(
                         pipeId, pipe_ent, pinnedMatch, pSegAngle, pinnedArrowInfo.Rotation, lxCode,
-                        isConsistent: false, hasConflict: false, statusText: $"与指定箭头[{pinnedArrowHandle}]反向");
+                        isConsistent: true, hasConflict: false, statusText: $"流向一致（指定箭头[{pinnedArrowHandle}]）");
                     return;
                 }
+
+                problems[pipeId] = new ProblemItem
+                {
+                    PipeId = pipeId,
+                    ArrowId = pinnedArrowId,
+                    Type = ProblemType.DirectionConflict,
+                    Level = ProblemLevel.Warning,
+                    IsFixed = false,
+                    Location = GeometryHelper.RepresentativePoint(pipe_ent),
+                    PossibleMatches = new List<MatchItem> { pinnedMatch },
+                    Description = $"管线和指定流向箭头 [{pinnedArrowHandle}] 方向不一致"
+                };
+                SyncFlowDirectionToDatasetContext(
+                    pipeId, pipe_ent, pinnedMatch, pSegAngle, pinnedArrowInfo.Rotation, lxCode,
+                    isConsistent: false, hasConflict: false, statusText: $"与指定箭头[{pinnedArrowHandle}]反向");
+                return;
             }
 
             //string pipe_handle = obj.Handle.ToString(); // 如 "7B2A"
@@ -695,6 +694,111 @@ namespace process_pipeline.Commands
             enriched.SyncToPolylineAttributes();
         }
 
+        /// <summary>
+        /// 判定人工指定（PIPE_FLOW_ARROW）流向箭头与目标管线的方向是否相反（单源统一判据）：
+        /// 对多段线在拐角顶点处出现等距多段并列时，取全部并列最近段中与箭头夹角最小的一段，
+        /// 确保当且仅当全部并列最近段夹角均 &gt; 90° 时判为反向，从而数学保证翻转后必然满足 &lt; 90° 一致。
+        /// </summary>
+        public static bool IsPipeOppositeToPinnedArrow(
+            Entity pipeEnt,
+            Point3d arrowPosition,
+            double arrowRotationDeg,
+            out double minDist,
+            out double bestSegAngle,
+            out Point3d closestPoint)
+        {
+            (minDist, bestSegAngle, closestPoint) = GeometryHelper.GetClosestSegmentInfo(pipeEnt, arrowPosition);
+            double bestDiff = Math.Abs(arrowRotationDeg - bestSegAngle);
+            bestDiff = Math.Min(bestDiff, 360.0 - bestDiff);
+
+            if (pipeEnt is Polyline pl && pl.NumberOfVertices >= 2)
+            {
+                const double tieEps = 1e-3;
+                for (int i = 0; i < pl.NumberOfVertices - 1; i++)
+                {
+                    LineSegment3d seg = pl.GetLineSegmentAt(i);
+                    PointOnCurve3d poc = seg.GetClosestPointTo(arrowPosition);
+                    double dist = arrowPosition.Distance2dTo(poc.Point);
+                    if (dist <= minDist + tieEps)
+                    {
+                        Vector3d vec = seg.EndPoint - seg.StartPoint;
+                        if (vec.Length <= 1e-6)
+                            continue;
+                        double segAngle = GeometryHelper.VectorAngle(vec);
+                        double diff = Math.Abs(arrowRotationDeg - segAngle);
+                        diff = Math.Min(diff, 360.0 - diff);
+                        if (diff < bestDiff)
+                        {
+                            bestDiff = diff;
+                            bestSegAngle = segAngle;
+                            closestPoint = poc.Point;
+                        }
+                    }
+                }
+            }
+
+            return bestDiff > 90.0;
+        }
+
+        /// <summary>
+        /// 解析指定图元作为流向箭头的代表点与朝向角度（度）：优先命中 ArrowCacheManager 缓存，回退尝试按几何/块旋转解析。
+        /// </summary>
+        public static bool TryGetArrowDirectionInfo(
+            AcadDb.Database db,
+            ObjectId arrowId,
+            out Point3d position,
+            out double rotationDegrees)
+        {
+            position = Point3d.Origin;
+            rotationDegrees = 0.0;
+            if (db == null || arrowId.IsNull || !arrowId.IsValid || arrowId.IsErased)
+                return false;
+
+            var cache = ArrowCacheManager.GetOrBuildCache(db);
+            if (cache != null && cache.TryGetValue(arrowId, out ArrowCacheInfo cached) && cached != null)
+            {
+                position = cached.Position;
+                rotationDegrees = cached.Rotation;
+                return true;
+            }
+
+            try
+            {
+                using (var tr = db.TransactionManager.StartOpenCloseTransaction())
+                {
+                    var ent = tr.GetObject(arrowId, OpenMode.ForRead, false) as Entity;
+                    if (ent == null || ent.IsErased)
+                        return false;
+
+                    if (ent is BlockReference br)
+                    {
+                        position = br.Position;
+                        double deg = br.Rotation * 180.0 / Math.PI;
+                        rotationDegrees = ((deg % 360.0) + 360.0) % 360.0;
+                        return true;
+                    }
+
+                    if (ent is Curve cv)
+                    {
+                        Vector3d dir = cv.EndPoint - cv.StartPoint;
+                        if (dir.Length > 1e-4)
+                        {
+                            position = GeometryHelper.RepresentativePoint(cv);
+                            double deg = Math.Atan2(dir.Y, dir.X) * 180.0 / Math.PI;
+                            rotationDegrees = ((deg % 360.0) + 360.0) % 360.0;
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略只读解析异常
+            }
+
+            return false;
+        }
+
         private static bool TryFindArrowInCacheByHandle(
             AcadDb.Database db,
             Dictionary<ObjectId, ArrowCacheInfo> arrowData,
@@ -704,19 +808,28 @@ namespace process_pipeline.Commands
         {
             arrowId = ObjectId.Null;
             arrowInfo = null;
-            if (db == null || arrowData == null || arrowData.Count == 0 || string.IsNullOrWhiteSpace(arrowHandle))
+            if (db == null || string.IsNullOrWhiteSpace(arrowHandle))
                 return false;
 
             if (long.TryParse(arrowHandle.Trim(), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out long handleVal))
             {
                 if (db.TryGetObjectId(new Handle(handleVal), out ObjectId candidateId) &&
-                    !candidateId.IsNull && !candidateId.IsErased &&
-                    arrowData.TryGetValue(candidateId, out ArrowCacheInfo info) &&
-                    info != null)
+                    !candidateId.IsNull && !candidateId.IsErased)
                 {
-                    arrowId = candidateId;
-                    arrowInfo = info;
-                    return true;
+                    if (arrowData != null && arrowData.TryGetValue(candidateId, out ArrowCacheInfo info) && info != null)
+                    {
+                        arrowId = candidateId;
+                        arrowInfo = info;
+                        return true;
+                    }
+
+                    // 兜底：若用户图面拾取了非默认箭头图层上的箭头图元，实时解析其位置与角度
+                    if (TryGetArrowDirectionInfo(db, candidateId, out Point3d pos, out double rot))
+                    {
+                        arrowId = candidateId;
+                        arrowInfo = new ArrowCacheInfo { Position = pos, Rotation = rot };
+                        return true;
+                    }
                 }
             }
 
