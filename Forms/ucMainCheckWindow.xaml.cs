@@ -909,6 +909,10 @@ namespace process_pipeline.Forms
         public ICommand PickFlowArrowToLinkCommand { get; }
         public ICommand UnlinkFlowArrowCommand { get; }
         public ICommand BindSelectedGroupCommand { get; }
+        public ICommand PickBlockAttrToBindCommand { get; }
+        public ICommand BindOrphanBlockToNearestPipeCommand { get; }
+        public ICommand PickPipeForOrphanBlockCommand { get; }
+        public ICommand EraseOrphanBlockAttrsCommand { get; }
         public ICommand UngroupInvalidGroupCommand { get; }
         public ICommand LinkSingleDirectTextCommand { get; }
         public ICommand PickTextAnnotationToLinkCommand { get; }
@@ -1132,6 +1136,10 @@ namespace process_pipeline.Forms
             PickFlowArrowToLinkCommand = new RelayCommand(_ => RunInCadCommandContext(() => ExecutePickFlowArrowToLink()), _ => CanPickFlowArrowToLink());
             UnlinkFlowArrowCommand = new RelayCommand(_ => UnlinkSelectedPipesFlowArrow(), _ => CanUnlinkSelectedFlowArrow());
             BindSelectedGroupCommand = new RelayCommand(_ => BindSelectedPipeGroups(), _ => CanBindSelectedGroup());
+            PickBlockAttrToBindCommand = new RelayCommand(_ => RunInCadCommandContext(() => ExecutePickBlockAttrToBind()), _ => CanPickBlockAttrToBind());
+            BindOrphanBlockToNearestPipeCommand = new RelayCommand(_ => ExecuteBindOrphanBlockToNearestPipe(), _ => CanBindOrphanBlockToNearestPipe());
+            PickPipeForOrphanBlockCommand = new RelayCommand(_ => RunInCadCommandContext(() => ExecutePickPipeForOrphanBlock()), _ => CanPickPipeForOrphanBlock());
+            EraseOrphanBlockAttrsCommand = new RelayCommand(_ => EraseSelectedOrphanBlockAttrs(), _ => CanEraseOrphanBlockAttrs());
             UngroupInvalidGroupCommand = new RelayCommand(_ => UngroupSelectedInvalidGroups(), _ => CanUngroupInvalidGroups());
             LinkSingleDirectTextCommand = new RelayCommand(_ => ExecuteLinkSingleDirectText(), _ => GetSingleRowTextAnnotationCandidates().Count == 1);
             PickTextAnnotationToLinkCommand = new RelayCommand(_ => RunInCadCommandContext(() => ExecutePickTextAnnotationToLink()), _ => GetPickablePlanningTextPipeRows().Count > 0);
@@ -2060,7 +2068,13 @@ namespace process_pipeline.Forms
         }
 
         public System.Windows.Visibility GroupFixSeparatorVisibility =>
-            (CanBindSelectedGroup() || CanUngroupInvalidGroups())
+            (CanBindSelectedGroup() ||
+             SubmenuBlockBindVisibility == System.Windows.Visibility.Visible ||
+             CanPickBlockAttrToBind() ||
+             CanBindOrphanBlockToNearestPipe() ||
+             CanPickPipeForOrphanBlock() ||
+             CanEraseOrphanBlockAttrs() ||
+             CanUngroupInvalidGroups())
                 ? System.Windows.Visibility.Visible
                 : System.Windows.Visibility.Collapsed;
 
@@ -3833,7 +3847,9 @@ namespace process_pipeline.Forms
             _cachedBindableGroupTargetRows = targets
                 .Where(r => r?.SourceIssue != null &&
                             string.Equals(r.SourceIssue.RuleId, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                            r.SourceIssue.Status != IssueReviewStatus.Resolved &&
                             !(r.SourceIssue.RulePayload is PipeAttachmentMatchItem pmText && pmText.IsPlanningTextMode) &&
+                            !(r.SourceIssue.RulePayload is PipeAttachmentMatchItem pmGrp && pmGrp.Status == SpatialMatchStatus.InvalidGroupStructure) &&
                             !IsOrphanAttachmentRow(r) &&
                             !IsUnmatchedPipeRow(r) &&
                             (r.SourceIssue.Description == null || !r.SourceIssue.Description.Contains("管径冲突")) &&
@@ -4056,6 +4072,738 @@ namespace process_pipeline.Forms
                 {
                     StatusText = $"已批量绑定 {batchItems.Count} 组管线 Group 与 XData，并归档至【已修复】";
                 }
+            });
+        }
+
+        // ============================================================
+        // 属性块模式多候选指定绑定、图面拾取属性块绑定及孤立属性块反绑/删除（CHKATTR 2.10 & 2.11）
+        // ============================================================
+
+        private readonly ObservableCollection<TextAnnotationMenuOptionVm> _blockAttrBindOptions =
+            new ObservableCollection<TextAnnotationMenuOptionVm>();
+        public ObservableCollection<TextAnnotationMenuOptionVm> BlockAttrBindOptions => _blockAttrBindOptions;
+
+        private static bool IsBlockModeMatchGroupRow(PipeRowVm row)
+        {
+            if (row?.SourceIssue == null)
+                return false;
+            if (!string.Equals(row.SourceIssue.RuleId, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
+                return false;
+            return !IsPlanningTextIssueRow(row);
+        }
+
+        private static bool IsInvalidGroupStructureRow(PipeRowVm row)
+        {
+            return row?.SourceIssue?.RulePayload is PipeAttachmentMatchItem pm &&
+                   pm.Status == SpatialMatchStatus.InvalidGroupStructure;
+        }
+
+        /// <summary>
+        /// 获取单选属性块模式管线行对应的全部有效候选属性块（用于 2.10 空间邻近歧义“绑定指定属性块 ▸”二级菜单）。
+        /// </summary>
+        public IReadOnlyList<(ObjectId BlockId, string Handle, string Label)> GetSingleRowBlockAttrCandidates(out PipeRowVm targetRow)
+        {
+            targetRow = null;
+            var rows = GetActionTargetRows();
+            if (rows.Count != 1)
+                return Array.Empty<(ObjectId, string, string)>();
+
+            PipeRowVm row = rows[0];
+            if (!IsBlockModeMatchGroupRow(row) ||
+                row.SourceIssue.Status == IssueReviewStatus.Resolved ||
+                IsOrphanAttachmentRow(row) ||
+                IsInvalidGroupStructureRow(row) ||
+                row.TargetObjectId.IsNull)
+            {
+                return Array.Empty<(ObjectId, string, string)>();
+            }
+
+            var candidatePairs = new List<(ObjectId Id, double Dist)>();
+            var seen = new HashSet<ObjectId>();
+
+            if (row.SourceIssue.PossibleMatches != null)
+            {
+                foreach (MatchItem m in row.SourceIssue.PossibleMatches)
+                {
+                    if (!m.Id.IsNull && m.Id.IsValid && !m.Id.IsErased && m.Id != row.TargetObjectId && seen.Add(m.Id))
+                    {
+                        candidatePairs.Add((m.Id, m.Dist));
+                    }
+                }
+            }
+            if (row.SourceIssue.RelatedObjectIds != null)
+            {
+                foreach (ObjectId rid in row.SourceIssue.RelatedObjectIds)
+                {
+                    if (!rid.IsNull && rid.IsValid && !rid.IsErased && rid != row.TargetObjectId && seen.Add(rid))
+                    {
+                        candidatePairs.Add((rid, double.MaxValue));
+                    }
+                }
+            }
+
+            if (candidatePairs.Count < 2)
+                return Array.Empty<(ObjectId, string, string)>();
+
+            AcadDb.Database db = candidatePairs[0].Id.Database ?? _activeDatabase;
+            var result = new List<(ObjectId, string, string)>(candidatePairs.Count);
+
+            if (db != null && !db.IsDisposed)
+            {
+                try
+                {
+                    using (var tr = db.TransactionManager.StartOpenCloseTransaction())
+                    {
+                        foreach (var pair in candidatePairs)
+                        {
+                            if (!(tr.GetObject(pair.Id, AcadDb.OpenMode.ForRead, false) is BlockReference br) || br.IsErased)
+                                continue;
+
+                            string handle = br.Handle.ToString();
+                            string blkName = br.Name ?? string.Empty;
+                            string widthPart = string.Empty;
+                            if (br.AttributeCollection != null)
+                            {
+                                foreach (ObjectId attId in br.AttributeCollection)
+                                {
+                                    if (attId.IsNull || attId.IsErased) continue;
+                                    if (tr.GetObject(attId, AcadDb.OpenMode.ForRead, false) is AttributeReference ar &&
+                                        string.Equals(ar.Tag?.Trim(), "WIDTH", StringComparison.OrdinalIgnoreCase) &&
+                                        !string.IsNullOrWhiteSpace(ar.TextString))
+                                    {
+                                        widthPart = $" DN{ar.TextString.Trim()}";
+                                        break;
+                                    }
+                                }
+                            }
+                            string distPart = pair.Dist >= 0 && pair.Dist < 1e6 ? $" (距{pair.Dist:F1}m)" : string.Empty;
+                            string label = $"[{handle}] {blkName}{widthPart}{distPart}";
+                            result.Add((pair.Id, handle, label));
+                        }
+                    }
+                }
+                catch
+                {
+                    // 忽略只读探测异常
+                }
+            }
+
+            if (result.Count >= 2)
+            {
+                targetRow = row;
+                return result;
+            }
+            return Array.Empty<(ObjectId, string, string)>();
+        }
+
+        public System.Windows.Visibility SubmenuBlockBindVisibility =>
+            GetSingleRowBlockAttrCandidates(out _).Count >= 2
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        public bool CanPickBlockAttrToBind()
+        {
+            var rows = GetActionTargetRows();
+            if (rows.Count != 1)
+                return false;
+
+            PipeRowVm row = rows[0];
+            return IsBlockModeMatchGroupRow(row) &&
+                   !IsOrphanAttachmentRow(row) &&
+                   !IsInvalidGroupStructureRow(row) &&
+                   !row.TargetObjectId.IsNull &&
+                   row.TargetObjectId.IsValid &&
+                   !row.TargetObjectId.IsErased;
+        }
+
+        public System.Windows.Visibility PickBlockAttrMenuVisibility =>
+            CanPickBlockAttrToBind()
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        public string PickBlockAttrMenuHeader =>
+            (CanBindSelectedGroup() || GetSingleRowBlockAttrCandidates(out _).Count >= 2)
+                ? "图面拾取其他属性块绑定..."
+                : "图面拾取属性块绑定...";
+
+        /// <summary>
+        /// 获取当前右键目标行中可删除或反绑的“孤立/多余属性块”行（CHKATTR 属性块模式、未归档且实体为有效 BlockReference，2.11）。
+        /// </summary>
+        public IReadOnlyList<PipeRowVm> GetFixableOrphanBlockRows()
+        {
+            var result = new List<PipeRowVm>();
+            foreach (PipeRowVm row in GetActionTargetRows())
+            {
+                if (!IsBlockModeMatchGroupRow(row) ||
+                    row.SourceIssue.Status == IssueReviewStatus.Resolved ||
+                    !IsOrphanAttachmentRow(row))
+                {
+                    continue;
+                }
+
+                ObjectId id = row.TargetObjectId;
+                if (id.IsNull || !id.IsValid || id.IsErased)
+                    continue;
+
+                string dxfName;
+                try { dxfName = id.ObjectClass?.DxfName ?? string.Empty; }
+                catch { continue; }
+
+                if (string.Equals(dxfName, "INSERT", StringComparison.OrdinalIgnoreCase))
+                {
+                    result.Add(row);
+                }
+            }
+            return result;
+        }
+
+        public bool CanEraseOrphanBlockAttrs() => GetFixableOrphanBlockRows().Count > 0;
+
+        public System.Windows.Visibility EraseOrphanBlockAttrsVisibility =>
+            CanEraseOrphanBlockAttrs()
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        public string EraseOrphanBlockAttrsHeader
+        {
+            get
+            {
+                int count = GetFixableOrphanBlockRows().Count;
+                return count > 1
+                    ? $"批量删除选中多余属性块 (共 {count} 项)"
+                    : "删除该多余属性块";
+            }
+        }
+
+        public bool TryGetSingleOrphanBlockNearestPipe(
+            out PipeRowVm orphanRow,
+            out ObjectId blockId,
+            out ObjectId nearestPipeId,
+            out string nearestPipeHandle,
+            out double distToCurve)
+        {
+            orphanRow = null;
+            blockId = ObjectId.Null;
+            nearestPipeId = ObjectId.Null;
+            nearestPipeHandle = string.Empty;
+            distToCurve = double.MaxValue;
+
+            var rows = GetFixableOrphanBlockRows();
+            if (rows.Count != 1)
+                return false;
+
+            PipeRowVm row = rows[0];
+            ObjectId candPipeId = ObjectId.Null;
+            string candPipeHandle = string.Empty;
+            double candDist = double.MaxValue;
+
+            if (row.SourceIssue.RulePayload is PipeAttachmentMatchItem pm)
+            {
+                if (pm.Pipe != null && !pm.Pipe.PipeId.IsNull)
+                {
+                    candPipeId = pm.Pipe.PipeId;
+                    candPipeHandle = pm.Pipe.Handle ?? string.Empty;
+                }
+                candDist = pm.DistanceToCurve;
+            }
+            if (candPipeId.IsNull &&
+                row.SourceIssue.RelatedObjectIds != null &&
+                row.SourceIssue.RelatedObjectIds.Count > 0)
+            {
+                candPipeId = row.SourceIssue.RelatedObjectIds[0];
+            }
+
+            if (candPipeId.IsNull || !candPipeId.IsValid || candPipeId.IsErased || candPipeId == row.TargetObjectId)
+                return false;
+
+            string dxfName;
+            try { dxfName = candPipeId.ObjectClass?.DxfName ?? string.Empty; }
+            catch { return false; }
+
+            if (!string.Equals(dxfName, "LWPOLYLINE", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(dxfName, "POLYLINE", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(dxfName, "LINE", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            orphanRow = row;
+            blockId = row.TargetObjectId;
+            nearestPipeId = candPipeId;
+            nearestPipeHandle = !string.IsNullOrWhiteSpace(candPipeHandle)
+                ? candPipeHandle
+                : candPipeId.Handle.ToString();
+            distToCurve = candDist;
+            return true;
+        }
+
+        public bool CanBindOrphanBlockToNearestPipe() =>
+            TryGetSingleOrphanBlockNearestPipe(out _, out _, out _, out _, out _);
+
+        public System.Windows.Visibility BindOrphanBlockToNearestPipeVisibility =>
+            CanBindOrphanBlockToNearestPipe()
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        public string BindOrphanBlockToNearestPipeHeader
+        {
+            get
+            {
+                if (!TryGetSingleOrphanBlockNearestPipe(out _, out _, out _, out string pipeHandle, out double dist))
+                    return "绑定至最近管线";
+                string distPart = dist >= 0 && dist < 1e6 ? $" (距{dist:F1}m)" : string.Empty;
+                return $"绑定至最近管线 [{pipeHandle}]{distPart}";
+            }
+        }
+
+        public bool CanPickPipeForOrphanBlock() => GetFixableOrphanBlockRows().Count == 1;
+
+        public System.Windows.Visibility PickPipeForOrphanBlockVisibility =>
+            CanPickPipeForOrphanBlock()
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        public string PickPipeForOrphanBlockHeader =>
+            CanBindOrphanBlockToNearestPipe()
+                ? "图面拾取其他管线绑定..."
+                : "图面拾取管线绑定...";
+
+        private void RefreshBlockAttrFixMenuState()
+        {
+            _blockAttrBindOptions.Clear();
+            var cands = GetSingleRowBlockAttrCandidates(out PipeRowVm targetRow);
+            if (targetRow != null && cands.Count >= 2)
+            {
+                foreach (var c in cands)
+                {
+                    ObjectId targetBlockId = c.BlockId;
+                    _blockAttrBindOptions.Add(new TextAnnotationMenuOptionVm(
+                        c.Label,
+                        targetBlockId,
+                        c.Handle,
+                        () => BindPipeToSpecificBlockAttribute(targetRow, targetBlockId)));
+                }
+            }
+
+            OnPropertyChanged(nameof(SubmenuBlockBindVisibility));
+            OnPropertyChanged(nameof(PickBlockAttrMenuVisibility));
+            OnPropertyChanged(nameof(PickBlockAttrMenuHeader));
+            OnPropertyChanged(nameof(BindOrphanBlockToNearestPipeVisibility));
+            OnPropertyChanged(nameof(BindOrphanBlockToNearestPipeHeader));
+            OnPropertyChanged(nameof(PickPipeForOrphanBlockVisibility));
+            OnPropertyChanged(nameof(PickPipeForOrphanBlockHeader));
+            OnPropertyChanged(nameof(EraseOrphanBlockAttrsVisibility));
+            OnPropertyChanged(nameof(EraseOrphanBlockAttrsHeader));
+            OnPropertyChanged(nameof(GroupFixSeparatorVisibility));
+        }
+
+        private void ExecutePickBlockAttrToBind()
+        {
+            if (!CanPickBlockAttrToBind() || ConfigManager.IsHeadlessOrSuppressedUi)
+                return;
+
+            var doc = AcadApp.DocumentManager?.MdiActiveDocument;
+            if (doc?.Editor == null)
+                return;
+
+            PipeRowVm pipeRow = GetActionTargetRows()[0];
+            ClearCadSelection();
+
+            try
+            {
+                try { AcadApp.MainWindow?.Focus(); } catch { }
+                var peo = new Autodesk.AutoCAD.EditorInput.PromptEntityOptions(
+                    $"\n请选择要绑定至管线 [{pipeRow.Id}] 的属性块: ");
+                peo.SetRejectMessage("\n请选择有效的属性块（BlockReference）。");
+                peo.AddAllowedClass(typeof(BlockReference), exactMatch: false);
+                peo.AllowNone = false;
+
+                var res = doc.Editor.GetEntity(peo);
+                if (res.Status != Autodesk.AutoCAD.EditorInput.PromptStatus.OK || res.ObjectId.IsNull)
+                {
+                    StatusText = "已取消图面拾取属性块";
+                    return;
+                }
+
+                BindPipeToSpecificBlockAttribute(pipeRow, res.ObjectId, doc.Database);
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"图面拾取属性块失败：{ex.Message}";
+            }
+        }
+
+        /// <summary>
+        /// 将指定管线行与选定属性块执行 1:1 CAD Group + XData (PIPE_CHECK_LINK) 可逆绑定（CHKATTR 2.10 & 2.11）。
+        /// </summary>
+        public void BindPipeToSpecificBlockAttribute(
+            PipeRowVm pipeRow,
+            ObjectId targetBlockId,
+            AcadDb.Database explicitDb = null)
+        {
+            if (pipeRow == null || pipeRow.TargetObjectId.IsNull || !pipeRow.TargetObjectId.IsValid || pipeRow.TargetObjectId.IsErased)
+                return;
+            if (targetBlockId.IsNull || !targetBlockId.IsValid || targetBlockId.IsErased || targetBlockId == pipeRow.TargetObjectId)
+            {
+                StatusText = "目标属性块已失效，无法绑定";
+                return;
+            }
+
+            ObjectId pipeId = pipeRow.TargetObjectId;
+            CheckIssueItem beforeSnapshot = pipeRow.SourceIssue.CloneSnapshot();
+            string blockHandle = targetBlockId.Handle.ToString();
+
+            // 同时查找该属性块是否存在待核查的孤立属性块行，绑定后一并归档并支持 Undo 恢复
+            PipeRowVm matchingOrphanRow = null;
+            CheckIssueItem orphanBeforeSnap = null;
+            if (_objectIdToRowsMap.TryGetValue(targetBlockId, out var blkRows) && blkRows != null)
+            {
+                matchingOrphanRow = blkRows.FirstOrDefault(r =>
+                    IsBlockModeMatchGroupRow(r) &&
+                    IsOrphanAttachmentRow(r) &&
+                    r.SourceIssue.Status != IssueReviewStatus.Resolved);
+                orphanBeforeSnap = matchingOrphanRow?.SourceIssue?.CloneSnapshot();
+            }
+
+            AcadDb.Database targetDb = explicitDb
+                ?? _activeDatabase
+                ?? pipeId.Database
+                ?? targetBlockId.Database
+                ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+
+            ClearCadSelection();
+
+            var batchItems = new List<(ObjectId PipeId, ObjectId AttachmentId, CheckIssueItem BeforeSnapshot)>
+            {
+                (pipeId, targetBlockId, beforeSnapshot)
+            };
+
+            var op = new BindPipeGroupOperation(
+                batchItems,
+                (restoredList, isUndo) =>
+                {
+                    var affectedIds = new List<ObjectId> { pipeId, targetBlockId };
+                    var session = targetDb != null
+                        ? DocumentSessionManager.GetOrCreateSession(targetDb)
+                        : DocumentSessionManager.GetActiveSession();
+
+                    var item = restoredList?.FirstOrDefault(x => x.PipeId == pipeId);
+                    CheckIssueItem targetSnap = isUndo
+                        ? beforeSnapshot?.CloneSnapshot()
+                        : item?.Snapshot?.CloneSnapshot();
+
+                    if (targetSnap != null)
+                    {
+                        if (!isUndo)
+                        {
+                            targetSnap.RelatedObjectIds = new List<ObjectId> { targetBlockId };
+                            targetSnap.PossibleMatches = new List<MatchItem>();
+                        }
+                        ApplyIssueSnapshotToRow(pipeRow, targetSnap, refreshTreeAndFilter: false);
+                        if (session != null && !string.IsNullOrWhiteSpace(targetSnap.IssueId))
+                        {
+                            session.IssuesById[targetSnap.IssueId] = targetSnap;
+                        }
+                    }
+
+                    if (matchingOrphanRow != null && orphanBeforeSnap != null)
+                    {
+                        CheckIssueItem orphanTarget = orphanBeforeSnap.CloneSnapshot();
+                        if (!isUndo)
+                        {
+                            orphanTarget.Status = IssueReviewStatus.Resolved;
+                            orphanTarget.Description = $"已将属性块 [{blockHandle}] 绑定至管线 [{pipeRow.Id}]";
+                            orphanTarget.Remark = $"已绑定至管线 [{pipeRow.Id}]（已修复）";
+                            orphanTarget.RelatedObjectIds = new List<ObjectId> { pipeId };
+                            orphanTarget.PossibleMatches = new List<MatchItem>();
+                        }
+                        ApplyIssueSnapshotToRow(matchingOrphanRow, orphanTarget, refreshTreeAndFilter: false);
+                        if (session != null && !string.IsNullOrWhiteSpace(orphanTarget.IssueId))
+                        {
+                            session.IssuesById[orphanTarget.IssueId] = orphanTarget;
+                        }
+                    }
+
+                    PaletteRefreshManager.SuppressIds(affectedIds);
+                    DocumentSessionManager.RaiseSessionDataChanged(targetDb, isUndo ? "CHKATTR:UndoBindBlock" : "CHKATTR:BindBlock");
+                    GraphicManager.ClearAuxiliaryGraphics();
+                    UpdateTreeCounts();
+                    RefreshFilter();
+                },
+                targetDatabase: targetDb);
+
+            DispatchUndoableOperation(targetDb, op, () =>
+            {
+                StatusText = $"已将管线 [{pipeRow.Id}] 与属性块 [{blockHandle}] 绑定为 Group 并写入 XData，归档至【已修复】";
+            });
+        }
+
+        private void ExecuteBindOrphanBlockToNearestPipe()
+        {
+            if (!TryGetSingleOrphanBlockNearestPipe(out PipeRowVm orphanRow, out ObjectId blockId, out ObjectId nearestPipeId, out _, out _))
+                return;
+
+            BindOrphanBlockToPipe(blockId, nearestPipeId, orphanRow);
+        }
+
+        private void ExecutePickPipeForOrphanBlock()
+        {
+            var rows = GetFixableOrphanBlockRows();
+            if (rows.Count != 1 || ConfigManager.IsHeadlessOrSuppressedUi)
+                return;
+
+            var doc = AcadApp.DocumentManager?.MdiActiveDocument;
+            if (doc?.Editor == null)
+                return;
+
+            PipeRowVm orphanRow = rows[0];
+            ObjectId blockId = orphanRow.TargetObjectId;
+            ClearCadSelection();
+
+            try
+            {
+                try { AcadApp.MainWindow?.Focus(); } catch { }
+                var peo = new Autodesk.AutoCAD.EditorInput.PromptEntityOptions(
+                    $"\n请选择要绑定属性块 [{orphanRow.Id}] 的目标管线: ");
+                peo.SetRejectMessage("\n请选择有效的管线图元（多段线或直线）。");
+                peo.AddAllowedClass(typeof(Curve), exactMatch: false);
+                peo.AllowNone = false;
+
+                var res = doc.Editor.GetEntity(peo);
+                if (res.Status != Autodesk.AutoCAD.EditorInput.PromptStatus.OK || res.ObjectId.IsNull)
+                {
+                    StatusText = "已取消图面拾取管线";
+                    return;
+                }
+
+                BindOrphanBlockToPipe(blockId, res.ObjectId, orphanRow, doc.Database);
+            }
+            catch (Exception ex)
+            {
+                StatusText = $"图面拾取管线失败：{ex.Message}";
+            }
+        }
+
+        /// <summary>
+        /// 将孤立/多余属性块反向绑定至指定管线（1:1 CAD Group + XData，同步归档孤立块行与管线行，支持原生 Undo/Redo，2.11）。
+        /// </summary>
+        public void BindOrphanBlockToPipe(
+            ObjectId blockId,
+            ObjectId targetPipeId,
+            PipeRowVm explicitOrphanRow = null,
+            AcadDb.Database explicitDb = null)
+        {
+            if (blockId.IsNull || !blockId.IsValid || blockId.IsErased ||
+                targetPipeId.IsNull || !targetPipeId.IsValid || targetPipeId.IsErased ||
+                blockId == targetPipeId)
+            {
+                StatusText = "目标属性块或管线已失效，无法绑定";
+                return;
+            }
+
+            PipeRowVm orphanRow = explicitOrphanRow;
+            if (orphanRow == null && _objectIdToRowsMap.TryGetValue(blockId, out var blkRows) && blkRows != null)
+            {
+                orphanRow = blkRows.FirstOrDefault(r => IsBlockModeMatchGroupRow(r) && IsOrphanAttachmentRow(r));
+            }
+            CheckIssueItem orphanBeforeSnap = orphanRow?.SourceIssue?.CloneSnapshot();
+
+            PipeRowVm pipeAttrRow = null;
+            CheckIssueItem pipeBeforeSnap = null;
+            if (_objectIdToRowsMap.TryGetValue(targetPipeId, out var pipeRows) && pipeRows != null)
+            {
+                pipeAttrRow = pipeRows.FirstOrDefault(r =>
+                    IsBlockModeMatchGroupRow(r) &&
+                    !IsOrphanAttachmentRow(r));
+                pipeBeforeSnap = pipeAttrRow?.SourceIssue?.CloneSnapshot();
+            }
+
+            AcadDb.Database targetDb = explicitDb
+                ?? _activeDatabase
+                ?? targetPipeId.Database
+                ?? blockId.Database
+                ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+
+            string blockHandle = blockId.Handle.ToString();
+            string pipeHandle = targetPipeId.Handle.ToString();
+
+            ClearCadSelection();
+
+            var batchItems = new List<(ObjectId PipeId, ObjectId AttachmentId, CheckIssueItem BeforeSnapshot)>
+            {
+                (targetPipeId, blockId, pipeBeforeSnap)
+            };
+
+            var op = new BindPipeGroupOperation(
+                batchItems,
+                (restoredList, isUndo) =>
+                {
+                    var affectedIds = new List<ObjectId> { targetPipeId, blockId };
+                    var session = targetDb != null
+                        ? DocumentSessionManager.GetOrCreateSession(targetDb)
+                        : DocumentSessionManager.GetActiveSession();
+
+                    if (orphanRow != null && orphanBeforeSnap != null)
+                    {
+                        CheckIssueItem orphanTarget = orphanBeforeSnap.CloneSnapshot();
+                        if (!isUndo)
+                        {
+                            orphanTarget.Status = IssueReviewStatus.Resolved;
+                            orphanTarget.Description = $"已将属性块 [{blockHandle}] 绑定至管线 [{pipeHandle}]";
+                            orphanTarget.Remark = $"已绑定至管线 [{pipeHandle}]（已修复，可按 Ctrl+Z 撤销）";
+                            orphanTarget.RelatedObjectIds = new List<ObjectId> { targetPipeId };
+                            orphanTarget.PossibleMatches = new List<MatchItem>();
+                        }
+                        ApplyIssueSnapshotToRow(orphanRow, orphanTarget, refreshTreeAndFilter: false);
+                        if (session != null && !string.IsNullOrWhiteSpace(orphanTarget.IssueId))
+                        {
+                            session.IssuesById[orphanTarget.IssueId] = orphanTarget;
+                        }
+                    }
+
+                    if (pipeAttrRow != null && pipeBeforeSnap != null)
+                    {
+                        var pipeItem = restoredList?.FirstOrDefault(x => x.PipeId == targetPipeId);
+                        CheckIssueItem pipeTarget = isUndo
+                            ? pipeBeforeSnap.CloneSnapshot()
+                            : pipeItem?.Snapshot?.CloneSnapshot();
+                        if (pipeTarget != null)
+                        {
+                            if (!isUndo)
+                            {
+                                pipeTarget.RelatedObjectIds = new List<ObjectId> { blockId };
+                                pipeTarget.PossibleMatches = new List<MatchItem>();
+                            }
+                            ApplyIssueSnapshotToRow(pipeAttrRow, pipeTarget, refreshTreeAndFilter: false);
+                            if (session != null && !string.IsNullOrWhiteSpace(pipeTarget.IssueId))
+                            {
+                                session.IssuesById[pipeTarget.IssueId] = pipeTarget;
+                            }
+                        }
+                    }
+
+                    PaletteRefreshManager.SuppressIds(affectedIds);
+                    DocumentSessionManager.RaiseSessionDataChanged(targetDb, isUndo ? "CHKATTR:UndoBindOrphanBlock" : "CHKATTR:BindOrphanBlock");
+                    GraphicManager.ClearAuxiliaryGraphics();
+                    UpdateTreeCounts();
+                    RefreshFilter();
+                },
+                targetDatabase: targetDb);
+
+            DispatchUndoableOperation(targetDb, op, () =>
+            {
+                StatusText = $"已将属性块 [{blockHandle}] 绑定至管线 [{pipeHandle}] 并归档至【已修复】";
+            });
+        }
+
+        /// <summary>
+        /// 一键删除选中的孤立/多余属性块（支持单条与批量及 AutoCAD 原生 Ctrl+Z / Ctrl+Y 完整恢复，2.11）。
+        /// </summary>
+        public void EraseSelectedOrphanBlockAttrs(AcadDb.Database explicitDb = null)
+        {
+            var targetRows = GetFixableOrphanBlockRows();
+            if (targetRows.Count == 0)
+                return;
+
+            var rowsByEntityId = new Dictionary<ObjectId, List<(PipeRowVm Row, CheckIssueItem BeforeSnapshot)>>(targetRows.Count);
+            var batchItems = new List<(ObjectId EntityId, CheckIssueItem BeforeSnapshot)>(targetRows.Count);
+            var seenIds = new HashSet<ObjectId>();
+
+            foreach (PipeRowVm row in targetRows)
+            {
+                ObjectId id = row.TargetObjectId;
+                if (id.IsNull || !id.IsValid || id.IsErased)
+                    continue;
+
+                CheckIssueItem snapshot = row.SourceIssue.CloneSnapshot();
+                if (!rowsByEntityId.TryGetValue(id, out var rowList))
+                {
+                    rowList = new List<(PipeRowVm, CheckIssueItem)>();
+                    rowsByEntityId[id] = rowList;
+                }
+                rowList.Add((row, snapshot));
+
+                if (seenIds.Add(id))
+                {
+                    batchItems.Add((id, snapshot));
+                }
+            }
+
+            if (batchItems.Count == 0)
+                return;
+
+            if (batchItems.Count >= 2 && !ConfigManager.IsHeadlessOrSuppressedUi)
+            {
+                bool confirmed = CadDialogService.ShowConfirmation(
+                    $"即将从当前图纸删除选中的 {batchItems.Count} 个多余属性块。\n删除后可随时按 Ctrl+Z 撤销恢复，是否继续？",
+                    "批量删除多余属性块确认",
+                    MessageBoxType.Warning);
+                if (!confirmed)
+                {
+                    StatusText = "已取消批量删除多余属性块操作";
+                    return;
+                }
+            }
+
+            AcadDb.Database targetDb = explicitDb
+                ?? _activeDatabase
+                ?? batchItems[0].EntityId.Database
+                ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+
+            ClearCadSelection();
+
+            var op = new ErasePlanEntitiesOperation(
+                batchItems,
+                (restoredList, isUndo) =>
+                {
+                    if (restoredList != null && restoredList.Count > 0)
+                    {
+                        var affectedIds = new List<ObjectId>(restoredList.Count);
+                        var session = targetDb != null
+                            ? DocumentSessionManager.GetOrCreateSession(targetDb)
+                            : DocumentSessionManager.GetActiveSession();
+
+                        foreach (var item in restoredList)
+                        {
+                            affectedIds.Add(item.EntityId);
+                            if (rowsByEntityId.TryGetValue(item.EntityId, out var matchedRows))
+                            {
+                                foreach (var pair in matchedRows)
+                                {
+                                    CheckIssueItem targetSnap = isUndo
+                                        ? pair.BeforeSnapshot?.CloneSnapshot()
+                                        : item.Snapshot?.CloneSnapshot();
+                                    if (targetSnap != null)
+                                    {
+                                        if (!isUndo)
+                                        {
+                                            targetSnap.Description = $"已删除多余属性块 [{pair.Row.Id}]";
+                                            targetSnap.Remark = $"已删除多余属性块 [{pair.Row.Id}]（已修复，可按 Ctrl+Z 撤销恢复）";
+                                        }
+                                        ApplyIssueSnapshotToRow(pair.Row, targetSnap, refreshTreeAndFilter: false);
+                                        if (session != null && !string.IsNullOrWhiteSpace(targetSnap.IssueId))
+                                        {
+                                            session.IssuesById[targetSnap.IssueId] = targetSnap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        PaletteRefreshManager.SuppressIds(affectedIds);
+                        DocumentSessionManager.RaiseSessionDataChanged(targetDb, isUndo ? "CHKATTR:UndoEraseOrphanBlock" : "CHKATTR:EraseOrphanBlock");
+                        GraphicManager.ClearAuxiliaryGraphics();
+                        UpdateTreeCounts();
+                        RefreshFilter();
+                    }
+                },
+                targetDatabase: targetDb);
+
+            DispatchUndoableOperation(targetDb, op, () =>
+            {
+                StatusText = batchItems.Count == 1
+                    ? $"已删除多余属性块 [{targetRows[0].Id}] 并归档至【已修复】（可按 Ctrl+Z 撤销恢复）"
+                    : $"已批量删除 {batchItems.Count} 个多余属性块并归档至【已修复】（可按 Ctrl+Z 撤销恢复）";
             });
         }
 
@@ -6909,7 +7657,7 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(BindGroupMenuHeader));
             OnPropertyChanged(nameof(UngroupInvalidGroupMenuVisibility));
             OnPropertyChanged(nameof(UngroupInvalidGroupMenuHeader));
-            OnPropertyChanged(nameof(GroupFixSeparatorVisibility));
+            RefreshBlockAttrFixMenuState();
             RefreshTextAnnotationLinkMenuState();
             RefreshPlanFixMenuState();
             OnPropertyChanged(nameof(ExecuteMaintenanceMenuVisibility));
@@ -6939,6 +7687,10 @@ namespace process_pipeline.Forms
             (MarkModifiedCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (ReverseSelectedPipeCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (BindSelectedGroupCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (PickBlockAttrToBindCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (BindOrphanBlockToNearestPipeCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (PickPipeForOrphanBlockCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (EraseOrphanBlockAttrsCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (UngroupInvalidGroupCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (LinkSingleDirectTextCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (PickTextAnnotationToLinkCommand as RelayCommand)?.RaiseCanExecuteChanged();

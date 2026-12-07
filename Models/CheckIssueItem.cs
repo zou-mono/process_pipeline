@@ -309,8 +309,8 @@ namespace process_pipeline.Models
                 if (desc.Contains("孤立/超距标注"))
                     return "点击行可查看最近参考管线连线；可在右键菜单【关联至最近管线】、【图面拾取管线关联...】或【删除该多余标注】（支持 Ctrl+Z 撤销），亦可先右键【修改标注文字...】或在图面移动/旋转标注";
 
-                if (desc.Contains("一管多标多余"))
-                    return "点击行可查看该多余标注与邻近管线的连线；确认冗余后可右键【删除该多余标注】，或右键【关联至最近管线】/【图面拾取管线关联...】改绑至目标管线（支持 Ctrl+Z 撤销）";
+                if (desc.Contains("一管多标多余") || desc.Contains("属性要素"))
+                    return "点击行可查看该多余要素与邻近管线的连线；确认冗余后可右键一键删除，或右键关联/绑定至最近管线或图面拾取管线（支持 Ctrl+Z 撤销）";
 
                 if (desc.Contains("一管多标"))
                     return "点击行可查看关联标注连线，可在右键菜单指定关联标注，或按需打断管线、清理重复标注";
@@ -319,12 +319,12 @@ namespace process_pipeline.Models
                     return "点击行可查看邻近共用标注及占用管线；若肉眼确认可共用该标注，可在右键菜单直接一键关联，或按需补充标注";
 
                 if (desc.Contains("无配对"))
-                    return "双击行可定位到该管段；若可复用附近已有标注可在右键菜单图面拾取关联，否则需在管线旁补充绘制文字标注或属性块";
+                    return "双击行可定位到该管段；若附近有可用标注或属性块，可在右键菜单直接图面拾取关联/绑定，否则需在管线旁补充绘制";
 
                 if (desc.Contains("Group") && (desc.Contains("结构异常") || desc.Contains("重复引用")))
                     return "双击行可定位到异常编组图元；可在右键菜单一键【解散异常编组】（支持 Ctrl+Z 撤销），解散后将自动重新核查配对";
 
-                return "点击行可查看候选连线，需人工核查和编辑（调整属性要素位置消除歧义，或确认后右键一键绑定 Group 与 XData）";
+                return "点击行可查看候选连线；可在右键菜单【绑定指定属性块】选择目标属性块、【图面拾取属性块绑定...】或直接一键绑定 Group 与 XData";
             }
 
             if (string.Equals(RuleId, "FlowArrow", StringComparison.OrdinalIgnoreCase))

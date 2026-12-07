@@ -98,6 +98,7 @@ namespace Cad.Plugin
             RunCase("BUG-23 CHKRULE E001 非圆管(1D1)与 E005 零候选三方冲突手工指定处置方案执行及 Undo/Redo 校验", TestBug23ManualMaintCaseForNonCircularE001AndZeroCandE005);
             RunCase("CHKFLOW 3.4 无匹配及超距超角管线(134/126)右键拾取流向箭头关联、自动翻转与 Undo/Redo 校验", TestChkFlowPickArrowLinkForNoMatchAndOutOfTolWithUndoRedo);
             RunCase("CHKATTR 2.7 异常 CAD Group 成员结构异常一键解散、重检恢复与 Undo/Redo 校验", TestChkAttrUngroupInvalidGroupWithUndoRedo);
+            RunCase("CHKATTR 2.10/2.11 属性块模式多候选指定绑定、无配对拾取绑定与孤立属性块删除/反绑 Undo/Redo 校验", TestChkAttrBlockModeAmbiguityUnmatchedAndOrphanFixesWithUndoRedo);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -5157,6 +5158,176 @@ namespace Cad.Plugin
                     pm.Status == process_pipeline.Geometry.SpatialMatchStatus.InvalidGroupStructure &&
                     string.Equals(pm.GroupName, badGroupName, StringComparison.OrdinalIgnoreCase));
                 AssertTrue(badGroupReturned, "Undo 解散异常编组后应重新检出 Pending 异常编组行");
+
+                DocumentSessionManager.RemoveSession(workDb);
+            }
+        }
+
+        private static void TestChkAttrBlockModeAmbiguityUnmatchedAndOrphanFixesWithUndoRedo()
+        {
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(prevDwgPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                workDb.CloseInput(true);
+
+                var session = DocumentSessionManager.GetOrCreateSession(workDb);
+                session.ClearAll();
+
+                // 先跑一次基础 CHKATTR 找到 2 条带 ws 块的真实管线，分别制造：
+                // (1) 管线 1 附近复制一个等价距离 ws 块 -> 同时触发 2.10 多候选空间歧义 + 2.11 孤立属性块；
+                // (2) 管线 2 的原 ws 块移走 500m -> 触发 2.11 无配对属性块管线 + 独立 ws 块。
+                var initSvc = new process_pipeline.Commands.MatchGroupService(workDb, null) { SuppressBlockingDialog = true };
+                var initIssues = initSvc.CheckAll();
+                AssertTrue(initIssues != null && initIssues.Count >= 2, "上版数据.dwg 应检出 >= 2 条未建 Group 管线");
+
+                var pairList = initIssues.Values
+                    .Where(i => i.RulePayload is process_pipeline.Geometry.PipeAttachmentMatchItem pm &&
+                                !pm.IsPlanningTextMode &&
+                                pm.Pipe != null && pm.MatchedAttachment != null &&
+                                !pm.MatchedAttachment.AttachmentId.IsNull)
+                    .Take(2)
+                    .ToList();
+                AssertTrue(pairList.Count == 2, "应找到 2 组属性块模式管线与 ws 块");
+
+                var p1Match = (process_pipeline.Geometry.PipeAttachmentMatchItem)pairList[0].RulePayload;
+                var p2Match = (process_pipeline.Geometry.PipeAttachmentMatchItem)pairList[1].RulePayload;
+                ObjectId pipe1Id = p1Match.Pipe.PipeId;
+                ObjectId blk1OrigId = p1Match.MatchedAttachment.AttachmentId;
+                ObjectId blk2OrigId = p2Match.MatchedAttachment.AttachmentId;
+
+                ObjectId clonedBlk1Id;
+                ObjectId isolatedPipeId;
+                Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
+                try
+                {
+                    HostApplicationServices.WorkingDatabase = workDb;
+                    using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                    {
+                        var bt = (BlockTable)tr.GetObject(workDb.BlockTableId, OpenMode.ForRead);
+                        var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+                        // 在 blk1 极近位置（偏移 0.05m）克隆一个同类 ws 属性块制造 2.10 空间邻近歧义 + 2.11 孤立属性块
+                        var origBr1 = (BlockReference)tr.GetObject(blk1OrigId, OpenMode.ForRead);
+                        var cloneBr1 = new BlockReference(origBr1.Position + new Vector3d(0.05, 0.05, 0), origBr1.BlockTableRecord)
+                        {
+                            Layer = origBr1.Layer,
+                            Rotation = origBr1.Rotation,
+                            ScaleFactors = origBr1.ScaleFactors
+                        };
+                        clonedBlk1Id = ms.AppendEntity(cloneBr1);
+                        tr.AddNewlyCreatedDBObject(cloneBr1, true);
+                        foreach (ObjectId attId in origBr1.AttributeCollection)
+                        {
+                            if (tr.GetObject(attId, OpenMode.ForRead) is AttributeReference srcAr)
+                            {
+                                var dstAr = new AttributeReference();
+                                dstAr.SetPropertiesFrom(srcAr);
+                                dstAr.Position = srcAr.Position + new Vector3d(0.05, 0.05, 0);
+                                dstAr.Tag = srcAr.Tag;
+                                dstAr.TextString = srcAr.TextString;
+                                dstAr.Height = srcAr.Height;
+                                cloneBr1.AttributeCollection.AppendAttribute(dstAr);
+                                tr.AddNewlyCreatedDBObject(dstAr, true);
+                            }
+                        }
+
+                        // 在空白坐标 (90000, 90000) 添加一条无周边属性块的真实图层管线，稳定触发 2.11 无配对属性块
+                        var isoLine = new Line(new Point3d(90000, 90000, 0), new Point3d(90020, 90000, 0))
+                        {
+                            Layer = p2Match.Pipe.LayerName
+                        };
+                        isolatedPipeId = ms.AppendEntity(isoLine);
+                        tr.AddNewlyCreatedDBObject(isoLine, true);
+
+                        tr.Commit();
+                    }
+                }
+                finally
+                {
+                    HostApplicationServices.WorkingDatabase = prevWorkingDb;
+                }
+
+                session.ClearAll();
+                var mainVm = new MainCheckWindowViewModel();
+                var attrRuleOpt = mainVm.AvailableSingleRules.First(r => r.RuleId == process_pipeline.Commands.MatchGroupService.DefaultRuleId);
+                mainVm.SelectedSingleRule = attrRuleOpt;
+                var issues = mainVm.ExecuteRunSingleCheck(workDb, null, showPalette: false);
+                AssertTrue(issues != null && issues.Count > 0, "改造后的上版数据.dwg 应检出属性块模式问题");
+
+                // 1. 验证 2.10 多候选空间歧义管线 pipe1：露出“绑定指定属性块 ▸”（>=2候选）与“图面拾取其他属性块绑定...”
+                var rowPipe1 = mainVm.Rows.FirstOrDefault(r => r.TargetObjectId == pipe1Id);
+                AssertTrue(rowPipe1 != null, "应检出多候选歧义管线 pipe1");
+                mainVm.SetSelectedRows(new[] { rowPipe1 }, syncCadSelection: false);
+                AssertTrue(mainVm.SubmenuBlockBindVisibility == System.Windows.Visibility.Visible &&
+                           mainVm.BlockAttrBindOptions.Count >= 2 &&
+                           mainVm.PickBlockAttrMenuVisibility == System.Windows.Visibility.Visible,
+                    $"2.10 歧义管线应显示绑定指定属性块二级菜单(>=2项)与拾取菜单，实际 Sub={mainVm.SubmenuBlockBindVisibility}/Count={mainVm.BlockAttrBindOptions.Count}");
+
+                // 显式指定绑定第 2 个候选（clonedBlk1Id）并验证 XData + Resolved + Undo
+                mainVm.BindPipeToSpecificBlockAttribute(rowPipe1, clonedBlk1Id, workDb);
+                AssertTrue(rowPipe1.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Resolved,
+                    "指定绑定第 2 候选属性块后 pipe1 应归档至 Resolved");
+                using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                {
+                    var pEnt = (Entity)tr.GetObject(pipe1Id, OpenMode.ForRead);
+                    string linkedH = process_pipeline.Geometry.PipeSpatialMatcher.ReadLinkedHandleFromXData(pEnt);
+                    AssertTrue(string.Equals(linkedH, clonedBlk1Id.Handle.ToString(), StringComparison.OrdinalIgnoreCase),
+                        $"pipe1 应写入 PIPE_CHECK_LINK 指向第 2 候选 [{clonedBlk1Id.Handle}]，实际='{linkedH}'");
+                    tr.Commit();
+                }
+
+                mainVm.ExecuteUndo();
+                AssertTrue(rowPipe1.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Pending,
+                    $"Undo 指定绑定属性块后 pipe1 应恢复 Pending，实际={rowPipe1.SourceIssue.Status}");
+
+                // 2. 验证 2.11 无配对属性块管线 isolatedPipeId：露出“图面拾取属性块绑定...”，绑定后 Resolved + Undo 恢复
+                var rowPipe2 = mainVm.Rows.FirstOrDefault(r => r.TargetObjectId == isolatedPipeId);
+                AssertTrue(rowPipe2 != null, "应检出无配对属性块管线 isolatedPipeId");
+                mainVm.SetSelectedRows(new[] { rowPipe2 }, syncCadSelection: false);
+                AssertTrue(mainVm.PickBlockAttrMenuVisibility == System.Windows.Visibility.Visible &&
+                           mainVm.PickBlockAttrMenuHeader == "图面拾取属性块绑定...",
+                    $"2.11 无配对管线应显示拾取属性块绑定菜单，实际={mainVm.PickBlockAttrMenuVisibility}/'{mainVm.PickBlockAttrMenuHeader}'");
+
+                mainVm.BindPipeToSpecificBlockAttribute(rowPipe2, blk2OrigId, workDb);
+                AssertTrue(rowPipe2.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Resolved,
+                    "图面拾取绑定属性块后 pipe2 应归档至 Resolved");
+                mainVm.ExecuteUndo();
+                AssertTrue(rowPipe2.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Pending,
+                    "Undo 后 pipe2 应恢复 Pending");
+
+                // 3. 验证 2.11 孤立属性块（clonedBlk1Id 或 blk1OrigId 中未被认领的孤立块）：删除/Undo + 反绑最近管线/Undo
+                var rowOrphanBlk = mainVm.Rows.FirstOrDefault(r =>
+                    (r.TargetObjectId == clonedBlk1Id || r.TargetObjectId == blk1OrigId) &&
+                    r.SourceIssue.RulePayload is process_pipeline.Geometry.PipeAttachmentMatchItem pm &&
+                    pm.Status == process_pipeline.Geometry.SpatialMatchStatus.OrphanAttachment);
+                AssertTrue(rowOrphanBlk != null, "应检出孤立属性块行");
+                ObjectId orphanBlkId = rowOrphanBlk.TargetObjectId;
+
+                mainVm.SetSelectedRows(new[] { rowOrphanBlk }, syncCadSelection: false);
+                AssertTrue(mainVm.EraseOrphanBlockAttrsVisibility == System.Windows.Visibility.Visible &&
+                           mainVm.EraseOrphanBlockAttrsHeader == "删除该多余属性块" &&
+                           mainVm.BindOrphanBlockToNearestPipeVisibility == System.Windows.Visibility.Visible &&
+                           mainVm.PickPipeForOrphanBlockVisibility == System.Windows.Visibility.Visible,
+                    $"2.11 孤立属性块应露出删除/绑定最近管线/拾取管线菜单，实际 Erase={mainVm.EraseOrphanBlockAttrsVisibility}, Nearest={mainVm.BindOrphanBlockToNearestPipeVisibility}");
+
+                // 测试删除孤立属性块 + Undo
+                mainVm.EraseSelectedOrphanBlockAttrs(workDb);
+                AssertTrue(orphanBlkId.IsErased && rowOrphanBlk.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Resolved,
+                    "删除孤立属性块后图元应擦除且行转 Resolved");
+                mainVm.ExecuteUndo();
+                AssertTrue(!orphanBlkId.IsErased && rowOrphanBlk.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Pending,
+                    "Undo 删除孤立属性块后图元应恢复且行回 Pending");
+
+                // 测试反向绑定孤立属性块至最近管线 + Undo
+                AssertTrue(mainVm.TryGetSingleOrphanBlockNearestPipe(out _, out _, out ObjectId nearestPipeForBlk, out _, out _),
+                    "应解析到孤立属性块的最近管线");
+                mainVm.BindOrphanBlockToPipe(orphanBlkId, nearestPipeForBlk, rowOrphanBlk, workDb);
+                AssertTrue(rowOrphanBlk.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Resolved,
+                    "孤立属性块反向绑定至最近管线后应转 Resolved");
+                mainVm.ExecuteUndo();
+                AssertTrue(rowOrphanBlk.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Pending,
+                    "Undo 孤立属性块反绑后应回 Pending");
 
                 DocumentSessionManager.RemoveSession(workDb);
             }

@@ -1316,10 +1316,32 @@
                           Command="{Binding UnlinkFlowArrowCommand}"
                           Visibility="{Binding UnlinkFlowArrowMenuVisibility}"/>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding FlowArrowFixSeparatorVisibility}" />
-                <!-- 专属修复区：属性块模式一键绑定编组及解散异常 CAD Group（纯文字清爽呈现） -->
+                <!-- 专属修复区：属性块模式一键绑定编组、多候选/拾取绑定、孤立块清理及解散异常 CAD Group（纯文字清爽呈现） -->
                 <MenuItem Header="{Binding BindGroupMenuHeader}"
                           Command="{Binding BindSelectedGroupCommand}"
                           Visibility="{Binding BindGroupMenuVisibility}"/>
+                <MenuItem Header="绑定指定属性块"
+                          ItemsSource="{Binding BlockAttrBindOptions}"
+                          Visibility="{Binding SubmenuBlockBindVisibility}">
+                  <MenuItem.ItemContainerStyle>
+                    <Style TargetType="MenuItem" BasedOn="{StaticResource CadMenuItemStyle}">
+                      <Setter Property="Header" Value="{Binding Header}"/>
+                      <Setter Property="Command" Value="{Binding SelectCommand}"/>
+                    </Style>
+                  </MenuItem.ItemContainerStyle>
+                </MenuItem>
+                <MenuItem Header="{Binding PickBlockAttrMenuHeader}"
+                          Command="{Binding PickBlockAttrToBindCommand}"
+                          Visibility="{Binding PickBlockAttrMenuVisibility}"/>
+                <MenuItem Header="{Binding BindOrphanBlockToNearestPipeHeader}"
+                          Command="{Binding BindOrphanBlockToNearestPipeCommand}"
+                          Visibility="{Binding BindOrphanBlockToNearestPipeVisibility}"/>
+                <MenuItem Header="{Binding PickPipeForOrphanBlockHeader}"
+                          Command="{Binding PickPipeForOrphanBlockCommand}"
+                          Visibility="{Binding PickPipeForOrphanBlockVisibility}"/>
+                <MenuItem Header="{Binding EraseOrphanBlockAttrsHeader}"
+                          Command="{Binding EraseOrphanBlockAttrsCommand}"
+                          Visibility="{Binding EraseOrphanBlockAttrsVisibility}"/>
                 <MenuItem Header="{Binding UngroupInvalidGroupMenuHeader}"
                           Command="{Binding UngroupInvalidGroupCommand}"
                           Visibility="{Binding UngroupInvalidGroupMenuVisibility}"/>

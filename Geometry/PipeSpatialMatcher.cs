@@ -604,7 +604,7 @@ namespace process_pipeline.Geometry
                             {
                                 Status = SpatialMatchStatus.UniqueMatch,
                                 Channel = SpatialMatchChannel.XDataLink,
-                                IsPlanningTextMode = true,
+                                IsPlanningTextMode = false,
                                 Pipe = linkedPipe,
                                 MatchedAttachment = att,
                                 DistanceToCurve = distCurve,
