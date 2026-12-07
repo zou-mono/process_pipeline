@@ -931,6 +931,7 @@ namespace process_pipeline.Forms
         public ICommand MaintOption2Command { get; }
         public ICommand MaintOption3Command { get; }
         public ICommand VerifyMaintenanceQualityCommand { get; }
+        public ICommand SyncQualityLengthCommand { get; }
         public ICommand DetachMaintenanceXrefsCommand { get; }
         public ICommand ToggleReferenceXrefCommand { get; }
         public ICommand TogglePreviousXrefAttachCommand { get; }
@@ -1158,6 +1159,7 @@ namespace process_pipeline.Forms
             MaintOption2Command = new RelayCommand(_ => ExecuteDynamicMaintOption(1), _ => GetDynamicMaintOptions().Count > 1);
             MaintOption3Command = new RelayCommand(_ => ExecuteDynamicMaintOption(2), _ => GetDynamicMaintOptions().Count > 2);
             VerifyMaintenanceQualityCommand = new RelayCommand(_ => ExecuteVerifyMaintenanceQuality(), _ => HasMaintenanceSessionRecords());
+            SyncQualityLengthCommand = new RelayCommand(_ => SyncSelectedQualityPipeLengths(), _ => CanSyncSelectedQualityPipeLengths());
             DetachMaintenanceXrefsCommand = new RelayCommand(_ => ExecuteDetachMaintenanceXrefs(), _ => HasAnyAttachedReferenceXref);
             ToggleReferenceXrefCommand = new RelayCommand(_ => ExecuteToggleReferenceXrefs());
             TogglePreviousXrefAttachCommand = new RelayCommand(_ => ExecuteToggleSingleReferenceXrefAttach(isPreviousData: true));
@@ -7672,6 +7674,8 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(MaintOption3Visibility));
             OnPropertyChanged(nameof(MaintOption3Header));
             RefreshManualMaintCaseMenuState();
+            OnPropertyChanged(nameof(SyncQualityLengthMenuVisibility));
+            OnPropertyChanged(nameof(SyncQualityLengthMenuHeader));
             OnPropertyChanged(nameof(MaintenanceSeparatorVisibility));
             OnPropertyChanged(nameof(MarkPendingMenuVisibility));
             OnPropertyChanged(nameof(MarkToRecheckMenuVisibility));
@@ -7709,6 +7713,7 @@ namespace process_pipeline.Forms
             (MaintOption2Command as RelayCommand)?.RaiseCanExecuteChanged();
             (MaintOption3Command as RelayCommand)?.RaiseCanExecuteChanged();
             (VerifyMaintenanceQualityCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (SyncQualityLengthCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (DetachMaintenanceXrefsCommand as RelayCommand)?.RaiseCanExecuteChanged();
         }
 
@@ -7962,13 +7967,156 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(ManualMaintCaseMenuVisibility));
         }
 
+        /// <summary>
+        /// 获取当前右键目标行中可一键同步管长基准与关联 ws 属性块 LEN 字段的 CHKQUAL 5.3 长度漂移行。
+        /// </summary>
+        public IReadOnlyList<PipeRowVm> GetSyncableQualityLengthRows()
+        {
+            return GetActionTargetRows()
+                .Where(r => r?.SourceIssue != null &&
+                            string.Equals(r.SourceIssue.RuleId, QualityCheckService.DefaultRuleId, StringComparison.OrdinalIgnoreCase) &&
+                            r.SourceIssue.Status != IssueReviewStatus.Resolved &&
+                            !r.TargetObjectId.IsNull &&
+                            r.TargetObjectId.IsValid &&
+                            !r.TargetObjectId.IsErased &&
+                            !string.IsNullOrWhiteSpace(r.SourceIssue.IssueId) &&
+                            r.SourceIssue.IssueId.EndsWith(":LEN_DRIFT", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+        }
+
+        public bool CanSyncSelectedQualityPipeLengths() => GetSyncableQualityLengthRows().Count > 0;
+
+        public System.Windows.Visibility SyncQualityLengthMenuVisibility =>
+            CanSyncSelectedQualityPipeLengths()
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
+
+        public string SyncQualityLengthMenuHeader
+        {
+            get
+            {
+                var rows = GetSyncableQualityLengthRows();
+                if (rows.Count > 1)
+                    return $"批量同步更新 ws 属性块管长 (共 {rows.Count} 条)";
+                if (rows.Count == 1)
+                {
+                    bool hasBlock = rows[0].SourceIssue.RelatedObjectIds != null &&
+                                    rows[0].SourceIssue.RelatedObjectIds.Count > 0 &&
+                                    !rows[0].SourceIssue.RelatedObjectIds[0].IsNull;
+                    return hasBlock
+                        ? "同步更新 ws 属性块管长 (LEN)"
+                        : "同步更新已入库管线管长基准";
+                }
+                return "同步更新 ws 属性块管长 (LEN)";
+            }
+        }
+
+        /// <summary>
+        /// 一键同步更新选中 CHKQUAL 5.3 长度漂移行的入库管长基准与关联 ws 属性块 LEN 字段（支持批量及原生 Ctrl+Z / Ctrl+Y）。
+        /// </summary>
+        public void SyncSelectedQualityPipeLengths(AcadDb.Database explicitDb = null)
+        {
+            var targetRows = GetSyncableQualityLengthRows();
+            if (targetRows.Count == 0)
+                return;
+
+            var rowsByPipeId = new Dictionary<ObjectId, List<(PipeRowVm Row, CheckIssueItem BeforeSnapshot)>>(targetRows.Count);
+            var batchItems = new List<(ObjectId PipeId, ObjectId BlockId, CheckIssueItem BeforeSnapshot)>(targetRows.Count);
+            var seenPipes = new HashSet<ObjectId>();
+
+            foreach (PipeRowVm row in targetRows)
+            {
+                ObjectId pipeId = row.TargetObjectId;
+                ObjectId blockId = (row.SourceIssue.RelatedObjectIds != null && row.SourceIssue.RelatedObjectIds.Count > 0)
+                    ? row.SourceIssue.RelatedObjectIds[0]
+                    : ObjectId.Null;
+
+                CheckIssueItem snapshot = row.SourceIssue.CloneSnapshot();
+                if (!rowsByPipeId.TryGetValue(pipeId, out var rowList))
+                {
+                    rowList = new List<(PipeRowVm, CheckIssueItem)>();
+                    rowsByPipeId[pipeId] = rowList;
+                }
+                rowList.Add((row, snapshot));
+
+                if (seenPipes.Add(pipeId))
+                {
+                    batchItems.Add((pipeId, blockId, snapshot));
+                }
+            }
+
+            if (batchItems.Count == 0)
+                return;
+
+            AcadDb.Database targetDb = explicitDb
+                ?? _activeDatabase
+                ?? batchItems[0].PipeId.Database
+                ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+
+            ClearCadSelection();
+
+            var op = new SyncQualityPipeLengthOperation(
+                batchItems,
+                (restoredList, isUndo) =>
+                {
+                    if (restoredList != null && restoredList.Count > 0)
+                    {
+                        var affectedIds = new List<ObjectId>(restoredList.Count * 2);
+                        var session = targetDb != null
+                            ? DocumentSessionManager.GetOrCreateSession(targetDb)
+                            : DocumentSessionManager.GetActiveSession();
+
+                        foreach (var item in restoredList)
+                        {
+                            affectedIds.Add(item.PipeId);
+                            if (rowsByPipeId.TryGetValue(item.PipeId, out var matchedRows))
+                            {
+                                foreach (var pair in matchedRows)
+                                {
+                                    if (pair.Row?.SourceIssue?.RelatedObjectIds != null)
+                                    {
+                                        affectedIds.AddRange(pair.Row.SourceIssue.RelatedObjectIds);
+                                    }
+
+                                    CheckIssueItem targetSnap = isUndo
+                                        ? pair.BeforeSnapshot?.CloneSnapshot()
+                                        : item.Snapshot?.CloneSnapshot();
+                                    if (targetSnap != null)
+                                    {
+                                        ApplyIssueSnapshotToRow(pair.Row, targetSnap, refreshTreeAndFilter: false);
+                                        if (session != null && !string.IsNullOrWhiteSpace(targetSnap.IssueId))
+                                        {
+                                            session.IssuesById[targetSnap.IssueId] = targetSnap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        PaletteRefreshManager.SuppressIds(affectedIds);
+                        GraphicManager.ClearAuxiliaryGraphics();
+                        UpdateTreeCounts();
+                        RefreshFilter();
+                    }
+                },
+                targetDatabase: targetDb);
+
+            DispatchUndoableOperation(targetDb, op, () =>
+            {
+                StatusText = batchItems.Count == 1
+                    ? $"已同步更新管线 [{targetRows[0].Id}] 管长基准与 ws 属性块 LEN 并归档至【已修复】"
+                    : $"已批量同步更新 {batchItems.Count} 条管线的管长基准与 ws 属性块 LEN";
+            });
+        }
+
         public System.Windows.Visibility MaintenanceSeparatorVisibility =>
             (ExecuteMaintenanceMenuVisibility == System.Windows.Visibility.Visible ||
              ConfirmNoBAndNoCMenuVisibility == System.Windows.Visibility.Visible ||
              ConfirmNoPreviousBMenuVisibility == System.Windows.Visibility.Visible ||
              ConfirmNoSurveyCMenuVisibility == System.Windows.Visibility.Visible ||
              MaintOption1Visibility == System.Windows.Visibility.Visible ||
-             ManualMaintCaseMenuVisibility == System.Windows.Visibility.Visible)
+             ManualMaintCaseMenuVisibility == System.Windows.Visibility.Visible ||
+             SyncQualityLengthMenuVisibility == System.Windows.Visibility.Visible)
                 ? System.Windows.Visibility.Visible
                 : System.Windows.Visibility.Collapsed;
 

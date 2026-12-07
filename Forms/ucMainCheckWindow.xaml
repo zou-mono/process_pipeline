@@ -1411,6 +1411,9 @@
                     </Style>
                   </MenuItem.ItemContainerStyle>
                 </MenuItem>
+                <MenuItem Header="{Binding SyncQualityLengthMenuHeader}"
+                          Command="{Binding SyncQualityLengthCommand}"
+                          Visibility="{Binding SyncQualityLengthMenuVisibility}"/>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding MaintenanceSeparatorVisibility}" />
                 <!-- 人工判定状态切换区：根据当前树节点与选中行状态动态展示可切换的目标状态 -->
                 <MenuItem Header="人工判定：标记为【待核查】"

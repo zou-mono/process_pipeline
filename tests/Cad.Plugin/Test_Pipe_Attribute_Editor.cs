@@ -99,6 +99,7 @@ namespace Cad.Plugin
             RunCase("CHKFLOW 3.4 无匹配及超距超角管线(134/126)右键拾取流向箭头关联、自动翻转与 Undo/Redo 校验", TestChkFlowPickArrowLinkForNoMatchAndOutOfTolWithUndoRedo);
             RunCase("CHKATTR 2.7 异常 CAD Group 成员结构异常一键解散、重检恢复与 Undo/Redo 校验", TestChkAttrUngroupInvalidGroupWithUndoRedo);
             RunCase("CHKATTR 2.10/2.11 属性块模式多候选指定绑定、无配对拾取绑定与孤立属性块删除/反绑 Undo/Redo 校验", TestChkAttrBlockModeAmbiguityUnmatchedAndOrphanFixesWithUndoRedo);
+            RunCase("CHKQUAL 5.3 入库管线长度漂移右键一键同步更新 ws 属性块 LEN 与入库基准及 Undo/Redo 校验", TestChkQualSyncLengthDriftAndWsBlockLenWithUndoRedo);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -5328,6 +5329,158 @@ namespace Cad.Plugin
                 mainVm.ExecuteUndo();
                 AssertTrue(rowOrphanBlk.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Pending,
                     "Undo 孤立属性块反绑后应回 Pending");
+
+                DocumentSessionManager.RemoveSession(workDb);
+            }
+        }
+
+        private static void TestChkQualSyncLengthDriftAndWsBlockLenWithUndoRedo()
+        {
+            string newDwgPath = ResolveDataFilePath("新版数据.dwg");
+            string prevDwgPath = ResolveDataFilePath("上版数据.dwg");
+            string surveyDwgPath = ResolveDataFilePath("勘测管.dwg");
+
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(newDwgPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                workDb.CloseInput(true);
+
+                var session = DocumentSessionManager.GetOrCreateSession(workDb);
+                session.ClearAll();
+
+                var wsProfile = CadConfig.Maintenance.GetSpecialtyProfile("WS");
+                session.DatasetContext.PreviousDataSource = new process_pipeline.Core.DataSource.DataSourceDescriptor
+                {
+                    Kind = process_pipeline.Core.DataSource.DataSourceKind.ExternalDwgFile,
+                    FilePath = prevDwgPath,
+                    PipeLayers = new List<string>(wsProfile.PreviousPipeLayers),
+                    AttachmentLayers = new List<string> { wsProfile.AttributeLayer }
+                };
+                session.DatasetContext.SurveyDataSource = new process_pipeline.Core.DataSource.DataSourceDescriptor
+                {
+                    Kind = process_pipeline.Core.DataSource.DataSourceKind.ExternalDwgFile,
+                    FilePath = surveyDwgPath,
+                    PipeLayers = new List<string> { "勘测管" }
+                };
+
+                var mainVm = new MainCheckWindowViewModel();
+                var maintOpt = mainVm.AvailableSingleRules.First(r => r.RuleId == process_pipeline.Commands.MaintainPipeService.DefaultRuleId);
+                mainVm.SelectedSingleRule = maintOpt;
+                var maintItems = mainVm.ExecuteRunSingleCheck(workDb, null, showPalette: false);
+                AssertTrue(maintItems != null && maintItems.Count > 0, "CHKRULE 应产出核查项");
+
+                // 找一条 CASE-02（仅操作主图 A.dwg：移入需新增图层并新建带 LEN 的 ws 属性块，不写盘 B.dwg）执行入库
+                var case02Row = mainVm.Rows.FirstOrDefault(r =>
+                    r.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.ToRecheck &&
+                    r.SourceIssue.RulePayload is process_pipeline.Core.Maintenance.MaintenanceIssuePayload mp &&
+                    string.Equals(mp.ResolveSelectedCandidate()?.CaseId, "CASE-02", StringComparison.OrdinalIgnoreCase));
+                AssertTrue(case02Row != null, "样图应存在 CASE-02 待复核管线");
+
+                mainVm.SetSelectedRows(new[] { case02Row }, syncCadSelection: false);
+                var receipts = mainVm.ExecuteSelectedMaintenanceCases(workDb);
+                AssertTrue(receipts != null && receipts.Count == 1 && receipts[0].Succeeded && !receipts[0].CreatedPlanABlockId.IsNull,
+                    "CASE-02 执行入库应成功并新建关联 ws 属性块");
+
+                ObjectId pipeId = receipts[0].PlanAPipeId;
+                ObjectId wsBlockId = receipts[0].CreatedPlanABlockId;
+                string pipeHandle = receipts[0].PlanAHandle;
+                double origLen = receipts[0].PlanALengthAfter;
+
+                // 人为将已入库管线末端拉长 +15m 制造 CHKQUAL 5.3 长度漂移
+                double stretchedLen;
+                using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                {
+                    var cv = (Curve)tr.GetObject(pipeId, OpenMode.ForWrite);
+                    if (cv is Polyline pl)
+                    {
+                        int lastIdx = pl.NumberOfVertices - 1;
+                        Point2d pPrev = pl.GetPoint2dAt(Math.Max(0, lastIdx - 1));
+                        Point2d pLast = pl.GetPoint2dAt(lastIdx);
+                        Vector2d dir = (pLast - pPrev).Length > 1e-4 ? (pLast - pPrev).GetNormal() : new Vector2d(1, 0);
+                        pl.SetPointAt(lastIdx, pLast + dir * 15.0);
+                    }
+                    else if (cv is Line ln)
+                    {
+                        Vector3d dir = (ln.EndPoint - ln.StartPoint).Length > 1e-4 ? (ln.EndPoint - ln.StartPoint).GetNormal() : Vector3d.XAxis;
+                        ln.EndPoint = ln.EndPoint + dir * 15.0;
+                    }
+                    stretchedLen = Math.Abs(cv.GetDistanceAtParameter(cv.EndParam) - cv.GetDistanceAtParameter(cv.StartParam));
+                    tr.Commit();
+                }
+                AssertTrue(Math.Abs(stretchedLen - origLen) > 10.0, $"拉长后管线长度应显著增加，orig={origLen:F2}, stretched={stretchedLen:F2}");
+
+                // 运行 CHKQUAL 检出 5.3 LEN_DRIFT 行
+                var qualOpt = mainVm.AvailableSingleRules.First(r => r.RuleId == process_pipeline.Commands.QualityCheckService.DefaultRuleId);
+                mainVm.SelectedSingleRule = qualOpt;
+                var qualItems = mainVm.ExecuteRunSingleCheck(workDb, null, showPalette: false);
+                var driftIssue = qualItems.FirstOrDefault(i =>
+                    i.TargetObjectId == pipeId &&
+                    i.IssueId.EndsWith(":LEN_DRIFT", StringComparison.OrdinalIgnoreCase));
+                AssertTrue(driftIssue != null, $"CHKQUAL 应检出 [{pipeHandle}] 的 5.3 LEN_DRIFT 问题");
+                AssertTrue(driftIssue.GetEffectiveSolution().Contains("同步更新 ws 属性块管长"),
+                    $"5.3 悬停解决方案应包含同步更新指引，实际='{driftIssue.GetEffectiveSolution()}'");
+
+                var qualNode = mainVm.TreeNodes
+                    .SelectMany(n => new[] { n }.Concat(n.Children ?? Enumerable.Empty<TreeNodeVm>()))
+                    .FirstOrDefault(n => n != null && n.Name != null && n.Name.Contains("成果质量核验"));
+                if (qualNode != null)
+                {
+                    mainVm.SelectedTreeNode = qualNode;
+                }
+
+                var driftRow = mainVm.Rows.First(r => r.SourceIssue.IssueId == driftIssue.IssueId);
+                mainVm.SetSelectedRows(new[] { driftRow }, syncCadSelection: false);
+                AssertTrue(mainVm.SyncQualityLengthMenuVisibility == System.Windows.Visibility.Visible &&
+                           mainVm.SyncQualityLengthMenuHeader == "同步更新 ws 属性块管长 (LEN)" &&
+                           mainVm.ReversePipeMenuVisibility == System.Windows.Visibility.Collapsed,
+                    $"选中 5.3 行应露出同步更新菜单且不误露翻转菜单，实际 Sync={mainVm.SyncQualityLengthMenuVisibility}/'{mainVm.SyncQualityLengthMenuHeader}'");
+
+                // 执行一键同步更新 ws 属性块 LEN 与入库基准
+                mainVm.SyncSelectedQualityPipeLengths(workDb);
+
+                AssertTrue(driftRow.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Resolved,
+                    "同步更新管长后 5.3 行应归档至 Resolved");
+
+                string expectedLenStr = stretchedLen.ToString("F2", System.Globalization.CultureInfo.InvariantCulture);
+                using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                {
+                    var br = (BlockReference)tr.GetObject(wsBlockId, OpenMode.ForRead);
+                    string actualBlockLen = null;
+                    foreach (ObjectId attId in br.AttributeCollection)
+                    {
+                        if (tr.GetObject(attId, OpenMode.ForRead) is AttributeReference ar &&
+                            string.Equals(ar.Tag?.Trim(), "LEN", StringComparison.OrdinalIgnoreCase))
+                        {
+                            actualBlockLen = ar.TextString?.Trim();
+                            break;
+                        }
+                    }
+                    AssertTrue(actualBlockLen == expectedLenStr,
+                        $"同步后 ws 属性块 LEN 应为 '{expectedLenStr}'，实际='{actualBlockLen}'");
+
+                    var pipeEnt = (Entity)tr.GetObject(pipeId, OpenMode.ForRead);
+                    var roleRec = process_pipeline.Core.Maintenance.SourceRoleRegistry.ReadRoleFromXData(pipeEnt);
+                    AssertTrue(roleRec != null && roleRec.CommittedLengthMeters.HasValue &&
+                               Math.Abs(roleRec.CommittedLengthMeters.Value - stretchedLen) < 0.01,
+                        $"同步后 PIPE_MAINT_ROLE.CommittedLengthMeters 应更新为 {stretchedLen:F2}，实际={roleRec?.CommittedLengthMeters}");
+                    tr.Commit();
+                }
+
+                // 重跑 CHKQUAL 验证该管线 LEN_DRIFT 已彻底消除
+                var qualChecker = new process_pipeline.Core.Maintenance.MaintenanceQualityChecker();
+                var reReport = qualChecker.VerifyOutcomesWithIssues(workDb, session);
+                AssertTrue(!reReport.StructuredIssues.Any(i =>
+                    i.TargetObjectId == pipeId && i.IssueId.EndsWith(":LEN_DRIFT", StringComparison.OrdinalIgnoreCase)),
+                    "同步更新后重跑 CHKQUAL，该管线不得再报 LEN_DRIFT");
+
+                // Undo 撤销 -> ws 块 LEN、PIPE_MAINT_ROLE 基准、行状态全量还原，重跑 CHKQUAL 复现 LEN_DRIFT
+                mainVm.ExecuteUndo();
+                AssertTrue(driftRow.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Pending,
+                    $"Undo 后 5.3 行应恢复 Pending，实际={driftRow.SourceIssue.Status}");
+                var afterUndoReport = qualChecker.VerifyOutcomesWithIssues(workDb, session);
+                AssertTrue(afterUndoReport.StructuredIssues.Any(i =>
+                    i.TargetObjectId == pipeId && i.IssueId.EndsWith(":LEN_DRIFT", StringComparison.OrdinalIgnoreCase)),
+                    "Undo 后重跑 CHKQUAL 应重新检出该管线 LEN_DRIFT");
 
                 DocumentSessionManager.RemoveSession(workDb);
             }

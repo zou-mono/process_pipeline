@@ -3346,4 +3346,344 @@ namespace process_pipeline.Core
             return null;
         }
     }
+
+    /// <summary>
+    /// 可逆的“同步更新已入库管线管长基准与关联 ws 属性块 LEN 字段（CHKQUAL 5.3）”复合操作（支持单条与批量）：
+    /// 1. 读取目标管线当前几何长度，同步更新关联 ws 属性块 LEN 属性与管线 PIPE_MAINT_ROLE.CommittedLengthMeters；
+    /// 2. 同步刷新当前会话的 InitialPlanLengthsByHandle 与已执行回执基准，重跑 CHKQUAL 立即消除长度漂移告警；
+    /// 3. Undo 时完整恢复原 ws 属性块 LEN、原 PIPE_MAINT_ROLE XData 与会话基准，完整融入 AutoCAD 原生 Ctrl+Z / Ctrl+Y。
+    /// </summary>
+    public class SyncQualityPipeLengthOperation : IUserOperation
+    {
+        private sealed class LengthSyncRecord
+        {
+            public ObjectId PipeId { get; set; }
+            public ObjectId BlockId { get; set; }
+            public string PipeHandle { get; set; } = string.Empty;
+            public CheckIssueItem BeforeSnapshot { get; set; }
+            public bool HasCaptured { get; set; }
+            public bool HasBlockLenAttr { get; set; }
+            public string PreviousBlockLenText { get; set; } = string.Empty;
+            public SourceRoleRecord PreviousRoleRecord { get; set; }
+            public bool HadSessionInitialLen { get; set; }
+            public double PreviousSessionInitialLen { get; set; }
+            public List<(MaintenanceExecutionReceipt Receipt, double PrevLenAfter, string PrevWrittenLen, bool HadWrittenLen)> PreviousReceipts { get; } =
+                new List<(MaintenanceExecutionReceipt, double, string, bool)>();
+            public double SyncedLengthMeters { get; set; }
+            public bool LastApplied { get; set; }
+        }
+
+        private readonly List<LengthSyncRecord> _records;
+        private readonly Action<List<(ObjectId PipeId, CheckIssueItem Snapshot)>, bool> _onBatchStateRestoredOrChanged;
+        private readonly Database _targetDatabase;
+
+        public string Description { get; }
+        public bool TouchesCadDatabase => true;
+        public ObjectId TargetObjectId => _records.Count > 0 ? _records[0].PipeId : ObjectId.Null;
+        public int LastSyncedCount => _records.Count(r => r.LastApplied);
+
+        public SyncQualityPipeLengthOperation(
+            IEnumerable<(ObjectId PipeId, ObjectId BlockId, CheckIssueItem BeforeSnapshot)> items,
+            Action<List<(ObjectId PipeId, CheckIssueItem Snapshot)>, bool> onBatchStateRestoredOrChanged = null,
+            Database targetDatabase = null)
+        {
+            _records = new List<LengthSyncRecord>();
+            if (items != null)
+            {
+                var seen = new HashSet<ObjectId>();
+                foreach (var item in items)
+                {
+                    if (!item.PipeId.IsNull && seen.Add(item.PipeId))
+                    {
+                        string handle = item.BeforeSnapshot?.TargetHandle;
+                        if (string.IsNullOrWhiteSpace(handle) && item.PipeId.IsValid)
+                            handle = item.PipeId.Handle.ToString();
+                        _records.Add(new LengthSyncRecord
+                        {
+                            PipeId = item.PipeId,
+                            BlockId = item.BlockId,
+                            PipeHandle = handle ?? string.Empty,
+                            BeforeSnapshot = item.BeforeSnapshot?.CloneSnapshot()
+                        });
+                    }
+                }
+            }
+
+            _onBatchStateRestoredOrChanged = onBatchStateRestoredOrChanged;
+            _targetDatabase = targetDatabase;
+
+            Description = _records.Count == 1
+                ? $"同步更新管线 [{_records[0].PipeHandle}] 管长与 ws 属性块 LEN"
+                : $"批量同步更新 {_records.Count} 条管线管长与 ws 属性块 LEN";
+        }
+
+        public void Execute()
+        {
+            Apply(isUndo: false);
+        }
+
+        public void Undo()
+        {
+            Apply(isUndo: true);
+        }
+
+        private void Apply(bool isUndo)
+        {
+            if (_records.Count == 0)
+                return;
+
+            Database db = ResolveTargetDatabase();
+            if (db == null)
+                return;
+
+            Document activeDoc = null;
+            try { activeDoc = AcadApp.DocumentManager?.MdiActiveDocument; } catch { activeDoc = null; }
+            bool isActiveDoc = activeDoc != null && !activeDoc.IsDisposed && WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, db);
+
+            DocumentLock docLock = WorkbenchXrefManager.AcquireDocumentLockIfNeeded(db);
+            Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
+            var resultList = new List<(ObjectId PipeId, CheckIssueItem Snapshot)>(_records.Count);
+            var affectedHandles = new List<string>(_records.Count);
+
+            try
+            {
+                if (prevWorkingDb != db)
+                {
+                    HostApplicationServices.WorkingDatabase = db;
+                }
+
+                var session = DocumentSessionManager.TryGetSession(db);
+
+                using (process_pipeline.Utils.PaletteRefreshManager.SuppressEventsScope())
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    foreach (LengthSyncRecord rec in _records)
+                    {
+                        rec.LastApplied = false;
+                        if (rec.PipeId.IsNull || !rec.PipeId.IsValid || rec.PipeId.IsErased)
+                            continue;
+
+                        if (!(tr.GetObject(rec.PipeId, OpenMode.ForWrite, false) is Curve cv) || cv.IsErased)
+                            continue;
+
+                        double currentLen;
+                        try
+                        {
+                            currentLen = Math.Abs(cv.GetDistanceAtParameter(cv.EndParam) - cv.GetDistanceAtParameter(cv.StartParam));
+                        }
+                        catch
+                        {
+                            continue;
+                        }
+                        if (currentLen <= 1e-3)
+                            continue;
+
+                        if (string.IsNullOrWhiteSpace(rec.PipeHandle))
+                            rec.PipeHandle = cv.Handle.ToString();
+
+                        string formattedLen = currentLen.ToString("F2", System.Globalization.CultureInfo.InvariantCulture);
+
+                        if (!isUndo)
+                        {
+                            if (!rec.HasCaptured)
+                            {
+                                rec.PreviousRoleRecord = SourceRoleRegistry.ReadRoleFromXData(cv)?.Clone();
+
+                                if (session != null)
+                                {
+                                    if (session.InitialPlanLengthsByHandle.TryGetValue(rec.PipeHandle, out double prevInitLen))
+                                    {
+                                        rec.HadSessionInitialLen = true;
+                                        rec.PreviousSessionInitialLen = prevInitLen;
+                                    }
+
+                                    foreach (var receipt in session.ExecutedMaintenanceReceipts)
+                                    {
+                                        if (receipt != null &&
+                                            string.Equals(receipt.PlanAHandle, rec.PipeHandle, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            string prevW = string.Empty;
+                                            bool hadW = receipt.WrittenPlanAAttributes != null &&
+                                                        receipt.WrittenPlanAAttributes.TryGetValue("LEN", out prevW);
+                                            rec.PreviousReceipts.Add((receipt, receipt.PlanALengthAfter, hadW ? prevW : string.Empty, hadW));
+                                        }
+                                    }
+                                }
+
+                                if (!rec.BlockId.IsNull && rec.BlockId.IsValid && !rec.BlockId.IsErased &&
+                                    tr.GetObject(rec.BlockId, OpenMode.ForRead, false) is BlockReference brRead &&
+                                    !brRead.IsErased && brRead.AttributeCollection != null)
+                                {
+                                    foreach (ObjectId attId in brRead.AttributeCollection)
+                                    {
+                                        if (attId.IsNull || attId.IsErased) continue;
+                                        if (tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference arRead &&
+                                            string.Equals(arRead.Tag?.Trim(), "LEN", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            rec.HasBlockLenAttr = true;
+                                            rec.PreviousBlockLenText = arRead.TextString ?? string.Empty;
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                rec.HasCaptured = true;
+                            }
+
+                            // 1. 同步更新关联 ws 属性块 LEN 字段
+                            if (!rec.BlockId.IsNull && rec.BlockId.IsValid && !rec.BlockId.IsErased &&
+                                tr.GetObject(rec.BlockId, OpenMode.ForRead, false) is BlockReference br &&
+                                !br.IsErased && br.AttributeCollection != null)
+                            {
+                                foreach (ObjectId attId in br.AttributeCollection)
+                                {
+                                    if (attId.IsNull || attId.IsErased) continue;
+                                    if (tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference ar &&
+                                        string.Equals(ar.Tag?.Trim(), "LEN", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        ar.UpgradeOpen();
+                                        ar.TextString = formattedLen;
+                                        ar.RecordGraphicsModified(true);
+                                        break;
+                                    }
+                                }
+                            }
+
+                            // 2. 同步更新管线 PIPE_MAINT_ROLE XData 的入库锁定长度基准
+                            if (rec.PreviousRoleRecord != null)
+                            {
+                                SourceRoleRecord updatedRole = rec.PreviousRoleRecord.Clone();
+                                updatedRole.CommittedLengthMeters = currentLen;
+                                SourceRoleRegistry.WriteRoleToXData(db, tr, cv, updatedRole);
+                            }
+
+                            // 3. 同步更新当前会话长度追踪与执行回执
+                            if (session != null)
+                            {
+                                session.InitialPlanLengthsByHandle[rec.PipeHandle] = currentLen;
+                            }
+                            foreach (var rEntry in rec.PreviousReceipts)
+                            {
+                                rEntry.Receipt.PlanALengthAfter = currentLen;
+                                if (rEntry.Receipt.WrittenPlanAAttributes != null)
+                                {
+                                    rEntry.Receipt.WrittenPlanAAttributes["LEN"] = formattedLen;
+                                }
+                            }
+
+                            rec.SyncedLengthMeters = currentLen;
+                            rec.LastApplied = true;
+                            affectedHandles.Add(rec.PipeHandle);
+
+                            CheckIssueItem afterSnap = rec.BeforeSnapshot?.CloneSnapshot();
+                            if (afterSnap != null)
+                            {
+                                afterSnap.Status = IssueReviewStatus.Resolved;
+                                afterSnap.Description = rec.HasBlockLenAttr
+                                    ? $"已同步更新管长基准及 ws 属性块 LEN={formattedLen}m"
+                                    : $"已同步更新已入库管线管长基准为 {formattedLen}m";
+                                afterSnap.Remark = $"{afterSnap.Description}（已修复，可按 Ctrl+Z 撤销）";
+                            }
+                            resultList.Add((rec.PipeId, afterSnap));
+                        }
+                        else
+                        {
+                            // 1. 还原关联 ws 属性块 LEN 字段
+                            if (rec.HasBlockLenAttr &&
+                                !rec.BlockId.IsNull && rec.BlockId.IsValid && !rec.BlockId.IsErased &&
+                                tr.GetObject(rec.BlockId, OpenMode.ForRead, false) is BlockReference br &&
+                                !br.IsErased && br.AttributeCollection != null)
+                            {
+                                foreach (ObjectId attId in br.AttributeCollection)
+                                {
+                                    if (attId.IsNull || attId.IsErased) continue;
+                                    if (tr.GetObject(attId, OpenMode.ForRead, false) is AttributeReference ar &&
+                                        string.Equals(ar.Tag?.Trim(), "LEN", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        ar.UpgradeOpen();
+                                        ar.TextString = rec.PreviousBlockLenText ?? string.Empty;
+                                        ar.RecordGraphicsModified(true);
+                                        break;
+                                    }
+                                }
+                            }
+
+                            // 2. 还原 PIPE_MAINT_ROLE XData 基准长度
+                            if (rec.PreviousRoleRecord != null)
+                            {
+                                SourceRoleRegistry.WriteRoleToXData(db, tr, cv, rec.PreviousRoleRecord.Clone());
+                            }
+
+                            // 3. 还原会话长度基准与回执
+                            if (session != null)
+                            {
+                                if (rec.HadSessionInitialLen)
+                                    session.InitialPlanLengthsByHandle[rec.PipeHandle] = rec.PreviousSessionInitialLen;
+                                else
+                                    session.InitialPlanLengthsByHandle.Remove(rec.PipeHandle);
+                            }
+                            foreach (var rEntry in rec.PreviousReceipts)
+                            {
+                                rEntry.Receipt.PlanALengthAfter = rEntry.PrevLenAfter;
+                                if (rEntry.Receipt.WrittenPlanAAttributes != null)
+                                {
+                                    if (rEntry.HadWrittenLen)
+                                        rEntry.Receipt.WrittenPlanAAttributes["LEN"] = rEntry.PrevWrittenLen;
+                                    else
+                                        rEntry.Receipt.WrittenPlanAAttributes.Remove("LEN");
+                                }
+                            }
+
+                            rec.LastApplied = true;
+                            affectedHandles.Add(rec.PipeHandle);
+                            resultList.Add((rec.PipeId, rec.BeforeSnapshot?.CloneSnapshot()));
+                        }
+                    }
+
+                    tr.Commit();
+                }
+
+                if (isActiveDoc && affectedHandles.Count > 0)
+                {
+                    try
+                    {
+                        db.TransactionManager?.QueueForGraphicsFlush();
+                        activeDoc.TransactionManager?.FlushGraphics();
+                        activeDoc.Editor?.UpdateScreen();
+                    }
+                    catch { }
+                }
+
+                _onBatchStateRestoredOrChanged?.Invoke(resultList, isUndo);
+                if (affectedHandles.Count > 0)
+                {
+                    DocumentSessionManager.RaiseSessionDataChanged(
+                        db,
+                        isUndo ? "CHKQUAL:UndoSyncLength" : "CHKQUAL:SyncLength",
+                        affectedPipeHandles: affectedHandles,
+                        isStructuralChange: false);
+                }
+            }
+            finally
+            {
+                if (prevWorkingDb != null)
+                {
+                    try { HostApplicationServices.WorkingDatabase = prevWorkingDb; } catch { }
+                }
+                docLock?.Dispose();
+            }
+        }
+
+        private Database ResolveTargetDatabase()
+        {
+            if (_targetDatabase != null)
+                return _targetDatabase;
+            foreach (var rec in _records)
+            {
+                if (!rec.PipeId.IsNull && rec.PipeId.Database != null)
+                    return rec.PipeId.Database;
+            }
+            try { return AcadApp.DocumentManager?.MdiActiveDocument?.Database; } catch { return null; }
+        }
+    }
 }

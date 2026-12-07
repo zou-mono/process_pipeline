@@ -450,7 +450,7 @@ namespace process_pipeline.Core.Maintenance
                         Location = resEnt.MidPt,
                         Description = desc,
                         Remark = desc,
-                        Solution = "双击定位核实该管线是否在入库后被误拉动、裁剪或打断；请恢复原几何或同步更新关联 ws 属性块 LEN 字段后再核验"
+                        Solution = "双击定位核实该管线是否在入库后被调整；若确认按当前几何长度更新，可在右键菜单一键【同步更新 ws 属性块管长 (LEN)】同步更新管长基准与属性块（支持 Ctrl+Z 撤销）"
                     };
                     if (linkRes != null && !linkRes.BlockId.IsNull)
                     {
