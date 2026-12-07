@@ -1652,6 +1652,245 @@ namespace process_pipeline.Core
     }
 
     /// <summary>
+    /// 可逆的“解散异常 CAD Group 编组（CHKATTR 2.7）”复合操作（支持单条与批量）：
+    /// 1. 清空并擦除结构异常或重复引用的 CAD Group（保留成员管线与标注/属性块本体不受损）；
+    /// 2. 立即触发 CHKATTR 增量重检与会话数据广播，使原成员自动重新参与 1:1 规范配对；
+    /// 3. Undo 时完整恢复原 Group 及全部成员，融入 AutoCAD 原生 Ctrl+Z / Ctrl+Y。
+    /// </summary>
+    public class UngroupInvalidPipeGroupsOperation : IUserOperation
+    {
+        private sealed class UngroupRecord
+        {
+            public ObjectId GroupId { get; set; }
+            public string GroupName { get; set; } = string.Empty;
+            public string GroupDescription { get; set; } = string.Empty;
+            public bool WasSelectable { get; set; } = true;
+            public ObjectId[] OriginalMemberIds { get; set; }
+            public bool HasCaptured { get; set; }
+            public bool WasErasedByOp { get; set; }
+        }
+
+        private readonly List<UngroupRecord> _records;
+        private readonly Action<IReadOnlyList<ObjectId>, bool> _onAfterExecuteOrUndo;
+        private readonly Database _targetDatabase;
+
+        public string Description { get; }
+        public bool TouchesCadDatabase => true;
+        public ObjectId TargetObjectId => _records.Count > 0 ? _records[0].GroupId : ObjectId.Null;
+        public int LastUngroupedCount { get; private set; }
+
+        public UngroupInvalidPipeGroupsOperation(
+            IEnumerable<(ObjectId GroupId, string GroupName)> groups,
+            Action<IReadOnlyList<ObjectId>, bool> onAfterExecuteOrUndo = null,
+            Database targetDatabase = null)
+        {
+            if (groups == null)
+                throw new ArgumentNullException(nameof(groups));
+
+            _onAfterExecuteOrUndo = onAfterExecuteOrUndo;
+            _targetDatabase = targetDatabase;
+            _records = new List<UngroupRecord>();
+
+            var seen = new HashSet<ObjectId>();
+            foreach (var item in groups)
+            {
+                if (!item.GroupId.IsNull && seen.Add(item.GroupId))
+                {
+                    _records.Add(new UngroupRecord
+                    {
+                        GroupId = item.GroupId,
+                        GroupName = item.GroupName ?? string.Empty
+                    });
+                }
+            }
+
+            if (_records.Count == 0)
+                throw new ArgumentException("待解散的异常 CAD 编组集合不能为空", nameof(groups));
+
+            Description = _records.Count == 1
+                ? (string.IsNullOrWhiteSpace(_records[0].GroupName)
+                    ? "解散异常编组"
+                    : $"解散异常编组 [{_records[0].GroupName}]")
+                : $"批量解散 {_records.Count} 个异常编组";
+        }
+
+        public void Execute()
+        {
+            Apply(isUndo: false);
+        }
+
+        public void Undo()
+        {
+            Apply(isUndo: true);
+        }
+
+        private void Apply(bool isUndo)
+        {
+            LastUngroupedCount = 0;
+            Database db = ResolveTargetDatabase();
+            if (db == null)
+                return;
+
+            Document activeDoc = null;
+            try { activeDoc = AcadApp.DocumentManager?.MdiActiveDocument; } catch { activeDoc = null; }
+            bool isActiveDoc = activeDoc != null && !activeDoc.IsDisposed && WorkbenchXrefManager.IsSameDatabase(activeDoc.Database, db);
+
+            DocumentLock docLock = WorkbenchXrefManager.AcquireDocumentLockIfNeeded(db);
+            Database prevWorkingDb = HostApplicationServices.WorkingDatabase;
+            var affectedIds = new HashSet<ObjectId>();
+
+            try
+            {
+                if (prevWorkingDb != db)
+                {
+                    HostApplicationServices.WorkingDatabase = db;
+                }
+
+                if (isActiveDoc)
+                {
+                    try
+                    {
+                        process_pipeline.Utils.GraphicManager.ClearAuxiliaryGraphics(activeDoc);
+                        activeDoc.Editor?.SetImpliedSelection(Array.Empty<ObjectId>());
+                    }
+                    catch { }
+                }
+
+                using (process_pipeline.Utils.PaletteRefreshManager.SuppressEventsScope())
+                using (Transaction tr = db.TransactionManager.StartTransaction())
+                {
+                    foreach (UngroupRecord rec in _records)
+                    {
+                        if (rec.GroupId.IsNull || !rec.GroupId.IsValid)
+                            continue;
+
+                        if (!isUndo)
+                        {
+                            rec.WasErasedByOp = false;
+                            if (!rec.GroupId.IsErased &&
+                                tr.GetObject(rec.GroupId, OpenMode.ForWrite, false) is Group grp &&
+                                !grp.IsErased)
+                            {
+                                if (!rec.HasCaptured)
+                                {
+                                    rec.OriginalMemberIds = grp.GetAllEntityIds() ?? Array.Empty<ObjectId>();
+                                    if (string.IsNullOrWhiteSpace(rec.GroupName))
+                                        rec.GroupName = grp.Name ?? string.Empty;
+                                    rec.GroupDescription = grp.Description ?? string.Empty;
+                                    rec.WasSelectable = grp.Selectable;
+                                    rec.HasCaptured = true;
+                                }
+
+                                if (rec.OriginalMemberIds != null)
+                                {
+                                    foreach (ObjectId mid in rec.OriginalMemberIds)
+                                    {
+                                        if (!mid.IsNull) affectedIds.Add(mid);
+                                    }
+                                }
+                                affectedIds.Add(rec.GroupId);
+
+                                grp.Clear();
+                                grp.Erase(true);
+                                rec.WasErasedByOp = true;
+                                LastUngroupedCount++;
+                            }
+                        }
+                        else
+                        {
+                            if (rec.WasErasedByOp)
+                            {
+                                DBDictionary groupDict = tr.GetObject(db.GroupDictionaryId, OpenMode.ForWrite) as DBDictionary;
+                                string restoreName = !string.IsNullOrWhiteSpace(rec.GroupName)
+                                    ? rec.GroupName
+                                    : $"RESTORED_GRP_{rec.GroupId.Handle}";
+
+                                Group restoredGrp = null;
+                                if (groupDict != null && groupDict.Contains(restoreName))
+                                {
+                                    ObjectId existingId = groupDict.GetAt(restoreName);
+                                    restoredGrp = tr.GetObject(existingId, OpenMode.ForWrite, true) as Group;
+                                    if (restoredGrp != null)
+                                    {
+                                        if (restoredGrp.IsErased)
+                                            restoredGrp.Erase(false);
+                                        restoredGrp.Clear();
+                                        rec.GroupId = existingId;
+                                    }
+                                }
+                                else if (groupDict != null)
+                                {
+                                    restoredGrp = new Group(rec.GroupDescription ?? string.Empty, rec.WasSelectable);
+                                    ObjectId newGrpId = groupDict.SetAt(restoreName, restoredGrp);
+                                    tr.AddNewlyCreatedDBObject(restoredGrp, true);
+                                    rec.GroupId = newGrpId;
+                                }
+
+                                if (restoredGrp != null && rec.OriginalMemberIds != null && rec.OriginalMemberIds.Length > 0)
+                                {
+                                    using (var col = new ObjectIdCollection())
+                                    {
+                                        foreach (ObjectId mid in rec.OriginalMemberIds)
+                                        {
+                                            if (!mid.IsNull && mid.IsValid && !mid.IsErased)
+                                            {
+                                                col.Add(mid);
+                                                affectedIds.Add(mid);
+                                            }
+                                        }
+                                        if (col.Count > 0)
+                                        {
+                                            restoredGrp.Append(col);
+                                        }
+                                    }
+                                }
+
+                                if (!rec.GroupId.IsNull)
+                                {
+                                    affectedIds.Add(rec.GroupId);
+                                }
+                                LastUngroupedCount++;
+                            }
+                        }
+                    }
+
+                    tr.Commit();
+                }
+
+                if (affectedIds.Count > 0)
+                {
+                    var affectedList = affectedIds.ToList();
+                    UnlinkPipeTextAnnotationOperation.SyncPipesTextContext(
+                        db,
+                        affectedList,
+                        isUndo ? "CHKATTR:UndoUngroupInvalid" : "CHKATTR:UngroupInvalid");
+                    _onAfterExecuteOrUndo?.Invoke(affectedList, isUndo);
+                }
+            }
+            finally
+            {
+                if (prevWorkingDb != null)
+                {
+                    try { HostApplicationServices.WorkingDatabase = prevWorkingDb; } catch { }
+                }
+                docLock?.Dispose();
+            }
+        }
+
+        private Database ResolveTargetDatabase()
+        {
+            if (_targetDatabase != null)
+                return _targetDatabase;
+            foreach (var rec in _records)
+            {
+                if (!rec.GroupId.IsNull && rec.GroupId.Database != null)
+                    return rec.GroupId.Database;
+            }
+            try { return AcadApp.DocumentManager?.MdiActiveDocument?.Database; } catch { return null; }
+        }
+    }
+
+    /// <summary>
     /// 规划文字标注单向共享关联可逆操作（N 条规划管线可共享引用同一文字标注）：
     /// 仅向目标管线写入专属 PIPE_TEXT_LINK XData 指向文字标注句柄（与 ws 属性块 PIPE_CHECK_LINK 完全正交隔离），
     /// 不创建 CAD Group，不改动文字标注本体，不抢占相邻管线的既有配对，

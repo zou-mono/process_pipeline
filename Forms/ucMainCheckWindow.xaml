@@ -1316,11 +1316,14 @@
                           Command="{Binding UnlinkFlowArrowCommand}"
                           Visibility="{Binding UnlinkFlowArrowMenuVisibility}"/>
                 <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding FlowArrowFixSeparatorVisibility}" />
-                <!-- 专属修复区：属性块模式一键绑定编组（纯文字清爽呈现） -->
+                <!-- 专属修复区：属性块模式一键绑定编组及解散异常 CAD Group（纯文字清爽呈现） -->
                 <MenuItem Header="{Binding BindGroupMenuHeader}"
                           Command="{Binding BindSelectedGroupCommand}"
                           Visibility="{Binding BindGroupMenuVisibility}"/>
-                <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding BindGroupMenuVisibility}" />
+                <MenuItem Header="{Binding UngroupInvalidGroupMenuHeader}"
+                          Command="{Binding UngroupInvalidGroupCommand}"
+                          Visibility="{Binding UngroupInvalidGroupMenuVisibility}"/>
+                <Separator Style="{StaticResource CadContextMenuSeparatorStyle}" Visibility="{Binding GroupFixSeparatorVisibility}" />
                 <!-- 专属修复区：规划文字标注关联（单候选一键直达 / 多候选右展开子菜单 / 图面拾取） -->
                 <MenuItem Header="{Binding SingleDirectTextLinkHeader}"
                           Command="{Binding LinkSingleDirectTextCommand}"

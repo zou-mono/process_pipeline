@@ -909,6 +909,7 @@ namespace process_pipeline.Forms
         public ICommand PickFlowArrowToLinkCommand { get; }
         public ICommand UnlinkFlowArrowCommand { get; }
         public ICommand BindSelectedGroupCommand { get; }
+        public ICommand UngroupInvalidGroupCommand { get; }
         public ICommand LinkSingleDirectTextCommand { get; }
         public ICommand PickTextAnnotationToLinkCommand { get; }
         public ICommand EditTextAnnotationCommand { get; }
@@ -1131,6 +1132,7 @@ namespace process_pipeline.Forms
             PickFlowArrowToLinkCommand = new RelayCommand(_ => RunInCadCommandContext(() => ExecutePickFlowArrowToLink()), _ => CanPickFlowArrowToLink());
             UnlinkFlowArrowCommand = new RelayCommand(_ => UnlinkSelectedPipesFlowArrow(), _ => CanUnlinkSelectedFlowArrow());
             BindSelectedGroupCommand = new RelayCommand(_ => BindSelectedPipeGroups(), _ => CanBindSelectedGroup());
+            UngroupInvalidGroupCommand = new RelayCommand(_ => UngroupSelectedInvalidGroups(), _ => CanUngroupInvalidGroups());
             LinkSingleDirectTextCommand = new RelayCommand(_ => ExecuteLinkSingleDirectText(), _ => GetSingleRowTextAnnotationCandidates().Count == 1);
             PickTextAnnotationToLinkCommand = new RelayCommand(_ => RunInCadCommandContext(() => ExecutePickTextAnnotationToLink()), _ => GetPickablePlanningTextPipeRows().Count > 0);
             EditTextAnnotationCommand = new RelayCommand(_ => ExecuteEditTextAnnotation(), _ => CanEditSelectedTextAnnotation());
@@ -2040,6 +2042,27 @@ namespace process_pipeline.Forms
                     : "一键修复：绑定图属 Group 与 XData";
             }
         }
+
+        public System.Windows.Visibility UngroupInvalidGroupMenuVisibility =>
+            CanUngroupInvalidGroups() ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed;
+
+        public string UngroupInvalidGroupMenuHeader
+        {
+            get
+            {
+                var groups = GetUngroupableInvalidGroupEntries();
+                if (groups.Count > 1)
+                    return $"批量解散选中异常编组 (共 {groups.Count} 个)";
+                if (groups.Count == 1 && !string.IsNullOrWhiteSpace(groups[0].GroupName))
+                    return $"解散异常编组 [{groups[0].GroupName}]";
+                return "解散异常编组";
+            }
+        }
+
+        public System.Windows.Visibility GroupFixSeparatorVisibility =>
+            (CanBindSelectedGroup() || CanUngroupInvalidGroups())
+                ? System.Windows.Visibility.Visible
+                : System.Windows.Visibility.Collapsed;
 
         /// <summary>
         /// 右键菜单“撤销”项的动态标题（显示下一步即将撤销的具体动作描述）。
@@ -3829,6 +3852,79 @@ namespace process_pipeline.Forms
         public bool CanBindSelectedGroup()
         {
             return GetBindableGroupTargetRows().Count > 0;
+        }
+
+        /// <summary>
+        /// 获取当前右键目标行中可解散的异常 CAD Group（结构异常或重复引用，CHKATTR 2.7）。
+        /// </summary>
+        public IReadOnlyList<(ObjectId GroupId, string GroupName, PipeRowVm Row)> GetUngroupableInvalidGroupEntries()
+        {
+            var result = new List<(ObjectId, string, PipeRowVm)>();
+            var seenGroupIds = new HashSet<ObjectId>();
+            foreach (PipeRowVm row in GetActionTargetRows())
+            {
+                if (row?.SourceIssue == null ||
+                    row.SourceIssue.Status == IssueReviewStatus.Resolved ||
+                    !string.Equals(row.SourceIssue.RuleId, MatchGroupService.DefaultRuleId, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (row.SourceIssue.RulePayload is PipeAttachmentMatchItem pm &&
+                    pm.Status == SpatialMatchStatus.InvalidGroupStructure &&
+                    !pm.GroupId.IsNull && pm.GroupId.IsValid && !pm.GroupId.IsErased &&
+                    seenGroupIds.Add(pm.GroupId))
+                {
+                    result.Add((pm.GroupId, pm.GroupName ?? string.Empty, row));
+                }
+            }
+            return result;
+        }
+
+        public bool CanUngroupInvalidGroups() => GetUngroupableInvalidGroupEntries().Count > 0;
+
+        /// <summary>
+        /// 一键解散当前选中异常 CAD Group（支持单条与批量），解散后立即增量重检 CHKATTR 并联动 CHKRULE / PIPEATTR，
+        /// 完整融入 AutoCAD 原生 Ctrl+Z / Ctrl+Y（CHKATTR 2.7）。
+        /// </summary>
+        public void UngroupSelectedInvalidGroups(AcadDb.Database explicitDb = null)
+        {
+            var entries = GetUngroupableInvalidGroupEntries();
+            if (entries.Count == 0)
+                return;
+
+            AcadDb.Database targetDb = explicitDb
+                ?? _activeDatabase
+                ?? entries[0].GroupId.Database
+                ?? AcadApp.DocumentManager?.MdiActiveDocument?.Database;
+
+            ClearCadSelection();
+
+            var op = new UngroupInvalidPipeGroupsOperation(
+                entries.Select(e => (e.GroupId, e.GroupName)),
+                (affectedIds, isUndo) =>
+                {
+                    var session = targetDb != null
+                        ? DocumentSessionManager.TryGetSession(targetDb)
+                        : DocumentSessionManager.GetActiveSession();
+                    if (session != null)
+                    {
+                        UpdateFromIssueItems(session.GetAllIssueItems(), isIncremental: true);
+                    }
+                    if (affectedIds != null && affectedIds.Count > 0)
+                    {
+                        SyncRelatedMaintenanceRowsAfterPlanEdit(targetDb, affectedIds);
+                    }
+                    GraphicManager.ClearAuxiliaryGraphics();
+                },
+                targetDatabase: targetDb);
+
+            DispatchUndoableOperation(targetDb, op, () =>
+            {
+                StatusText = entries.Count == 1
+                    ? $"已解散异常编组 [{entries[0].GroupName}] 并自动重新核查"
+                    : $"已批量解散 {entries.Count} 个异常编组并自动重新核查";
+            });
         }
 
         /// <summary>
@@ -6811,6 +6907,9 @@ namespace process_pipeline.Forms
             OnPropertyChanged(nameof(ReversePipeMenuHeader));
             OnPropertyChanged(nameof(BindGroupMenuVisibility));
             OnPropertyChanged(nameof(BindGroupMenuHeader));
+            OnPropertyChanged(nameof(UngroupInvalidGroupMenuVisibility));
+            OnPropertyChanged(nameof(UngroupInvalidGroupMenuHeader));
+            OnPropertyChanged(nameof(GroupFixSeparatorVisibility));
             RefreshTextAnnotationLinkMenuState();
             RefreshPlanFixMenuState();
             OnPropertyChanged(nameof(ExecuteMaintenanceMenuVisibility));
@@ -6840,6 +6939,7 @@ namespace process_pipeline.Forms
             (MarkModifiedCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (ReverseSelectedPipeCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (BindSelectedGroupCommand as RelayCommand)?.RaiseCanExecuteChanged();
+            (UngroupInvalidGroupCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (LinkSingleDirectTextCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (PickTextAnnotationToLinkCommand as RelayCommand)?.RaiseCanExecuteChanged();
             (EditTextAnnotationCommand as RelayCommand)?.RaiseCanExecuteChanged();

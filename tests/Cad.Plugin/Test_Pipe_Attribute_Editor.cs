@@ -97,6 +97,7 @@ namespace Cad.Plugin
             RunCase("BUG-22 孤立/超距文字标注(13E/AD)一键删除、关联最近管线与完整 Undo/Redo 校验", TestBug22OrphanTextDeleteAndLinkWithUndoRedo);
             RunCase("BUG-23 CHKRULE E001 非圆管(1D1)与 E005 零候选三方冲突手工指定处置方案执行及 Undo/Redo 校验", TestBug23ManualMaintCaseForNonCircularE001AndZeroCandE005);
             RunCase("CHKFLOW 3.4 无匹配及超距超角管线(134/126)右键拾取流向箭头关联、自动翻转与 Undo/Redo 校验", TestChkFlowPickArrowLinkForNoMatchAndOutOfTolWithUndoRedo);
+            RunCase("CHKATTR 2.7 异常 CAD Group 成员结构异常一键解散、重检恢复与 Undo/Redo 校验", TestChkAttrUngroupInvalidGroupWithUndoRedo);
 
             Logger.Info($"========== test_pipe_attr 完成：通过 {passed} / {passed + failed} ==========");
             if (failed > 0)
@@ -5070,6 +5071,92 @@ namespace Cad.Plugin
                 AssertTrue(undoBatch134.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Pending &&
                            undoBatch126.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Pending,
                     $"批量 Undo 后 134 与 126 应恢复 Pending，实际 134={undoBatch134.SourceIssue.Status}, 126={undoBatch126.SourceIssue.Status}");
+
+                DocumentSessionManager.RemoveSession(workDb);
+            }
+        }
+
+        private static void TestChkAttrUngroupInvalidGroupWithUndoRedo()
+        {
+            string newDwgPath = ResolveDataFilePath("新版数据.dwg");
+            using (var workDb = new Database(false, true))
+            {
+                workDb.ReadDwgFile(newDwgPath, FileOpenMode.OpenForReadAndAllShare, true, "");
+                workDb.CloseInput(true);
+
+                var session = DocumentSessionManager.GetOrCreateSession(workDb);
+                session.ClearAll();
+
+                // 在新版数据.dwg 中找到 2 条规划管线与 1 个文字标注，人为编入同一畸形 CAD Group 触发 2.7
+                ObjectId pipe1Id, pipe2Id, textId;
+                AssertTrue(workDb.TryGetObjectId(new Handle(Convert.ToInt64("102", 16)), out pipe1Id) && !pipe1Id.IsNull, "应找到管线 102");
+                AssertTrue(workDb.TryGetObjectId(new Handle(Convert.ToInt64("105", 16)), out pipe2Id) && !pipe2Id.IsNull, "应找到管线 105");
+                AssertTrue(workDb.TryGetObjectId(new Handle(Convert.ToInt64("162", 16)), out textId) && !textId.IsNull, "应找到文字标注 162");
+
+                ObjectId badGroupId;
+                const string badGroupName = "TEST_INVALID_PIPE_GRP_27";
+                using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                {
+                    var groupDict = (DBDictionary)tr.GetObject(workDb.GroupDictionaryId, OpenMode.ForWrite);
+                    var grp = new Group("Malformed 2:1 group", true);
+                    badGroupId = groupDict.SetAt(badGroupName, grp);
+                    tr.AddNewlyCreatedDBObject(grp, true);
+                    using (var ids = new ObjectIdCollection { pipe1Id, pipe2Id, textId })
+                    {
+                        grp.Append(ids);
+                    }
+                    tr.Commit();
+                }
+
+                var mainVm = new MainCheckWindowViewModel();
+                var attrRuleOpt = mainVm.AvailableSingleRules.First(r => r.RuleId == process_pipeline.Commands.MatchGroupService.DefaultRuleId);
+                mainVm.SelectedSingleRule = attrRuleOpt;
+                var issues = mainVm.ExecuteRunSingleCheck(workDb, null, showPalette: false);
+
+                var invalidGrpIssue = issues.FirstOrDefault(i =>
+                    i.RulePayload is process_pipeline.Geometry.PipeAttachmentMatchItem pm &&
+                    pm.Status == process_pipeline.Geometry.SpatialMatchStatus.InvalidGroupStructure &&
+                    string.Equals(pm.GroupName, badGroupName, StringComparison.OrdinalIgnoreCase));
+                AssertTrue(invalidGrpIssue != null, "CHKATTR 应检出 2.7 异常编组 TEST_INVALID_PIPE_GRP_27");
+                AssertTrue(invalidGrpIssue.GetEffectiveSolution().Contains("解散异常编组"),
+                    $"2.7 悬停解决方案应包含解散异常编组指引，实际='{invalidGrpIssue.GetEffectiveSolution()}'");
+
+                var rowBadGrp = mainVm.Rows.First(r => r.SourceIssue.IssueId == invalidGrpIssue.IssueId);
+                mainVm.SetSelectedRows(new[] { rowBadGrp }, syncCadSelection: false);
+                AssertTrue(mainVm.UngroupInvalidGroupMenuVisibility == System.Windows.Visibility.Visible &&
+                           mainVm.UngroupInvalidGroupMenuHeader == $"解散异常编组 [{badGroupName}]" &&
+                           mainVm.GroupFixSeparatorVisibility == System.Windows.Visibility.Visible,
+                    $"选中异常编组行应显示解散菜单，实际={mainVm.UngroupInvalidGroupMenuVisibility}/'{mainVm.UngroupInvalidGroupMenuHeader}'");
+
+                // 执行一键解散异常编组
+                mainVm.UngroupSelectedInvalidGroups(workDb);
+
+                AssertTrue(badGroupId.IsErased, "解散异常编组后 CAD Group 应已被擦除");
+                bool stillHasBadGroupIssue = mainVm.Rows.Any(r =>
+                    r.SourceIssue.Status != process_pipeline.Models.IssueReviewStatus.Resolved &&
+                    r.SourceIssue.RulePayload is process_pipeline.Geometry.PipeAttachmentMatchItem pm &&
+                    pm.Status == process_pipeline.Geometry.SpatialMatchStatus.InvalidGroupStructure &&
+                    string.Equals(pm.GroupName, badGroupName, StringComparison.OrdinalIgnoreCase));
+                AssertTrue(!stillHasBadGroupIssue, "解散异常编组并重检后，该异常编组问题应已消除");
+
+                // Undo 恢复异常编组
+                mainVm.ExecuteUndo();
+                using (Transaction tr = workDb.TransactionManager.StartTransaction())
+                {
+                    var groupDict = (DBDictionary)tr.GetObject(workDb.GroupDictionaryId, OpenMode.ForRead);
+                    AssertTrue(groupDict.Contains(badGroupName), "Undo 解散异常编组后 GroupDictionary 应恢复原异常编组项");
+                    var restoredGrp = (Group)tr.GetObject(groupDict.GetAt(badGroupName), OpenMode.ForRead);
+                    AssertTrue(!restoredGrp.IsErased && restoredGrp.GetAllEntityIds().Length == 3,
+                        $"Undo 后异常编组应完整恢复原 3 个成员，实际={restoredGrp.GetAllEntityIds().Length}");
+                    tr.Commit();
+                }
+
+                bool badGroupReturned = mainVm.Rows.Any(r =>
+                    r.SourceIssue.Status == process_pipeline.Models.IssueReviewStatus.Pending &&
+                    r.SourceIssue.RulePayload is process_pipeline.Geometry.PipeAttachmentMatchItem pm &&
+                    pm.Status == process_pipeline.Geometry.SpatialMatchStatus.InvalidGroupStructure &&
+                    string.Equals(pm.GroupName, badGroupName, StringComparison.OrdinalIgnoreCase));
+                AssertTrue(badGroupReturned, "Undo 解散异常编组后应重新检出 Pending 异常编组行");
 
                 DocumentSessionManager.RemoveSession(workDb);
             }

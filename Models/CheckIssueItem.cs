@@ -322,7 +322,7 @@ namespace process_pipeline.Models
                     return "双击行可定位到该管段；若可复用附近已有标注可在右键菜单图面拾取关联，否则需在管线旁补充绘制文字标注或属性块";
 
                 if (desc.Contains("Group") && (desc.Contains("结构异常") || desc.Contains("重复引用")))
-                    return "双击行可定位到异常编组图元，需人工核查和编辑（解组异常 Group 后再重新执行 1:1 绑定）";
+                    return "双击行可定位到异常编组图元；可在右键菜单一键【解散异常编组】（支持 Ctrl+Z 撤销），解散后将自动重新核查配对";
 
                 return "点击行可查看候选连线，需人工核查和编辑（调整属性要素位置消除歧义，或确认后右键一键绑定 Group 与 XData）";
             }
